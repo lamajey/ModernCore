@@ -110,6 +110,19 @@ int main()
 	submit(1920);
 	check((sink.first.flags & 0x10u) != 0u && sink.first.prevScreenPos[0] == 200.0f,
 	      "preserve nonzero history matches across world grid cells");
+	auto matchHistory = [&](float x, float y, float z) {
+		collector.ResetFrame();
+		collector.RecordCalcScreenAnchor(0.0f, 0.0f, 0.0f, 200.0f, 150.0f, 5.0f);
+		submit();
+		collector.RecordCalcScreenAnchor(x, y, z, 240.0f, 150.0f, 5.0f);
+		submit();
+		check(sink.count == 1, "history radius probe is submitted");
+		return (sink.first.flags & 0x10u) != 0u;
+	};
+	check(matchHistory(0.5f, 0.5f, 0.24f), "accept a 3D distance just inside the history radius");
+	check(!matchHistory(0.5f, 0.5f, 0.25f), "reject a 3D distance exactly at the history radius");
+	check(!matchHistory(0.5f, 0.5f, 0.26f), "reject an XY match outside the 3D history radius");
+	check(!matchHistory(0.75f, 0.0f, 0.0f), "reject an XY distance exactly at the history radius");
 	collector.Shutdown();
 
 	static mc::gfx::World2DReproj render;

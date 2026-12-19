@@ -335,8 +335,11 @@ bool World2DAnchorCollector::FindPrevCalcAnchor(float wx, float wy, float wz,
 				if (g.gen[b] != g.curGen) continue;
 				for (uint16_t k = g.head[b]; k != 0u; k = g.next[k]) {
 					const auto &p = m_prevCalcAnchors[k - 1u];
-					const float ox = p.worldPos[0] - wx, oy = p.worldPos[1] - wy, oz = p.worldPos[2] - wz;
-					const float d2 = ox * ox + oy * oy + oz * oz;
+					const float ox = p.worldPos[0] - wx, oy = p.worldPos[1] - wy;
+					const float xyD2 = ox * ox + oy * oy;
+					if (xyD2 >= bestD2) continue;
+					const float oz = p.worldPos[2] - wz;
+					const float d2 = xyD2 + oz * oz;
 					if (d2 < bestD2) {
 						bestD2 = d2;
 					best = &p;

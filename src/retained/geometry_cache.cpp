@@ -12,7 +12,7 @@
 #include <algorithm>
 #include <math.h>
 #include <string.h>
-#include <xmmintrin.h>
+#include <emmintrin.h>
 
 namespace mc::retained {
 
@@ -34,15 +34,25 @@ bool CanReuse(const CachedGeometry &cg, const rw::RpGeometry *geom, uint64_t cur
 	       cg.prelightMode == mode && (mode != PrelightMode::Live || curFid < cg.lastPrelitCheckFid + 4u);
 }
 
-uint32_t PackSnorm10(float x, float y, float z)
+__m128 LoadRwV3d(const rw::RwV3d &v)
 {
-	auto enc = [](float v) -> uint32_t {
-		if (v < -1.0f) v = -1.0f;
-		if (v >  1.0f) v =  1.0f;
-		const int32_t q = static_cast<int32_t>(v * 511.0f + (v >= 0.0f ? 0.5f : -0.5f));
-		return static_cast<uint32_t>(q) & 0x3FFu;
-	};
-	return enc(x) | (enc(y) << 10u) | (enc(z) << 20u);
+	// RenderWare vectors can end at a page boundary.
+	const __m128 xy = _mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(&v)));
+	return _mm_movelh_ps(xy, _mm_load_ss(&v.z));
+}
+
+uint32_t PackSnorm10(const rw::RwV3d &normal)
+{
+	const __m128 xyz = LoadRwV3d(normal);
+	const __m128 clamped = _mm_min_ps(_mm_set1_ps(1.0f), _mm_max_ps(_mm_set1_ps(-1.0f), xyz));
+	const __m128 bias = _mm_or_ps(_mm_set1_ps(0.5f), _mm_and_ps(clamped, _mm_set1_ps(-0.0f)));
+	const __m128i q = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(clamped, _mm_set1_ps(511.0f)), bias));
+	const __m128i fields = _mm_and_si128(_mm_packs_epi32(q, q), _mm_set1_epi16(0x3FF));
+	// Pairwise multiply-add packs X and Y together and leaves Z in the next lane.
+	const __m128i merged = _mm_madd_epi16(fields, _mm_set1_epi32(0x04000001));
+	const uint32_t xyField = static_cast<uint32_t>(_mm_cvtsi128_si32(merged));
+	const uint32_t zField = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(merged, 4)));
+	return xyField | (zField << 20u);
 }
 
 uint32_t PackRgba(const rw::RwRGBA &c)
@@ -87,7 +97,7 @@ void PackVertRange(uint32_t begin, uint32_t end, void *rawCtx)
 		v.pos[1] = c->verts[i].y;
 		v.pos[2] = c->verts[i].z;
 		v.packedNormal = c->normals
-			? PackSnorm10(c->normals[i].x, c->normals[i].y, c->normals[i].z)
+			? PackSnorm10(c->normals[i])
 			: 0u;
 		v.dayCol   = c->dayCols   ? PackRgba(c->dayCols[i])   : 0xFFFFFFFFu;
 		v.nightCol = c->nightCols
@@ -99,8 +109,7 @@ void PackVertRange(uint32_t begin, uint32_t end, void *rawCtx)
 }
 
 void ComputeSubmeshBounds(const rw::RwV3d *verts, uint32_t numVerts,
-                          const uint32_t *idx, uint32_t idxCount,
-                          const rw::RwRGBA *dayCols, const rw::RwRGBA *nightCols,
+                          const uint32_t *idx, uint32_t idxCount, const rw::RwRGBA *dayCols,
                           float outSphere[4], bool &outVertexAlpha)
 {
 	outVertexAlpha = false;
@@ -110,18 +119,21 @@ void ComputeSubmeshBounds(const rw::RwV3d *verts, uint32_t numVerts,
 		return;
 	}
 	__m128 vMin = _mm_set1_ps(1e30f), vMax = _mm_set1_ps(-1e30f);
-	uint8_t minA = 255u;
-	for (uint32_t i = 0; i < idxCount; ++i) {
-		const uint32_t vi = idx[i];
-		if (vi >= numVerts) continue;
-		const auto &p = verts[vi];
-		const __m128 vp = _mm_set_ps(0.0f, p.z, p.y, p.x);
-		vMin = _mm_min_ps(vMin, vp);
-		vMax = _mm_max_ps(vMax, vp);
-		if (dayCols) minA = (dayCols[vi].a < minA) ? dayCols[vi].a : minA;
-	}
-	(void)nightCols;
-	outVertexAlpha = (minA < 255u);
+	uint32_t allAlphaBits = 255u;
+	// Only all-opaque input can preserve every bit of the alpha byte.
+	auto scan = [&]<bool HasPrelight>() {
+		for (uint32_t i = 0; i < idxCount; ++i) {
+			const uint32_t vi = idx[i];
+			if (vi >= numVerts) continue;
+			const __m128 vp = LoadRwV3d(verts[vi]);
+			vMin = _mm_min_ps(vMin, vp);
+			vMax = _mm_max_ps(vMax, vp);
+			if constexpr (HasPrelight) allAlphaBits &= dayCols[vi].a;
+		}
+	};
+	if (dayCols) scan.operator()<true>();
+	else scan.operator()<false>();
+	outVertexAlpha = allAlphaBits != 255u;
 	alignas(16) float c4[4], e4[4];
 	const __m128 vC = _mm_mul_ps(_mm_add_ps(vMin, vMax), _mm_set1_ps(0.5f));
 	const __m128 vE = _mm_mul_ps(_mm_sub_ps(vMax, vMin), _mm_set1_ps(0.5f));
@@ -131,7 +143,8 @@ void ComputeSubmeshBounds(const rw::RwV3d *verts, uint32_t numVerts,
 		for (uint32_t i = 0; i < idxCount; ++i) {
 			const uint32_t vi = idx[i];
 			if (vi >= numVerts) continue;
-			const float dx = verts[vi].x - c4[0], dy = verts[vi].y - c4[1], dz = verts[vi].z - c4[2];
+			const auto &p = verts[vi];
+			const float dx = p.x - c4[0], dy = p.y - c4[1], dz = p.z - c4[2];
 			const float d2 = dx * dx + dy * dy + dz * dz;
 			if (d2 > maxR2) maxR2 = d2;
 		}
@@ -661,7 +674,7 @@ const CachedGeometry *GeometryCache::GetOrExtract(mc::gfx::ProxyD3D11Device9 *de
 		cs.indexCount = static_cast<uint32_t>(idxOut - idxBase) - cs.indexStart;
 		if (cs.indexCount > 0) {
 			ComputeSubmeshBounds(vctx.verts, nVerts, idxBase + cs.indexStart,
-			                     cs.indexCount, dayCols, nightCols, cs.localSphere, cs.hasVertexAlpha);
+			                     cs.indexCount, dayCols, cs.localSphere, cs.hasVertexAlpha);
 		}
 	}
 

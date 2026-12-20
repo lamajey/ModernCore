@@ -7,6 +7,8 @@
 
 #include <cassert>
 #include <cstdio>
+#include <limits>
+#include <new>
 
 namespace mc::gfx {
 class MeshRecorder {
@@ -62,8 +64,93 @@ void JobSystem::Shutdown() {}
 void JobSystem::ParallelFor(uint32_t count, uint32_t, RangeFn fn, void *ctx) { fn(0, count, ctx); }
 }
 
+static void CheckPackedNormals()
+{
+	using namespace mc;
+	const auto encode = [](float v) {
+		v = (std::clamp)(v, -1.0f, 1.0f);
+		return static_cast<uint32_t>(static_cast<int32_t>(v * 511.0f + (v >= 0.0f ? 0.5f : -0.5f))) & 0x3FFu;
+	};
+	SYSTEM_INFO si{};
+	GetSystemInfo(&si);
+	const auto page = si.dwPageSize;
+	auto *memory = static_cast<uint8_t *>(VirtualAlloc(nullptr, 2u * page, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+	assert(memory);
+	DWORD oldProtect = 0;
+	assert(VirtualProtect(memory + page, page, PAGE_NOACCESS, &oldProtect));
+	constexpr uint32_t count = 7;
+	auto *normals = ::new (memory + page - count * sizeof(rw::RwV3d)) rw::RwV3d[count];
+	rw::RwV3d positions[count]{};
+	gfx::CanonicalRigidVertex packed[count]{};
+	retained::VertexPackCtx ctx{positions, normals, nullptr, nullptr, nullptr, nullptr, packed};
+	packed[0].packedNormal = 0xDEADBEEFu;
+	for (int step = -511; step <= 511; ++step) {
+		const float edge = (static_cast<float>(step) + 0.5f) / 511.0f;
+		const float inf = std::numeric_limits<float>::infinity();
+		normals[1] = {edge, -edge, -0.0f};
+		normals[2] = {nextafterf(edge, -inf), nextafterf(edge, inf), edge};
+		normals[3] = {inf, -inf, 0.0f};
+		normals[4] = {1.0f, -2.0f, edge};
+		normals[5] = {-1.0f, 2.0f, -edge};
+		normals[6] = {edge, -edge, 1.0f};
+		retained::PackVertRange(1, count, &ctx);
+		for (uint32_t i = 1; i < count; ++i) {
+			const auto &n = normals[i];
+			assert(packed[i].packedNormal == (encode(n.x) | (encode(n.y) << 10u) | (encode(n.z) << 20u)));
+		}
+	}
+	assert(packed[0].packedNormal == 0xDEADBEEFu);
+	ctx.normals = nullptr;
+	retained::PackVertRange(count - 1, count, &ctx);
+	assert(packed[count - 1].packedNormal == 0u);
+	VirtualFree(memory, 0, MEM_RELEASE);
+}
+
+static void CheckExtractedBounds()
+{
+	using namespace mc;
+	uint16_t indices[258];
+	for (uint32_t i = 0; i < 258u; i += 3u) {
+		indices[i] = 0;
+		indices[i + 1u] = 1;
+		indices[i + 2u] = 7;
+	}
+	struct { rw::RpMeshHeader header; rw::RpMesh mesh; } meshes{{0, 1, 1, 3, 0}, {indices, 3, nullptr}};
+	rw::RwV3d positions[] = {{-2, -4, -6}, {2, 4, 6}, {80, 80, 80}};
+	rw::RwRGBA day[] = {{12, 7, 4, 255}, {12, 7, 4, 254}, {12, 7, 4, 0}};
+	rw::RpMorphTarget morph{};
+	morph.verts = positions;
+	Building building;
+	auto &geom = building.geom;
+	geom.mesh = &meshes.header;
+	geom.morphTarget = &morph;
+	geom.flags = rw::kRpGeomPrelit;
+	geom.numVertices = 3;
+	geom.preLitLum = day;
+	gfx::MeshRecorder dev;
+	retained::GeometryCache cache;
+	for (const uint32_t indexCount : {3u, 258u}) {
+		meshes.header.totalIndicesInMesh = meshes.mesh.numIndices = indexCount;
+		for (const uint8_t alpha : {uint8_t{254}, uint8_t{255}}) {
+			day[1].a = alpha;
+			const auto *entry = cache.GetOrExtract(&dev, &geom, false);
+			assert(entry && entry->submeshes.size() == 1 && entry->totalIndices == indexCount);
+			const auto &submesh = entry->submeshes[0];
+			assert(submesh.hasVertexAlpha == (alpha < 255));
+			const auto &s = submesh.localSphere;
+			assert(s[0] == 0.0f && s[1] == 0.0f && s[2] == 0.0f && s[3] == sqrtf(56.0f) + 0.05f);
+			cache.Clear();
+		}
+	}
+	geom.preLitLum = nullptr;
+	const auto *entry = cache.GetOrExtract(&dev, &geom, false);
+	assert(entry && !entry->submeshes[0].hasVertexAlpha);
+}
+
 int main()
 {
+	CheckPackedNormals();
+	CheckExtractedBounds();
 	using namespace mc;
 	uint16_t indices[] = {0, 1, 2};
 	struct { rw::RpMeshHeader header; rw::RpMesh mesh; } meshes{{0, 1, 1, 3, 0}, {indices, 3, nullptr}};

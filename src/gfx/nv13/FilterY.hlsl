@@ -125,12 +125,12 @@ float4 main(VsToPs inp) : SV_TARGET {
 	r0.z = exp2((r0.zzzz).x);
 	r0.w = (r0.zzzz * r1.yyyy + r0.wwww).w;
 	r0.x = (r0.zzzz + r0.xxxx).x;
-	r0.x = (abs((r0.xxxx).x) > 1e-20f ? rcp((r0.xxxx).x) : 0.0f);
+	// The center tap contributes one to the denominator.
+	r0.x = rcp(r0.x);
 	r0.x = (r0.xxxx * r0.wwww).x;
 	r1.y = pow(max(abs((abs(r0.xxxx)).x), 1e-12f), (c[12].xxxx).x);
 	r0.x = ((-r1.yyyy) + float4(0.000000000e+00, 1.000000000e+00, -2.469135820e-02, -9.876543280e-02).yyyy).x;
-	r0.y = (r0.yyyy + (-c[6].zzzz)).y;
-	r0.y = (c[6].zzzz * r1.xxxx + r0.yyyy).y;
+	r0.y = r1.x;
 	oColor = (r0.xxxx * (-r0.yyyy) + float4(0.000000000e+00, 1.000000000e+00, -2.469135820e-02, -9.876543280e-02).yyyy);
 	float4 _mcOut = oColor;
 	return _mcOut;

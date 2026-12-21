@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <utility>
 
 #include "nv13_shaders.h"
@@ -47,14 +48,13 @@ inline Constants MakeConstants(const D3DMATRIX &proj, float scale, UINT w, UINT 
 	const float radius = nearZ * 10.0f;
 	const float depthFalloff = nearZ * 512.0f;
 	Constants c{};
-	c[0] = {nearZ, farZ, 0.0f, 1.0f};
+	c[0] = {nearZ, farZ, nearZ * farZ, farZ - nearZ};
 	c[1] = {width, height, 1.0f / width, 1.0f / height};
 	c[2][1] = 3.2f;
 	c[3][3] = 0.05f;
 	c[4] = {0.5f * height * radius * p22, -1.0f / (radius * radius), atlasWidth - 1.0f, atlasHeight - 1.0f};
 	c[5] = {atlasWidth * 0.25f, atlasHeight * 0.25f, 4.0f / atlasWidth, 4.0f / atlasHeight};
 	c[6][1] = 1.0f / (depthFalloff * depthFalloff);
-	c[6][2] = 1.0f;
 	c[7][1] = 0.8f * 1.2011224f / nearZ;
 	c[8] = {atlasWidth, atlasHeight, 1.0f / atlasWidth, 1.0f / atlasHeight};
 	c[9] = {2.0f / p11, -2.0f / p22, (-1.0f - proj._31) / p11, (1.0f - proj._32) / p22};
@@ -94,10 +94,6 @@ public:
 		    FAILED(device->CreateVertexShader(kFullscreen, sizeof(kFullscreen), nullptr, &next.m_vs))) return false;
 		const D3D11_BUFFER_DESC cbDesc{sizeof(Constants), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
 		if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &next.m_cb))) return false;
-		const std::array<UINT, 4> reverseZ{0, 0, 0, 1};
-		const D3D11_BUFFER_DESC metaDesc{16, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
-		const D3D11_SUBRESOURCE_DATA metaData{reverseZ.data(), 0, 0};
-		if (FAILED(device->CreateBuffer(&metaDesc, &metaData, &next.m_reverseZ))) return false;
 		UINT support = 0;
 		if (SUCCEEDED(device->CheckFormatSupport(DXGI_FORMAT_R16G16_FLOAT, &support)) &&
 		    (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)) {
@@ -115,10 +111,15 @@ public:
 		m_width = m_height = 0;
 	}
 
-	void Upload(ID3D11DeviceContext *ctx, const D3DMATRIX &proj, float scale, UINT width, UINT height)
+	bool Upload(ID3D11DeviceContext *ctx, const D3DMATRIX &proj, float scale, UINT width, UINT height)
 	{
+		const std::array<float, 9> inputs{proj._11, proj._22, proj._31, proj._32, proj._33, proj._43, scale,
+		                                  static_cast<float>(width), static_cast<float>(height)};
+		if (std::memcmp(m_uploadedInputs.data(), inputs.data(), sizeof(inputs)) == 0) return false;
 		const Constants c = MakeConstants(proj, scale, width, height, (width + 3u) & ~3u, (height + 3u) & ~3u);
 		ctx->UpdateSubresource(m_cb.Get(), 0, nullptr, c.data(), 0, 0);
+		m_uploadedInputs = inputs;
+		return true;
 	}
 
 	bool Apply(ID3D11Device *device, ID3D11DeviceContext *ctx, ID3D11RenderTargetView *color,
@@ -137,7 +138,6 @@ public:
 		const UINT atlasW = (width + 3u) & ~3u;
 		const UINT atlasH = (height + 3u) & ~3u;
 		ctx->PSSetConstantBuffers(0, 1, m_cb.GetAddressOf());
-		ctx->PSSetConstantBuffers(1, 1, m_reverseZ.GetAddressOf());
 		ID3D11SamplerState *samplers[2]{point, point};
 		ctx->PSSetSamplers(0, 2, samplers);
 		ctx->IASetInputLayout(nullptr);
@@ -147,8 +147,6 @@ public:
 		ctx->OMSetDepthStencilState(depthOff, 0);
 		ctx->OMSetBlendState(opaque, nullptr, 0xFFFFFFFFu);
 		Draw(ctx, m_targets[Linear].rtv.Get(), width, height, msaa ? m_linearMs.Get() : m_linear.Get(), depth);
-		ID3D11Buffer *nullBuffer = nullptr;
-		ctx->PSSetConstantBuffers(1, 1, &nullBuffer);
 
 		auto *linear = m_targets[Linear].srv.Get();
 		const bool fused = high && m_filteredUav && m_filterXHighTiled;
@@ -172,6 +170,7 @@ public:
 			ctx->CSSetUnorderedAccessViews(0, 1, m_filteredUav.GetAddressOf(), nullptr);
 			ctx->Dispatch((width + 127u) / 128u, height, 1);
 			ID3D11UnorderedAccessView *nullUav = nullptr;
+			ID3D11Buffer *nullBuffer = nullptr;
 			ID3D11ShaderResourceView *nullSrvs[2]{};
 			ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
 			ctx->CSSetShaderResources(0, 2, nullSrvs);
@@ -182,6 +181,8 @@ public:
 		}
 		ctx->OMSetBlendState(multiply, nullptr, 0xFFFFFFFFu);
 		Draw(ctx, color, width, height, m_filterY.Get(), nullptr, m_targets[Filtered].srv.Get());
+		ID3D11ShaderResourceView *clear[2]{};
+		ctx->PSSetShaderResources(0, 2, clear);
 		ctx->OMSetRenderTargets(1, &color, dsv);
 		return true;
 	}
@@ -199,8 +200,6 @@ private:
 		ctx->PSSetShader(shader, nullptr, 0);
 		ctx->PSSetShaderResources(0, 2, sources);
 		ctx->Draw(3, 0);
-		ID3D11ShaderResourceView *clear[2]{};
-		ctx->PSSetShaderResources(0, 2, clear);
 	}
 
 	bool EnsureTargets(ID3D11Device *device, UINT width, UINT height, bool high)
@@ -231,10 +230,11 @@ private:
 	Microsoft::WRL::ComPtr<ID3D11VertexShader> m_vs;
 	Microsoft::WRL::ComPtr<ID3D11PixelShader> m_linear, m_linearMs, m_performance, m_normals, m_atlas,
 	                                        m_coarse, m_reinterleave, m_filterX, m_filterY;
-	Microsoft::WRL::ComPtr<ID3D11Buffer> m_cb, m_reverseZ;
+	Microsoft::WRL::ComPtr<ID3D11Buffer> m_cb;
 	Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_filterXTiled, m_filterXHighTiled;
 	Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_filteredUav;
 	std::array<Target, Count> m_targets;
+	std::array<float, 9> m_uploadedInputs{};
 	UINT m_width = 0;
 	UINT m_height = 0;
 	bool m_high = false;

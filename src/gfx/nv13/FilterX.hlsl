@@ -125,7 +125,8 @@ float4 main(VsToPs inp) : SV_TARGET {
 	r0.z = exp2((r0.zzzz).x);
 	r0.y = (r0.zzzz * r6.yyyy + r0.yyyy).y;
 	r0.x = (r0.zzzz + r0.xxxx).x;
-	r0.x = (abs((r0.xxxx).x) > 1e-20f ? rcp((r0.xxxx).x) : 0.0f);
+	// The center tap contributes one to the denominator.
+	r0.x = rcp(r0.x);
 	oColor.y = (r0.xxxx * r0.yyyy).y;
 	float4 _mcOut = oColor;
 	return _mcOut;

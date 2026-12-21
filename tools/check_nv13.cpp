@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11_1.h>
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <vector>
 
@@ -61,7 +63,8 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 	D3DMATRIX projection{};
 	projection._11 = 1.2f;
 	projection._22 = 1.5f;
-	projection._33 = varied ? 35.0f / 34.0f : 500.0f / 499.0f;
+	const float farZ = varied ? 35.0f : (distant ? 20000.0f : 500.0f);
+	projection._33 = farZ / (farZ - 1.0f);
 	projection._43 = -projection._33;
 	projection._34 = 1.0f;
 	std::vector<float> scene(width * height);
@@ -72,7 +75,11 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 				z += 0.4f * std::sin(static_cast<float>(x) * 0.1f) + 0.25f * std::sin(static_cast<float>(y) * 0.13f);
 				if (y > height * 3 / 4) z = 16.0f + static_cast<float>((x + 3 * y) % 65) * 0.25f;
 			}
-			if (distant && y < height / 2) z = 400.0f + static_cast<float>((x + y) % 73);
+			if (distant && y < height / 2) {
+				const float cutoff = 5.0f * static_cast<float>(height) * projection._22;
+				z = x < width / 3 ? 400.0f + static_cast<float>((x + y) % 73)
+					: (x < width * 2 / 3 ? cutoff + static_cast<float>(static_cast<int>(x % 9) - 4) : farZ);
+			}
 			scene[y * width + x] = 1.0f - (projection._33 + projection._43 / z);
 		}
 	}
@@ -86,15 +93,31 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 		desc.Usage = D3D11_USAGE_DEFAULT;
 		desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
 		ComPtr<ID3D11RenderTargetView> depthTarget;
-		ComPtr<ID3D11DeviceContext1> ctx1;
-		if (FAILED(ctx.As(&ctx1)) || FAILED(device->CreateTexture2D(&desc, nullptr, &depth)) ||
+		if (FAILED(device->CreateTexture2D(&desc, nullptr, &depth)) ||
 		    FAILED(device->CreateRenderTargetView(depth.Get(), nullptr, &depthTarget))) return false;
 		const float farSample[]{scene[0], 0, 0, 0};
-		const float nearSample[]{scene[width * (height / 2) + width / 2], 0, 0, 0};
-		const D3D11_RECT rect{static_cast<LONG>(width / 3 + 1), static_cast<LONG>(height / 5 + 1),
-		                     static_cast<LONG>(width * 2 / 3), static_cast<LONG>(height * 3 / 5)};
+		char nearShader[128]{};
+		std::snprintf(nearShader, sizeof(nearShader), "float main() : SV_Target { return %.9gf; }",
+		              scene[width * (height / 2) + width / 2]);
+		std::vector<uint8_t> bytecode;
+		ComPtr<ID3D11VertexShader> vs;
+		ComPtr<ID3D11PixelShader> ps;
+		using mc::gfx::nv13::kFullscreen;
+		if (!mc::gfx::CompileHlsl(nearShader, std::strlen(nearShader), "main", "ps_5_0", bytecode) ||
+		    FAILED(device->CreatePixelShader(bytecode.data(), bytecode.size(), nullptr, &ps)) ||
+		    FAILED(device->CreateVertexShader(kFullscreen, sizeof(kFullscreen), nullptr, &vs))) return false;
+		const auto x = width / 3 + 1, y = height / 5 + 1;
+		const D3D11_VIEWPORT rect{float(x), float(y), float(width * 2 / 3 - x), float(height * 3 / 5 - y), 0, 1};
 		ctx->ClearRenderTargetView(depthTarget.Get(), farSample);
-		ctx1->ClearView(depthTarget.Get(), nearSample, &rect, 1);
+		// Only the last sample in the rectangle contains the nearer surface.
+		ctx->OMSetBlendState(nullptr, nullptr, 1u << (samples - 1));
+		ctx->OMSetRenderTargets(1, depthTarget.GetAddressOf(), nullptr);
+		ctx->RSSetViewports(1, &rect);
+		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx->VSSetShader(vs.Get(), nullptr, 0);
+		ctx->PSSetShader(ps.Get(), nullptr, 0);
+		ctx->Draw(3, 0);
+		ctx->OMSetRenderTargets(0, nullptr, nullptr);
 	} else if (FAILED(device->CreateTexture2D(&desc, &data, &depth))) {
 		return false;
 	}
@@ -136,7 +159,14 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 		if (!used || aborted || FAILED(deferred->FinishCommandList(FALSE, &replay))) return false;
 		unsigned maps = 0;
 		pass.UpdateReplayClCbs(ctx.Get(), 1.0f, true, &maps);
+		if (maps != 0) {
+			std::fprintf(stderr, "Replay uploaded the same AO constants twice\n");
+			return false;
+		}
+		pass.UpdateReplayClCbs(ctx.Get(), 1.1f, false, &maps);
 		if (maps != 1) return false;
+		pass.UpdateReplayClCbs(ctx.Get(), 1.0f, false, &maps);
+		if (maps != 2) return false;
 		ctx->ExecuteCommandList(replay.Get(), FALSE);
 		ctx->OMSetRenderTargets(0, nullptr, nullptr);
 		if (resolved) ctx->ResolveSubresource(resolved.Get(), 0, color.Get(), 0, desc.Format);
@@ -168,9 +198,14 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 		std::printf("  Frame hash: %016llx\n", static_cast<unsigned long long>(hash));
 		if (minFlat < 249 || extreme >= 240 || darkened[mode] == 0 || !alphaPreserved) return false;
 		if (hardware) {
-			const double ms = MeasureReplay(device.Get(), ctx.Get(), replay.Get());
-			std::printf("  GPU AO passes: %.3f ms/frame\n", ms);
-			if (ms <= 0) return false;
+			if (MeasureReplay(device.Get(), ctx.Get(), replay.Get()) <= 0) return false;
+			std::array<double, 5> timings{};
+			for (auto &ms : timings) {
+				ms = MeasureReplay(device.Get(), ctx.Get(), replay.Get());
+				if (ms <= 0) return false;
+			}
+			std::sort(timings.begin(), timings.end());
+			std::printf("  GPU AO passes: %.3f ms/frame (%.3f to %.3f)\n", timings[2], timings.front(), timings.back());
 		}
 	}
 	pass.Shutdown();
@@ -180,8 +215,11 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 int main(int argc, char **argv)
 {
 	if (argc == 2 && std::strcmp(argv[1], "gpu") == 0)
-		return SmokeNv13(1920, 1080, 8, true) && SmokeNv13(1920, 1080, 1, true, true) &&
-		       SmokeNv13(1921, 1081, 1, true, false, true) ? 0 : 1;
-	return SmokeNv13(160, 128) && SmokeNv13(161, 129) && SmokeNv13(160, 128, 8) &&
+		return SmokeNv13(1920, 1080, 2, true) && SmokeNv13(1920, 1080, 4, true) &&
+		       SmokeNv13(1920, 1080, 8, true) && SmokeNv13(1920, 1080, 1, true, true) &&
+		       SmokeNv13(1921, 1081, 1, true, false, true) &&
+		       SmokeNv13(2560, 1440, 1, true, true) ? 0 : 1;
+	return SmokeNv13(160, 128) && SmokeNv13(161, 129) &&
+	       SmokeNv13(160, 128, 2) && SmokeNv13(160, 128, 4) && SmokeNv13(160, 128, 8) &&
 	       SmokeNv13(167, 135, 1, false, true) && SmokeNv13(163, 131, 1, false, false, true) ? 0 : 1;
 }

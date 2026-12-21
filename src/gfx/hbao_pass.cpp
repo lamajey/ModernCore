@@ -34,6 +34,7 @@ struct alignas(16) HbaoCb {
 };
 static_assert(sizeof(HbaoCb) == 112);
 
+#ifndef MC_NV13_TEST
 #if !defined(MC_HAS_PRECOMPILED_SHADERS)
 static const char kHbaoHlsl[] = R"HLSL(
 cbuffer HbaoCb : register(b0) {
@@ -439,6 +440,7 @@ bool CompileShaderVec(const char *entry, const char *target, std::vector<uint8_t
 {
 	return CompileHlsl(kHbaoHlsl, sizeof(kHbaoHlsl) - 1u, entry, target, outBc, false);
 }
+#endif
 
 void FillHbaoCb(HbaoCb &cb, float p11, float p22, float p31, float p32, float revA, float revB,
                 uint32_t rtW, uint32_t rtH, uint32_t aoW, uint32_t aoH, bool highQ, float fogEnd,
@@ -529,6 +531,7 @@ bool HbaoPass::EnsureShaders()
 	if (m_shadersOk) return true;
 	if (m_shaderErr || !m_dev) return false;
 
+#ifndef MC_NV13_TEST
 	std::vector<uint8_t> vsB, lzB, dzB, medB, hiB, blurB, blurApplyB, appB;
 	const bool ok = CompileShaderVec("VsFull",    "vs_4_0", vsB) &&
 	                CompileShaderVec("PsLinZ",    "ps_4_0", lzB) &&
@@ -569,6 +572,7 @@ bool HbaoPass::EnsureShaders()
 		if (FAILED(m_dev->CreateBuffer(&cbd, nullptr, &m_cbPass[i])) || !m_cbPass[i])
 			allCbsOk = false;
 	}
+#endif
 
 	D3D11_SAMPLER_DESC sd{};
 	sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -576,8 +580,10 @@ bool HbaoPass::EnsureShaders()
 	sd.MaxLOD = D3D11_FLOAT32_MAX;
 	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
 	m_dev->CreateSamplerState(&sd, &m_smpPoint);
+#ifndef MC_NV13_TEST
 	sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
 	m_dev->CreateSamplerState(&sd, &m_smpLinear);
+#endif
 
 	D3D11_BLEND_DESC bd{};
 	bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
@@ -603,14 +609,19 @@ bool HbaoPass::EnsureShaders()
 	rd.CullMode = D3D11_CULL_NONE;
 	m_dev->CreateRasterizerState(&rd, &m_rsNoCull);
 
-	m_shadersOk = (m_vsFull && m_psLinZ && m_psDownZ && m_psHbaoMed && m_psHbaoHi && m_psBlur && m_psBlurApply && m_psApply &&
-	               allCbsOk && m_smpPoint && m_smpLinear && m_blendOff && m_blendMul && m_dsOff && m_rsNoCull);
+	m_shadersOk = m_smpPoint && m_blendOff && m_blendMul && m_dsOff && m_rsNoCull;
+#ifndef MC_NV13_TEST
+	m_shadersOk = m_shadersOk && m_vsFull && m_psLinZ && m_psDownZ && m_psHbaoMed && m_psHbaoHi &&
+	              m_psBlur && m_psBlurApply && m_psApply && allCbsOk && m_smpLinear;
+#endif
 	if (!m_shadersOk) {
 		m_shaderErr = true;
 		LogError("HbaoPass: initialization failed");
 		return false;
 	}
+#ifndef MC_NV13_TEST
 	LogInfo("HbaoPass: native D3D11 GTAO/HBAO+ (%u-mip Linear-Z) ready", kLinZMips);
+#endif
 	return true;
 }
 
@@ -696,9 +707,9 @@ void HbaoPass::UpdateReplayClCbs(ID3D11DeviceContext *immCtx, float projScale, b
 
 #ifdef MC_NV13_TEST
 	if (m_dev) {
-		m_nv13.Upload(immCtx, m_clProj, effScale, m_clRtW, m_clRtH);
+		const bool uploaded = m_nv13.Upload(immCtx, m_clProj, effScale, m_clRtW, m_clRtH);
 		m_clLastProjScale = projScale;
-		if (outMaps) ++(*outMaps);
+		if (uploaded && outMaps) ++(*outMaps);
 		return;
 	}
 #endif

@@ -27,15 +27,12 @@ float4 main(VsToPs inp) : SV_TARGET {
 	r0.yz = (vCol0.xxyw * c[5].xxyw + r1.yyyy).yz;
 	r0.yz = (r0 * r1.zzzz + phase.xxyw).yz;
 	r0.yz = (r0 * c[1].xzww).yz;
-	r3 = g_tex1.SampleLevel(g_smp1, (r0.yzzw).xy, 0);
 	r0.w = (abs((r0.xxxx).x) > 1e-20f ? rcp((r0.xxxx).x) : 0.0f);
 	r1.z = (r0.wwww * c[4].xxxx).z;
 	r0.w = (c[4].xxxx * r0.wwww + r1.wwww).w;
-	if ((r1.zzzz).x < ((-float4(2.499800030e-01, -5.000000000e-01, 4.000000000e+00, -1.000000000e+00).wwww)).x) {
-	r4 = ((-float4(2.499800030e-01, -5.000000000e-01, 4.000000000e+00, -1.000000000e+00).wwww));
-	} else {
-	r4 = (float4(0.000000000e+00, 2.000000000e+00, -1.000000000e+00, 6.250000000e-02).xxxx);
-	}
+	// Beyond the one-pixel radius the reference shader discards all AO taps.
+	[branch] if (!(r0.w >= 0.0f)) return r1.z < 1.0f ? 1.0f : 0.0f;
+	r3 = g_tex1.SampleLevel(g_smp1, (r0.yzzw).xy, 0);
 	r3.xyz = (r3 * float4(0.000000000e+00, 2.000000000e+00, -1.000000000e+00, 6.250000000e-02).yyyy + float4(0.000000000e+00, 2.000000000e+00, -1.000000000e+00, 6.250000000e-02).zzzz).xyz;
 	r2.w = (r1.zzzz * float4(0.000000000e+00, 2.000000000e+00, -1.000000000e+00, 6.250000000e-02).wwww).w;
 	r5.xyz = (float4(8.660253880e-01, 5.000000000e-01, 0.000000000e+00, 1.200000000e+01)).xyz;
@@ -352,7 +349,7 @@ float4 main(VsToPs inp) : SV_TARGET {
 	r0.x = (r3.wwww * float4(8.660253880e-01, 5.000000000e-01, 0.000000000e+00, 1.200000000e+01).wwww + r0.xxxx).x;
 	r0.x = (r0.xxxx * c[2].yyyy).x;
 	r0.x = (r0.xxxx * (-float4(4.166666790e-02, 1.000000000e+00, 0.000000000e+00, 0.000000000e+00).xxxx) + float4(4.166666790e-02, 1.000000000e+00, 0.000000000e+00, 0.000000000e+00).yyyy).x;
-	oColor = ((r0.wwww >= 0.0f) ? (r0.xxxx) : (r4));
+	oColor = r0.xxxx;
 	float4 _mcOut = oColor;
 	return _mcOut;
 }

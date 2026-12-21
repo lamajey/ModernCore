@@ -53,7 +53,7 @@ cbuffer RetainedFrameCB : register(b0) {
 	float4 sunDirFlags;  // xyz=sunDir, w<0 skips a failed motion buffer
 	float4 sunColor;     // rgb=sun diffuse
 	float4 ambientColor; // rgb=ambient
-	float4 fogColor;     // rgb=fog color, w=fogStart
+	float4 fogColor;     // rgb=fog color, w=1 for linear W-table fog
 	float4 fogParams;    // x=fogEnd, y=invFogRange, z=hiZWidth, w=hiZHeight
 	uint4  counts;       // x=drawCount, y=phase (0=P1, 1=P2, 2=Direct), z=hiZMips, w=srcH_or_base
 	float4 motionParams; // x=subTickBackAlpha (1 - alpha), yzw=ColourFilter rgb mul
@@ -76,6 +76,26 @@ StructuredBuffer<GpuMotionDelta> g_motions     : register(t7);
 SamplerState                     g_smpLinear   : register(s0);
 
 struct VsOut { float4 pos : SV_POSITION; float4 color : COLOR0; float2 uv0 : TEXCOORD0; float fog : TEXCOORD1; nointerpolation uint texSlice : TEXCOORD2; nointerpolation uint flags : TEXCOORD3; nointerpolation float alphaRef : TEXCOORD4; float4 envTc : TEXCOORD5; float3 specCol : TEXCOORD6; };
+
+float RetainedLinearFog(float depth)
+{
+	if (fogParams.y != 0.0f) return saturate((fogParams.x - depth) * fogParams.y);
+	return (fogParams.x <= 5.0f || depth < fogParams.x) ? 1.0f : 0.0f;
+}
+
+float RetainedVertexFog(uint flags, float3 posRel)
+{
+	if ((flags & 16u) == 0u) return 1.0f;
+	// A negative interpolant marks draws whose fog must be evaluated at the pixel.
+	if (fogColor.w > 0.5f) return -1.0f;
+	float viewZ = abs(dot(posRel, float3(mView[0][2], mView[1][2], mView[2][2])));
+	return RetainedLinearFog(viewZ);
+}
+
+float ResolveRetainedFog(float vertexFog, float clipW)
+{
+	return vertexFog < 0.0f ? RetainedLinearFog(abs(clipW)) : saturate(vertexFog);
+}
 
 float4 UnpackRgba8(uint p)
 {
@@ -218,12 +238,7 @@ VsOut VsRetainedRigid(RigidVsIn inp)
 
 	o.uv0 = inp.uv0;
 
-	float fogF = 1.0f;
-	if ((d.flags & 16u) && fogParams.y != 0.0f) {
-		float viewZ = abs(dot(posRel, float3(mView[0][2], mView[1][2], mView[2][2])));
-		fogF = (fogParams.y > 0.0f) ? saturate((fogParams.x - viewZ) * fogParams.y) : ((viewZ < fogParams.x) ? 1.0f : 0.0f);
-	}
-	o.fog      = fogF;
+	o.fog      = RetainedVertexFog(d.flags, posRel);
 	o.texSlice = d.texSlice;
 	o.flags    = d.flags;
 	o.alphaRef = d.alphaRef;
@@ -291,12 +306,7 @@ VsOutOpaque VsRetainedMergedOpaque(MergedVsIn inp)
 	} else {
 		o.color = float4(saturate(vCol.rgb * mCol.rgb), vCol.a * mCol.a);
 	}
-	float fogF = 1.0f;
-	if ((d.flags & 16u) && fogParams.y != 0.0f) {
-		float viewZ = abs(dot(posRel, float3(mView[0][2], mView[1][2], mView[2][2])));
-		fogF = (fogParams.y > 0.0f) ? saturate((fogParams.x - viewZ) * fogParams.y) : ((viewZ < fogParams.x) ? 1.0f : 0.0f);
-	}
-	o.uvFog = float3(asfloat(v1.zw), fogF);
+	o.uvFog = float3(asfloat(v1.zw), RetainedVertexFog(d.flags, posRel));
 	o.texSlice = d.texSlice;
 	return o;
 }
@@ -316,7 +326,7 @@ float4 FinishPs(VsOut inp, float4 tex)
 	float4 col = (inp.flags & 1u) ? (tex * inp.color) : inp.color;
 	float fw = fwidth(col.a);
 	if (inp.flags & 8u) { if (col.a <= inp.alphaRef) discard; if (inp.alphaRef > 0.05f && inp.alphaRef < 0.45f && fw > 1e-4f) col.a *= saturate((col.a - inp.alphaRef) / fw); }
-	if (inp.flags & 16u) col.rgb = lerp(fogColor.rgb, col.rgb, saturate(inp.fog));
+	if (inp.flags & 16u) col.rgb = lerp(fogColor.rgb, col.rgb, ResolveRetainedFog(inp.fog, inp.pos.w));
 	col.rgb = saturate(col.rgb) * motionParams.yzw;
 	return col;
 }
@@ -324,14 +334,14 @@ float4 FinishPs(VsOut inp, float4 tex)
 float4 FinishPsOpaque(VsOut inp, float4 tex)
 {
 	float4 col = (inp.flags & 1u) ? (tex * inp.color) : inp.color;
-	if (inp.flags & 16u) col.rgb = lerp(fogColor.rgb, col.rgb, saturate(inp.fog));
+	if (inp.flags & 16u) col.rgb = lerp(fogColor.rgb, col.rgb, ResolveRetainedFog(inp.fog, inp.pos.w));
 	col.rgb = saturate(col.rgb) * motionParams.yzw;
 	return col;
 }
 
 float4 PsRetainedArray(VsOut inp) : SV_TARGET { return FinishPs(inp, (inp.flags & 1u) ? g_texArray.Sample(g_smpLinear, float3(inp.uv0, (float)inp.texSlice)) : float4(1, 1, 1, 1)); }
 float4 PsRetainedSingle(VsOut inp) : SV_TARGET { return FinishPs(inp, (inp.flags & 1u) ? g_texSingle.Sample(g_smpLinear, inp.uv0) : float4(1, 1, 1, 1)); }
-float4 FinishPsMsaa(VsOut inp, float4 tex) { float4 col = (inp.flags & 1u) ? (tex * inp.color) : inp.color; if ((inp.flags & 8u) && col.a <= inp.alphaRef) discard; if (inp.flags & 16u) col.rgb = lerp(fogColor.rgb, col.rgb, saturate(inp.fog)); col.rgb = saturate(col.rgb) * motionParams.yzw; return col; }
+float4 FinishPsMsaa(VsOut inp, float4 tex) { float4 col = (inp.flags & 1u) ? (tex * inp.color) : inp.color; if ((inp.flags & 8u) && col.a <= inp.alphaRef) discard; if (inp.flags & 16u) col.rgb = lerp(fogColor.rgb, col.rgb, ResolveRetainedFog(inp.fog, inp.pos.w)); col.rgb = saturate(col.rgb) * motionParams.yzw; return col; }
 float4 PsRetainedArrayMsaa(VsOut inp, uint sid : SV_SampleIndex) : SV_TARGET { float2 uv = EvaluateAttributeAtSample(inp.uv0, sid); return FinishPsMsaa(inp, (inp.flags & 1u) ? g_texArray.Sample(g_smpLinear, float3(uv, (float)inp.texSlice)) : float4(1, 1, 1, 1)); }
 float4 PsRetainedSingleMsaa(VsOut inp, uint sid : SV_SampleIndex) : SV_TARGET { float2 uv = EvaluateAttributeAtSample(inp.uv0, sid); return FinishPsMsaa(inp, (inp.flags & 1u) ? g_texSingle.Sample(g_smpLinear, uv) : float4(1, 1, 1, 1)); }
 
@@ -346,7 +356,7 @@ float4 PsRetainedArrayOpaque(VsOut inp) : SV_TARGET
 float4 PsRetainedArrayMergedOpaque(VsOutOpaque inp) : SV_TARGET
 {
 	float4 col = g_texArray.Sample(g_smpLinear, float3(inp.uvFog.xy, (float)inp.texSlice)) * inp.color;
-	col.rgb = saturate(lerp(fogColor.rgb, col.rgb, inp.uvFog.z)) * motionParams.yzw;
+	col.rgb = saturate(lerp(fogColor.rgb, col.rgb, ResolveRetainedFog(inp.uvFog.z, inp.pos.w))) * motionParams.yzw;
 	return col;
 }
 
@@ -355,7 +365,7 @@ float4 PsRetainedArrayMergedCutout(VsOutCutout inp) : SV_TARGET
 	float4 col = g_texArray.Sample(g_smpLinear, float3(inp.uvFog.xy, (float)inp.texSlice)) * inp.color;
 	float fw = fwidth(col.a);
 	if (inp.alphaRef >= 0.0f) { if (col.a <= inp.alphaRef) discard; if (inp.alphaRef > 0.05f && inp.alphaRef < 0.45f && fw > 1e-4f) col.a *= saturate((col.a - inp.alphaRef) / fw); }
-	col.rgb = saturate(lerp(fogColor.rgb, col.rgb, inp.uvFog.z)) * motionParams.yzw;
+	col.rgb = saturate(lerp(fogColor.rgb, col.rgb, ResolveRetainedFog(inp.uvFog.z, inp.pos.w))) * motionParams.yzw;
 	return col;
 }
 float4 PsRetainedArrayMergedCutoutMsaa(VsOutCutout inp, uint sid : SV_SampleIndex) : SV_TARGET
@@ -363,7 +373,7 @@ float4 PsRetainedArrayMergedCutoutMsaa(VsOutCutout inp, uint sid : SV_SampleInde
 	float2 uv = EvaluateAttributeAtSample(inp.uvFog, sid).xy;
 	float4 col = g_texArray.Sample(g_smpLinear, float3(uv, (float)inp.texSlice)) * inp.color;
 	if (inp.alphaRef >= 0.0f && col.a <= inp.alphaRef) discard;
-	col.rgb = saturate(lerp(fogColor.rgb, col.rgb, inp.uvFog.z)) * motionParams.yzw;
+	col.rgb = saturate(lerp(fogColor.rgb, col.rgb, ResolveRetainedFog(inp.uvFog.z, inp.pos.w))) * motionParams.yzw;
 	return col;
 }
 
@@ -384,7 +394,7 @@ float4 FinishPsCar(VsOut inp, float4 tex)
 		col.rgb = (inp.flags & 65536u) ? lerp(col.rgb, envRgb, inp.envTc.w) : saturate(col.rgb + envRgb * inp.envTc.w);
 	}
 	col.rgb = saturate(col.rgb + inp.specCol);
-	if (inp.flags & 16u) col.rgb = lerp(fogColor.rgb, col.rgb, saturate(inp.fog));
+	if (inp.flags & 16u) col.rgb = lerp(fogColor.rgb, col.rgb, ResolveRetainedFog(inp.fog, inp.pos.w));
 	col.rgb = saturate(col.rgb) * motionParams.yzw;
 	return col;
 }
@@ -501,12 +511,7 @@ VsOut VsRetainedSkinned(SkinnedVsIn inp)
 	}
 
 	o.uv0 = inp.uv0;
-	float fogF = 1.0f;
-	if ((d.flags & 16u) && fogParams.y != 0.0f) {
-		float viewZ = abs(dot(posRel, float3(mView[0][2], mView[1][2], mView[2][2])));
-		fogF = (fogParams.y > 0.0f) ? saturate((fogParams.x - viewZ) * fogParams.y) : ((viewZ < fogParams.x) ? 1.0f : 0.0f);
-	}
-	o.fog      = fogF;
+	o.fog      = RetainedVertexFog(d.flags, posRel);
 	o.texSlice = d.texSlice;
 	o.flags    = d.flags;
 	o.alphaRef = d.alphaRef;
@@ -565,12 +570,7 @@ Im3DVsOut VsRetainedIm3D(Im3DVsIn inp)
 	o.pos   = clip;
 	o.color = inp.color;
 	o.uv    = inp.uv;
-	float fogF = 1.0f;
-	if ((d.flags & 16u) && fogParams.y != 0.0f) {
-		float viewZ = abs(dot(posRel, float3(mView[0][2], mView[1][2], mView[2][2])));
-		fogF = (fogParams.y > 0.0f) ? saturate((fogParams.x - viewZ) * fogParams.y) : ((viewZ < fogParams.x) ? 1.0f : 0.0f);
-	}
-	o.fog      = fogF;
+	o.fog      = RetainedVertexFog(d.flags, posRel);
 	o.flags    = d.flags;
 	o.alphaRef = d.alphaRef;
 	return o;
@@ -580,7 +580,7 @@ float4 PsRetainedIm3D(Im3DVsOut inp) : SV_TARGET
 {
 	float4 col = (inp.flags & 1u) ? (g_texSingle.Sample(g_smpLinear, inp.uv) * inp.color) : inp.color;
 	if (inp.flags & 8u) { if (col.a <= inp.alphaRef) discard; }
-	if (inp.flags & 16u) col.rgb = (inp.flags & 512u) ? (col.rgb * saturate(inp.fog)) : lerp(fogColor.rgb, col.rgb, saturate(inp.fog));
+	if (inp.flags & 16u) col.rgb = (inp.flags & 512u) ? (col.rgb * ResolveRetainedFog(inp.fog, inp.pos.w)) : lerp(fogColor.rgb, col.rgb, ResolveRetainedFog(inp.fog, inp.pos.w));
 	col.rgb = saturate(col.rgb) * ((inp.flags & 1024u) ? float3(1.0f, 1.0f, 1.0f) : motionParams.yzw);
 	return col;
 }
@@ -589,7 +589,7 @@ float4 PsRetainedIm3D(Im3DVsOut inp) : SV_TARGET
 float4 PsRetainedIm3DOpaque(Im3DVsOut inp) : SV_TARGET
 {
 	float4 col = (inp.flags & 1u) ? (g_texSingle.Sample(g_smpLinear, inp.uv) * inp.color) : inp.color;
-	if (inp.flags & 16u) col.rgb = (inp.flags & 512u) ? (col.rgb * saturate(inp.fog)) : lerp(fogColor.rgb, col.rgb, saturate(inp.fog));
+	if (inp.flags & 16u) col.rgb = (inp.flags & 512u) ? (col.rgb * ResolveRetainedFog(inp.fog, inp.pos.w)) : lerp(fogColor.rgb, col.rgb, ResolveRetainedFog(inp.fog, inp.pos.w));
 	col.rgb = saturate(col.rgb) * motionParams.yzw;
 	return col;
 }

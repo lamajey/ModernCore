@@ -96,10 +96,9 @@ void FillFrameCbNoFrustum(const RetainedFrameEnv &env, float subTickBackAlpha, c
 	cb.fogColor[0]     = env.fogColor[0];
 	cb.fogColor[1]     = env.fogColor[1];
 	cb.fogColor[2]     = env.fogColor[2];
-	cb.fogColor[3]     = env.fogStart;
-	const float fogSpan = env.fogEnd - env.fogStart;
+	cb.fogColor[3]     = static_cast<float>(env.linearTableFog);
 	cb.fogParams[0]    = env.fogEnd;
-	cb.fogParams[1]    = (fogSpan > 1e-4f) ? (1.0f / fogSpan) : ((env.fogEnd > 5.0f) ? -1.0f : 0.0f);
+	cb.fogParams[1]    = LinearFogInvSpan(env.fogStart, env.fogEnd);
 	cb.motionParams[0] = subTickBackAlpha;
 	cb.motionParams[1] = cfMul[0];
 	cb.motionParams[2] = cfMul[1];
@@ -275,7 +274,7 @@ bool RetainedGpuRenderer::IsReplayViewInWideGuard(const D3DMATRIX &liveView, flo
 
 void RetainedGpuRenderer::EnsureFrameCbUploaded(const RetainedFrameEnv &env, FrameCB &outCb, bool wideGpuFrustum)
 {
-	static_assert(offsetof(RetainedFrameEnv, rtWidth) == 200, "RetainedFrameEnv must have no padding before rtWidth");
+	static_assert(offsetof(RetainedFrameEnv, rtWidth) == 204, "RetainedFrameEnv must have no padding before rtWidth");
 	const bool usePending = m_hasPendingRawEnv;
 	m_hasPendingRawEnv    = false;
 

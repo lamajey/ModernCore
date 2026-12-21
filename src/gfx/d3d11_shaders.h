@@ -9,6 +9,13 @@
 
 namespace mc::gfx {
 
+constexpr float LinearFogInvSpan(float start, float end)
+{
+	// D3D9 preserves the direction of a nonzero range as weather crosses fogEnd.
+	const float span = end - start;
+	return (span > 0.0f || span < 0.0f) ? 1.0f / span : 0.0f;
+}
+
 struct HudTileVert {
 	float x, y, u, v;
 };

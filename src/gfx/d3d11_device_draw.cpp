@@ -554,6 +554,7 @@ void ProxyD3D11Device9::FillRetainedFrameEnv(RetainedFrameEnv &outEnv)
 	outEnv.fogColor[2] = ((fog >>  0) & 0xFFu) / 255.0f;
 	memcpy(&outEnv.fogStart, &m_rs[D3DRS_FOGSTART], 4);
 	memcpy(&outEnv.fogEnd,   &m_rs[D3DRS_FOGEND],   4);
+	outEnv.linearTableFog = (m_rs[D3DRS_FOGTABLEMODE] == D3DFOG_LINEAR && fabsf(m_proj._34) > 0.5f && fabsf(m_proj._44) < 0.5f) ? 1u : 0u;
 	outEnv.rtWidth  = m_curRT ? m_curRT->Desc().Width  : m_pp.BackBufferWidth;
 	outEnv.rtHeight = m_curRT ? m_curRT->Desc().Height : m_pp.BackBufferHeight;
 }

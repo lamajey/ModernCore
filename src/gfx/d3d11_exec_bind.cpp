@@ -735,8 +735,7 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 			const DWORD ftm = m_rs[D3DRS_FOGTABLEMODE], fvm = m_rs[D3DRS_FOGVERTEXMODE];
 			uint32_t mCode = (ftm != 0u) ? ((ftm == D3DFOG_EXP) ? 2u : ((ftm == D3DFOG_EXP2) ? 3u : 1u))
 			               : ((!useCustomVs || m_vs->Compiled().wroteFog) ? 4u : ((fvm != 0u) ? ((fvm == D3DFOG_EXP) ? 2u : ((fvm == D3DFOG_EXP2) ? 3u : 1u)) : 0u));
-			const float span = fEnd - fStart;
-			const float invSpan = (span > 1e-4f) ? (1.0f / span) : ((fEnd > 5.0f) ? 1e6f : 0.0f);
+			const float invSpan = LinearFogInvSpan(fStart, fEnd);
 			const bool fogOn = g_cfg.shaderFog && (mCode != 0u) && (m_rs[D3DRS_FOGENABLE] != 0u) && !isRhw && (m_rs[D3DRS_ZENABLE] != 0u) && IsPerspective3DProj(m_proj) && ((mCode != 1u) || (fEnd > 5.0f));
 			if (!fogOn) {
 				if (!prepSkip && m_cbPsFogOff && m_boundPsFogObj != m_cbPsFogOff) { m_ctx->PSSetConstantBuffers(3, 1, &m_cbPsFogOff); m_boundPsFogObj = m_cbPsFogOff; m_boundPsFogRingFirst = 0xFFFFFFFFu; }
@@ -847,11 +846,10 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 					memcpy(&fStart, &m_rs[D3DRS_FOGSTART], 4);
 					memcpy(&fEnd,   &m_rs[D3DRS_FOGEND],   4);
 					memcpy(&fDens,  &m_rs[D3DRS_FOGDENSITY], 4);
-					const float span = fEnd - fStart;
 					const bool isPersp = (fabsf(m_proj._34) > 0.5f && fabsf(m_proj._44) < 0.5f);
 					const float modeCode = (tfm == D3DFOG_LINEAR) ? 1.0f : ((tfm == D3DFOG_EXP) ? 2.0f : 3.0f);
 					pcb.fogParams[0] = fEnd;
-					pcb.fogParams[1] = (fabsf(span) > 1e-6f) ? (1.0f / span) : 0.0f;
+				pcb.fogParams[1] = LinearFogInvSpan(fStart, fEnd);
 					pcb.fogParams[2] = fDens;
 					pcb.fogParams[3] = (isPersp ? 0.0f : 4.0f) + modeCode;
 				}

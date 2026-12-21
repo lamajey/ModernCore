@@ -270,7 +270,7 @@ VsToPs VsFfp3D(FfpVsIn inp)
 	if (flags.x & kStateFogEn) {
 		uint fMode = (flags.y >> 8u) & 3u;
 		float fd = abs(posV.z);
-		if (fMode == 3u)      fogF = (fogParams.w > 0.0f) ? saturate((fogParams.y - fd) * fogParams.w) : ((fogParams.w < 0.0f && fd >= fogParams.y) ? 0.0f : 1.0f);
+		if (fMode == 3u)      fogF = (fogParams.w != 0.0f) ? saturate((fogParams.y - fd) * fogParams.w) : ((fogParams.y > 5.0f && fd >= fogParams.y) ? 0.0f : 1.0f);
 		else if (fMode == 1u) fogF = exp(-fd * fogParams.z);
 		else if (fMode == 2u) fogF = exp(-fd * fd * fogParams.z * fogParams.z);
 	}
@@ -478,8 +478,8 @@ float EvalFfpFog(VsToPs inp)
 	float d = (wm < 4.5f) ? abs(inp.pos.w) : saturate(1.0f - inp.pos.z);
 	float m = (wm < 4.5f) ? wm : (wm - 4.0f);
 	if (m < 1.5f) {
-		// Match the world-space vertex and retained paths on collapsed ranges. Ortho uses normalized Z.
-		if (wm < 4.5f && psFogParams.y <= 0.0f)
+		// Only an equal range is a cutoff. D3D9 keeps the sign of a reversed range.
+		if (wm < 4.5f && psFogParams.y == 0.0f)
 			return (psFogParams.x <= 5.0f || d < psFogParams.x) ? 1.0f : 0.0f;
 		return (psFogParams.y != 0.0f) ? saturate((psFogParams.x - d) * psFogParams.y) : ((d < psFogParams.x) ? 1.0f : 0.0f);
 	}

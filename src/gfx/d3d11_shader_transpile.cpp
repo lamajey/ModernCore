@@ -16,7 +16,7 @@ namespace {
 
 // Persistent disk DXBC shader cache (eliminates 25-50ms D3DCompile hitches on Amazing/Arizona).
 constexpr uint32_t kShaderCacheMagic = 0x4353434Du; // "MCSC"
-constexpr uint32_t kShaderCacheVer   = 16u; // v16: preserve SM3 sampler channel selection before alpha testing.
+constexpr uint32_t kShaderCacheVer   = 17u; // v17: equal linear W-fog endpoints use a cutoff.
 constexpr uint32_t kMaxShaderCacheBytes = 64u * 1024u * 1024u;
 
 struct DiskShaderRecHdr {
@@ -1095,7 +1095,7 @@ bool TranspileD3D9Shader(ID3D11Device *dev, const DWORD *bc, size_t dwords, Tran
 		} else {
 			float _d = abs(inp.pos.w);
 			[branch] if (psFogParams.w < 1.5f) {
-				_f = saturate((psFogParams.x - _d) * psFogParams.y);
+				_f = psFogParams.y != 0.0f ? saturate((psFogParams.x - _d) * psFogParams.y) : (_d < psFogParams.x ? 1.0f : 0.0f);
 			} else {
 				float _e = _d * psFogParams.z;
 				_f = exp(-((psFogParams.w < 2.5f) ? _e : (_e * _e)));

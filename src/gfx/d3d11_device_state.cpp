@@ -509,7 +509,7 @@ HRESULT STDMETHODCALLTYPE ProxyD3D11Device9::SetRenderState(D3DRENDERSTATETYPE s
 		return D3D_OK;
 	}
 	if (m_rs[s] == val) return D3D_OK;
-	if (state == D3DRS_FOGCOLOR || state == D3DRS_FOGSTART || state == D3DRS_FOGEND)
+	if (state == D3DRS_FOGCOLOR || state == D3DRS_FOGSTART || state == D3DRS_FOGEND || state == D3DRS_FOGTABLEMODE)
 		FlushRetainedIfPending();
 	else if (state == D3DRS_AMBIENT)
 		FlushRetainedIfLit();

@@ -299,12 +299,12 @@ void SuiteB_AdaptiveAnisoAndExecutorInvariants()
 	const std::string transSrc  = ReadWholeFile("src/gfx/d3d11_shader_transpile.cpp");
 	Check(!replaySrc.empty() && !bindSrc.empty() && !transSrc.empty(), "Failed to read src/gfx sources");
 
-	// 1. Transpiler must apply vsMeta.zw half-pixel offset and bump cache version >= 15.
+	// 1. Transpiler must apply the half-pixel offset and invalidate old DXBC.
 	Check(transSrc.find("asfloat(vsMeta.zw)") != std::string::npos,
 	      "d3d11_shader_transpile.cpp must apply asfloat(vsMeta.zw) * oPos.w");
-	Check(transSrc.find("kShaderCacheVer   = 16u") != std::string::npos ||
-	      transSrc.find("kShaderCacheVer = 16u") != std::string::npos,
-	      "Cache v16 must invalidate shaders missing half-pixel offsets or SM3 sampler swizzles");
+	Check(transSrc.find("kShaderCacheVer   = 17u") != std::string::npos ||
+	      transSrc.find("kShaderCacheVer = 17u") != std::string::npos,
+	      "Cache v17 must invalidate DXBC compiled before the linear fog cutoff fix");
 
 	// 2. GetImmutableMetaCb must NOT truncate c/d to 8 bits (0xFFu), which collides 1/2560 vs 1/1280 float bits.
 	Check(replaySrc.find("(static_cast<uint64_t>(c) & 0xFFu)") == std::string::npos,

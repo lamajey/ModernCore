@@ -175,6 +175,7 @@ struct RetainedFrameEnv {
 	float     fogColor[3];
 	float     fogStart;
 	float     fogEnd;
+	uint32_t  linearTableFog;
 	uint32_t  rtWidth;
 	uint32_t  rtHeight;
 };

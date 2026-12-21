@@ -362,19 +362,21 @@ void TestSuiteBC_RetainedPrelightFogAndMsaa(ID3D11Device *dev, ID3D11DeviceConte
 	const D3DMATRIX proj = MakePerspRevZ(0.5f, 1000.0f);
 
 	auto renderOne = [&](float dnBalance, float zDepth, uint32_t drawFlags, ID3D11PixelShader *ps,
-	                     ID3D11RenderTargetView *targetRtv, const float clearCol[4], uint32_t matColor = 0xFFFFFFFFu) {
+	                     ID3D11RenderTargetView *targetRtv, const float clearCol[4], uint32_t matColor = 0xFFFFFFFFu,
+	                     float fogEnd = 150.0f, float invFogRange = 0.01f, bool tableFog = false, float zSlope = 0.0f) {
 		TestRetFrameCB fcb{};
 		fcb.mViewProj = proj;
 		fcb.mView = IdentityMat();
 		fcb.camPosDn[3] = dnBalance;
-		fcb.fogColor[0] = 0.4f; fcb.fogColor[1] = 0.6f; fcb.fogColor[2] = 0.9f; fcb.fogColor[3] = 50.0f; // fogStart=50
-		fcb.fogParams[0] = 150.0f; // fogEnd=150
-		fcb.fogParams[1] = 1.0f / 100.0f; // invFogRange
+		fcb.fogColor[0] = 0.4f; fcb.fogColor[1] = 0.6f; fcb.fogColor[2] = 0.9f; fcb.fogColor[3] = tableFog ? 1.0f : 0.0f;
+		fcb.fogParams[0] = fogEnd;
+		fcb.fogParams[1] = invFogRange;
 		fcb.motionParams[1] = 1.0f; fcb.motionParams[2] = 1.0f; fcb.motionParams[3] = 1.0f; // ColourFilter mul = 1
 		ctx->UpdateSubresource(cbFrame, 0, nullptr, &fcb, 0, 0);
 
 		TestGpuDrawItem di{};
 		di.worldRow0[0] = 1.0f; di.worldRow1[1] = 1.0f; di.worldRow2[2] = 1.0f; di.worldRow2[3] = zDepth;
+		di.worldRow2[0] = zSlope;
 		di.matColor = matColor;
 		di.flags = drawFlags;
 		di.alphaRef = 0.5f;
@@ -447,6 +449,22 @@ void TestSuiteBC_RetainedPrelightFogAndMsaa(ID3D11Device *dev, ID3D11DeviceConte
 	ReadbackTex2D(dev, ctx, rtTex, W, H, px);
 	Check(NearCol(px[32 * W + 32], 102, 153, 230),
 	      "Fog z=160m must be 100%% fog (102,153,230), got (%u,%u,%u)", px[32 * W + 32].r, px[32 * W + 32].g, px[32 * W + 32].b);
+
+	// Native D3D9 makes 100..35 a reversed ramp. The sloped quad distinguishes table fog from interpolation of clamped vertex factors.
+	constexpr float kInvFogdist35 = -1.0f / 65.0f;
+	renderOne(0.0f, 60.0f, 2u | 16u | 32u, rsh.psSingle, rtv, kBlack, 0xFFFFFFFFu, 35.0f, kInvFogdist35, true, 0.10f);
+	ReadbackTex2D(dev, ctx, rtTex, W, H, px);
+	Check(NearCol(px[32 * W + 32], 148, 171, 211), "Retained fogdist 35 must use the reversed per-pixel table ramp");
+	renderOne(0.0f, 20.0f, 2u | 32u, rsh.psSingle, rtv, kBlack, 0xFFFFFFFFu, 35.0f, kInvFogdist35, true);
+	ReadbackTex2D(dev, ctx, rtTex, W, H, px);
+	Check(NearCol(px[32 * W + 32], 220, 200, 180), "Retained objects with fog disabled must remain visible at fogdist 35");
+	// The local timecycle uses both 10m and -30m starts with different weather.
+	renderOne(0.0f, 20.0f, 2u | 16u | 32u, rsh.psSingle, rtv, kBlack, 0xFFFFFFFFu, 35.0f, 1.0f / 25.0f, true);
+	ReadbackTex2D(dev, ctx, rtTex, W, H, px);
+	Check(NearCol(px[32 * W + 32], 173, 181, 200), "Retained fogdist 35 preserves the sunny daytime ramp");
+	renderOne(0.0f, 20.0f, 2u | 16u | 32u, rsh.psSingle, rtv, kBlack, 0xFFFFFFFFu, 35.0f, 1.0f / 65.0f, true);
+	ReadbackTex2D(dev, ctx, rtTex, W, H, px);
+	Check(NearCol(px[32 * W + 32], 129, 164, 218), "Retained fogdist 35 preserves the negative fog start");
 
 	// Suite C: MSAA 4x Alpha-Test Cutout with PsRetainedSingleMsaa
 	D3D11_TEXTURE2D_DESC msD = td;
@@ -872,7 +890,7 @@ void TestSuiteF_PerspectiveTableWFog(ID3D11Device *dev, ID3D11DeviceContext *ctx
 		pcb.fogColor[0] = 0.4f; pcb.fogColor[1] = 0.6f; pcb.fogColor[2] = 0.9f; pcb.fogColor[3] = 1.0f;
 		pcb.flags[0] = (1u << 5u); // fogEnable=1, stageCnt=0 (uses diffCol)
 		pcb.fogParams[0] = end;
-		pcb.fogParams[1] = (fabsf(end - start) > 1e-6f) ? 1.0f / (end - start) : 0.0f;
+		pcb.fogParams[1] = mc::gfx::LinearFogInvSpan(start, end);
 		pcb.fogParams[2] = 1.0f; pcb.fogParams[3] = mode;
 		ctx->UpdateSubresource(cbFfpPs, 0, nullptr, &pcb, 0, 0);
 		ctx->ClearRenderTargetView(rtv, kBlack);
@@ -899,8 +917,10 @@ void TestSuiteF_PerspectiveTableWFog(ID3D11Device *dev, ID3D11DeviceContext *ctx
 	      "FFP table W-fog z=160m expected 100%% fog (102,153,230), got (%u,%u,%u)", ffpFar.r, ffpFar.g, ffpFar.b);
 	for (auto *ps : { sh.psFfp, sh.psFfpColorNoAT }) {
 		Check(NearCol(runFfpFogAt(40, -50, 130, ps), 51, 186, 115), "#38 Arizona negative start stays linear");
-		Check(NearCol(runFfpFogAt(30, 180, 130, ps), 0, 220, 0), "#38 reversed range obscured nearby geometry");
-		Check(NearCol(runFfpFogAt(180, 180, 130, ps), 102, 153, 230), "#38 reversed range revealed distant geometry");
+		Check(NearCol(runFfpFogAt(30, 100, 35, ps), 102, 153, 230), "Native D3D9 reversed range fogs nearby geometry");
+		Check(NearCol(runFfpFogAt(120, 100, 35, ps), 0, 220, 0), "Native D3D9 reversed range reveals distant geometry");
+		Check(NearCol(runFfpFogAt(15, 10, 35, ps), 20, 207, 46), "Native D3D9 sunny daytime fog retains near texture color");
+		Check(NearCol(runFfpFogAt(15, -30, 35, ps), 71, 174, 159), "Native D3D9 negative fog start keeps the partial blend");
 		Check(NearCol(runFfpFogAt(130, 130, 130, ps), 102, 153, 230), "#38 collapsed range clips at fogEnd");
 		Check(NearCol(runFfpFogAt(30, 0, 0, ps), 0, 220, 0), "#38 inactive zero range fogged the whole scene");
 		Check(NearCol(runFfpFogAt(30, 0, 1, ps, 5), 51, 186, 115), "#38 normalized orthographic depth");
@@ -909,12 +929,13 @@ void TestSuiteF_PerspectiveTableWFog(ID3D11Device *dev, ID3D11DeviceContext *ctx
 	if (ts.ps) {
 		Check(HasConditionalFogExponential(ts.dxbc), "Custom PS2.0 must branch around exponential fog work and evaluate exp once");
 		Check(HasConditionalFogExponential(ts.dxbcAlphaTest), "Custom PS2.0 alpha-test variant must also branch around exponential fog work");
-		auto runCustomPsFogAt = [&](float depthZ, float mode = 1.0f) -> Rgba8 {
+		auto runCustomPsFogAt = [&](float depthZ, float mode = 1.0f, float start = 50.0f, float end = 150.0f) -> Rgba8 {
 			const DepthCb dc{ { depthZ, 0, 0, 0 } };
 			ctx->UpdateSubresource(cbDepth, 0, nullptr, &dc, 0, 0);
 			TranspFogCb tf{};
 			tf.fogColor[0] = 0.4f; tf.fogColor[1] = 0.6f; tf.fogColor[2] = 0.9f; tf.fogColor[3] = 1.0f;
-			tf.fogParams[0] = 150.0f; tf.fogParams[1] = 1.0f / 100.0f; tf.fogParams[2] = 0.01f; tf.fogParams[3] = mode;
+			tf.fogParams[0] = end; tf.fogParams[1] = mc::gfx::LinearFogInvSpan(start, end);
+			tf.fogParams[2] = 0.01f; tf.fogParams[3] = mode;
 			ctx->UpdateSubresource(cbTrFog, 0, nullptr, &tf, 0, 0);
 			ctx->ClearRenderTargetView(rtv, kBlack);
 			ctx->OMSetRenderTargets(1, &rtv, nullptr);
@@ -940,6 +961,12 @@ void TestSuiteF_PerspectiveTableWFog(ID3D11Device *dev, ID3D11DeviceContext *ctx
 		Check(NearCol(runCustomPsFogAt(50.0f, 2.0f), 40, 194, 91), "Custom PS2.0 exponential fog keeps its falloff");
 		Check(NearCol(runCustomPsFogAt(50.0f, 3.0f), 23, 205, 51), "Custom PS2.0 squared-exponential fog keeps its falloff");
 		Check(NearCol(runCustomPsFogAt(100.0f, 4.0f), 0, 220, 0), "Custom PS2.0 vertex fog uses the vertex factor of one");
+		Check(NearCol(runCustomPsFogAt(15.0f, 1.0f, 10.0f, 35.0f), 20, 207, 46), "Custom PS2.0 preserves the sunny daytime ramp");
+		Check(NearCol(runCustomPsFogAt(15.0f, 1.0f, -30.0f, 35.0f), 71, 174, 159), "Custom PS2.0 preserves the negative fog start");
+		Check(NearCol(runCustomPsFogAt(15.0f, 1.0f, 100.0f, 35.0f), 102, 153, 230), "Custom PS2.0 fogs nearby geometry with a reversed range");
+		Check(NearCol(runCustomPsFogAt(34.0f, 1.0f, 35.0f, 35.0f), 0, 220, 0), "Equal table endpoints preserve geometry below the cutoff");
+		Check(NearCol(runCustomPsFogAt(36.0f, 1.0f, 35.0f, 35.0f), 102, 153, 230), "Equal table endpoints fog geometry beyond the cutoff");
+		Check(NearCol(runCustomPsFogAt(36.0f, 1.0f, 35.00005f, 35.0f), 0, 220, 0), "A short reversed weather transition must not become a cutoff");
 	}
 
 	TestSamplerChannels(dev, ctx, rtTex, rtv);

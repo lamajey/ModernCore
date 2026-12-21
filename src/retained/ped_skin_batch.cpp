@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "ped_skin_batch.h"
+#include "rw_quat_math.h"
 #include "vertex_alpha.h"
 #include "local_live_pose.h"
 #include "../input/camera_1000hz.h"
@@ -23,17 +24,6 @@ namespace {
 
 using FrameGetLtmFn = rw::RwMatrix *(__cdecl *)(rw::RwFrame *frame);
 
-uint32_t PackSnorm10Sk(float x, float y, float z)
-{
-	auto enc = [](float v) -> uint32_t {
-		if (v < -1.0f) v = -1.0f;
-		if (v >  1.0f) v =  1.0f;
-		const int32_t q = static_cast<int32_t>(v * 511.0f + (v >= 0.0f ? 0.5f : -0.5f));
-		return static_cast<uint32_t>(q) & 0x3FFu;
-	};
-	return enc(x) | (enc(y) << 10u) | (enc(z) << 20u);
-}
-
 uint32_t PackUnorm8x4(float w0, float w1, float w2, float w3)
 {
 	auto q = [](float w) -> uint32_t {
@@ -42,35 +32,6 @@ uint32_t PackUnorm8x4(float w0, float w1, float w2, float w3)
 		return static_cast<uint32_t>(w * 255.0f + 0.5f) & 0xFFu;
 	};
 	return q(w0) | (q(w1) << 8u) | (q(w2) << 16u) | (q(w3) << 24u);
-}
-
-// SSE2 affine 4x3 RwMatrix multiply: out = a * b (zero STLF full 16B loads/stores).
-__forceinline void MulRwMatrixSse2(const rw::RwMatrix &a, const rw::RwMatrix &b, rw::RwMatrix &out) noexcept
-{
-	const __m128 br = _mm_loadu_ps(&b.right.x);
-	const __m128 bu = _mm_loadu_ps(&b.up.x);
-	const __m128 ba = _mm_loadu_ps(&b.at.x);
-	const __m128 bp = _mm_loadu_ps(&b.pos.x);
-	const __m128 a0 = _mm_loadu_ps(&a.right.x);
-	const __m128 a1 = _mm_loadu_ps(&a.up.x);
-	const __m128 a2 = _mm_loadu_ps(&a.at.x);
-	const __m128 a3 = _mm_loadu_ps(&a.pos.x);
-	const __m128 r0 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a0, a0, 0x00), br),
-	                                        _mm_mul_ps(_mm_shuffle_ps(a0, a0, 0x55), bu)),
-	                             _mm_mul_ps(_mm_shuffle_ps(a0, a0, 0xAA), ba));
-	const __m128 r1 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a1, a1, 0x00), br),
-	                                        _mm_mul_ps(_mm_shuffle_ps(a1, a1, 0x55), bu)),
-	                             _mm_mul_ps(_mm_shuffle_ps(a1, a1, 0xAA), ba));
-	const __m128 r2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a2, a2, 0x00), br),
-	                                        _mm_mul_ps(_mm_shuffle_ps(a2, a2, 0x55), bu)),
-	                             _mm_mul_ps(_mm_shuffle_ps(a2, a2, 0xAA), ba));
-	const __m128 r3 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a3, a3, 0x00), br),
-	                                        _mm_mul_ps(_mm_shuffle_ps(a3, a3, 0x55), bu)),
-	                             _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a3, a3, 0xAA), ba), bp));
-	_mm_storeu_ps(&out.right.x, r0);
-	_mm_storeu_ps(&out.up.x,    r1);
-	_mm_storeu_ps(&out.at.x,    r2);
-	_mm_storeu_ps(&out.pos.x,   r3);
 }
 
 __forceinline void StoreBoneTransposed3x4(const rw::RwMatrix &m, float *dst12) noexcept
@@ -91,55 +52,6 @@ void Vec3NormSk(float v[3])
 	if (l > 1e-6f) { const float inv = 1.0f / l; v[0] *= inv; v[1] *= inv; v[2] *= inv; }
 }
 
-void BasisToQuatSk(const float c0[3], const float c1[3], const float c2[3], float q[4])
-{
-	const float m00 = c0[0], m01 = c1[0], m02 = c2[0];
-	const float m10 = c0[1], m11 = c1[1], m12 = c2[1];
-	const float m20 = c0[2], m21 = c1[2], m22 = c2[2];
-	const float tr = m00 + m11 + m22;
-	if (tr > 0.0f) {
-		const float s = sqrtf(tr + 1.0f) * 2.0f;
-		q[3] = 0.25f * s; q[0] = (m21 - m12) / s; q[1] = (m02 - m20) / s; q[2] = (m10 - m01) / s;
-	} else if (m00 > m11 && m00 > m22) {
-		const float s = sqrtf(1.0f + m00 - m11 - m22) * 2.0f;
-		q[3] = (m21 - m12) / s; q[0] = 0.25f * s; q[1] = (m01 + m10) / s; q[2] = (m02 + m20) / s;
-	} else if (m11 > m22) {
-		const float s = sqrtf(1.0f + m11 - m00 - m22) * 2.0f;
-		q[3] = (m02 - m20) / s; q[0] = (m01 + m10) / s; q[1] = 0.25f * s; q[2] = (m12 + m21) / s;
-	} else {
-		const float s = sqrtf(1.0f + m22 - m00 - m11) * 2.0f;
-		q[3] = (m10 - m01) / s; q[0] = (m02 + m20) / s; q[1] = (m12 + m21) / s; q[2] = 0.25f * s;
-	}
-	const float n = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-	if (n > 1e-6f) { const float inv = 1.0f / n; q[0] *= inv; q[1] *= inv; q[2] *= inv; q[3] *= inv; }
-	else { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; }
-}
-
-void QuatMulConjBSk(const float a[4], const float b[4], float out[4])
-{
-	const float bx = -b[0], by = -b[1], bz = -b[2], bw = b[3];
-	out[0] = a[3] * bx + a[0] * bw + a[1] * bz - a[2] * by;
-	out[1] = a[3] * by - a[0] * bz + a[1] * bw + a[2] * bx;
-	out[2] = a[3] * bz + a[0] * by - a[1] * bx + a[2] * bw;
-	out[3] = a[3] * bw - a[0] * bx - a[1] * by - a[2] * bz;
-	if (out[3] < 0.0f) { out[0] = -out[0]; out[1] = -out[1]; out[2] = -out[2]; out[3] = -out[3]; }
-	const float n = sqrtf(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
-	if (n > 1e-6f) { const float inv = 1.0f / n; out[0] *= inv; out[1] *= inv; out[2] *= inv; out[3] *= inv; }
-	else { out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f; }
-}
-
-void QuatMulSk(const float a[4], const float b[4], float out[4])
-{
-	out[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
-	out[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
-	out[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
-	out[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
-	if (out[3] < 0.0f) { out[0] = -out[0]; out[1] = -out[1]; out[2] = -out[2]; out[3] = -out[3]; }
-	const float n = sqrtf(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
-	if (n > 1e-6f) { const float inv = 1.0f / n; out[0] *= inv; out[1] *= inv; out[2] *= inv; out[3] *= inv; }
-	else { out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f; }
-}
-
 void ExtractNodePoseSk(const rw::RwMatrix &m, float outPos[3], float outQuat[4], uint8_t &outFlipped)
 {
 	float c0[3] = { m.right.x, m.right.y, m.right.z };
@@ -153,7 +65,7 @@ void ExtractNodePoseSk(const rw::RwMatrix &m, float outPos[3], float outQuat[4],
 	};
 	const bool flipped = (cr[0] * c2[0] + cr[1] * c2[1] + cr[2] * c2[2]) < 0.0f;
 	if (flipped) { c0[0] = -c0[0]; c0[1] = -c0[1]; c0[2] = -c0[2]; }
-	BasisToQuatSk(c0, c1, c2, outQuat);
+	BasisToQuat(c0, c1, c2, outQuat);
 	outPos[0] = m.pos.x; outPos[1] = m.pos.y; outPos[2] = m.pos.z;
 	outFlipped = flipped ? 1u : 0u;
 }
@@ -296,8 +208,10 @@ const CachedSkinnedGeometry *PedSkinBatcher::GetOrExtract(mc::gfx::ProxyD3D11Dev
 
 	// O(1) direct-mapped fast path (hits ~99% of active ped skins without unordered_map bucket chasing).
 	auto &fs = m_geomFast[(reinterpret_cast<uintptr_t>(geom) >> 4u) & kGeomFastMask];
-	if (geom->lockedSinceLastInst == 0 && fs.geom == geom && fs.cg && fs.cg->meshSerial == geom->mesh->serialNum)
+	if (geom->lockedSinceLastInst == 0 && fs.geom == geom && fs.cg && fs.cg->meshSerial == geom->mesh->serialNum) {
+		fs.cg->lastUsedFid = curFid;
 		return fs.cg;
+	}
 
 	if (geom->lockedSinceLastInst != 0) {
 		if (HasPending())
@@ -310,6 +224,7 @@ const CachedSkinnedGeometry *PedSkinBatcher::GetOrExtract(mc::gfx::ProxyD3D11Dev
 	auto it = m_cache.find(geom);
 	if (it != m_cache.end()) {
 		if (it->second.meshSerial == geom->mesh->serialNum) {
+			it->second.lastUsedFid = curFid;
 			fs.geom = geom; fs.cg = &it->second;
 			return &it->second;
 		}
@@ -352,8 +267,8 @@ const CachedSkinnedGeometry *PedSkinBatcher::GetOrExtract(mc::gfx::ProxyD3D11Dev
 			v.base.pos[0] = c.pos[i].x;
 			v.base.pos[1] = c.pos[i].y;
 			v.base.pos[2] = c.pos[i].z;
-			v.base.packedNormal = c.norms ? PackSnorm10Sk(c.norms[i].x, c.norms[i].y, c.norms[i].z)
-			                              : PackSnorm10Sk(0.0f, 0.0f, 1.0f);
+			v.base.packedNormal = c.norms ? PackSnorm10(c.norms[i])
+			                              : PackSnorm10(0.0f, 0.0f, 1.0f);
 			const uint32_t col = c.cols
 				? (static_cast<uint32_t>(c.cols[i].r) | (static_cast<uint32_t>(c.cols[i].g) << 8u) |
 				   (static_cast<uint32_t>(c.cols[i].b) << 16u) | (static_cast<uint32_t>(c.cols[i].a) << 24u))
@@ -452,12 +367,37 @@ const CachedSkinnedGeometry *PedSkinBatcher::GetOrExtract(mc::gfx::ProxyD3D11Dev
 	const uint32_t totalIdx = static_cast<uint32_t>(m_scratchIndices.size());
 	if (totalIdx == 0) return nullptr;
 
+	auto tryEvictLru = [&]() -> bool {
+		// Evict oldest unused geometry (>32 frames old, strictly beyond kRetireDelayFrames=16) and reclaim
+		// its VB/IB spans immediately so the retry AllocSpan() succeeds on the very next iteration.
+		auto oldestIt = m_cache.end();
+		uint64_t oldestFid = UINT64_MAX;
+		for (auto it = m_cache.begin(); it != m_cache.end(); ++it) {
+			if (curFid > it->second.lastUsedFid + 32u && it->second.lastUsedFid < oldestFid) {
+				oldestFid = it->second.lastUsedFid;
+				oldestIt  = it;
+			}
+		}
+		if (oldestIt == m_cache.end()) return false;
+		const rw::RpGeometry *geomKey = oldestIt->first;
+		auto &fs = m_geomFast[(reinterpret_cast<uintptr_t>(geomKey) >> 4u) & kGeomFastMask];
+		if (fs.geom == geomKey) { fs.geom = nullptr; fs.cg = nullptr; }
+		FreeSpan(m_vbFree, oldestIt->second.baseVertex, oldestIt->second.vertCount);
+		FreeSpan(m_ibFree, oldestIt->second.firstIndex, oldestIt->second.totalIndices);
+		m_cache.erase(oldestIt);
+		return true;
+	};
 	uint32_t baseV = 0, firstI = 0;
-	if (!AllocSpan(m_vbFree, nVerts, baseV)) return nullptr;
-	if (!AllocSpan(m_ibFree, totalIdx, firstI)) {
-		FreeSpan(m_vbFree, baseV, nVerts);
-		return nullptr;
+	while (!AllocSpan(m_vbFree, nVerts, baseV)) {
+		if (!tryEvictLru()) return nullptr;
 	}
+	while (!AllocSpan(m_ibFree, totalIdx, firstI)) {
+		if (!tryEvictLru()) {
+			FreeSpan(m_vbFree, baseV, nVerts);
+			return nullptr;
+		}
+	}
+	entry.lastUsedFid = curFid;
 
 	entry.baseVertex   = baseV;
 	entry.firstIndex   = firstI;
@@ -708,7 +648,7 @@ bool PedSkinBatcher::CaptureSkinnedAtomic(mc::gfx::ProxyD3D11Device9 *dev, rw::R
 		sd.sunDir[1]      = sunDir[1];
 		sd.sunDir[2]      = sunDir[2];
 		const bool isTranslucent = texHasAlpha || VertAlphaBlends(cs.hasVertexAlpha, hasPrelit) || (mCol.a < 255u);
-		const bool rwAlphaTest   = isTranslucent && rs.alphaFuncActive;
+		const bool rwAlphaTest   = isTranslucent && rs.alphaTest;
 		uint32_t flags = 0;
 		if (pTex) flags |= 1u;
 		if (cg->hasNormals && (geomFlags & rw::kRpGeomLight)) flags |= 4u;
@@ -769,9 +709,31 @@ bool PedSkinBatcher::CaptureSkinnedAtomic(mc::gfx::ProxyD3D11Device9 *dev, rw::R
 		                             cg->invBind.data(), nBones, localSpace, noMats, curFid))
 			for (size_t di = drawStart; di < m_draws.size(); ++di) m_draws[di].flags |= 0x00100000u;
 	}
-	m_jobs.push_back({ cg->invBind.data(), reinterpret_cast<uintptr_t>(atomic), srcMatOff, nBones,
-	                   boneOffset, static_cast<uint32_t>(drawStart), drawCnt, *atmLtm, localSpace, isLocalPlayer });
-	m_totalBones += nBones;
+	// Deduplicate bone palettes for modular/multi-atomic custom skins (e.g. Amazing RP 7-atomic peds #175):
+	// consecutive atomics of the same clump sharing (hier, boneCount, localSpace, atomicLtm, invBind) reuse
+	// the exact same bone slot instead of uploading 7x duplicate palettes and overflowing kMaxBoneFloat4s.
+	bool reusedBones = false;
+	if (!m_jobs.empty()) {
+		BoneJob &prevJob = m_jobs.back();
+		if (prevJob.hier == hier && prevJob.boneCount == nBones && prevJob.localSpace == localSpace &&
+		    prevJob.drawStart + prevJob.drawCount == static_cast<uint32_t>(drawStart) &&
+		    memcmp(&prevJob.atomicLtm, atmLtm, sizeof(rw::RwMatrix)) == 0 &&
+		    (prevJob.invBind == cg->invBind.data() ||
+		     memcmp(prevJob.invBind, cg->invBind.data(), nBones * sizeof(rw::RwMatrix)) == 0)) {
+			for (size_t di = drawStart; di < m_draws.size(); ++di) {
+				m_draws[di].boneOffset     = prevJob.dstBoneOffset;
+				m_draws[di].prevBoneOffset = prevJob.dstBoneOffset;
+			}
+			prevJob.drawCount += drawCnt;
+			m_snapMats.resize(srcMatOff);
+			reusedBones = true;
+		}
+	}
+	if (!reusedBones) {
+		m_jobs.push_back({ cg->invBind.data(), reinterpret_cast<uintptr_t>(atomic), srcMatOff, nBones,
+		                   boneOffset, static_cast<uint32_t>(drawStart), drawCnt, *atmLtm, localSpace, isLocalPlayer, hier });
+		m_totalBones += nBones;
+	}
 	if (IsSubTickInterpActive()) {
 		float pedDispPad = 0.0f;
 		const uint32_t pedMotionId = MotionTracker::Instance().TrackAtomic(atomic, dev->CurrentFrameId(), pedDispPad, false, atmLtm);
@@ -827,7 +789,7 @@ void PedSkinBatcher::SolveBoneJobsRange(uint32_t begin, uint32_t end, void *ctx)
 					if (aimLock) {
 						backQ[0] = 0.0f; backQ[1] = 0.0f; backQ[2] = 0.0f; backQ[3] = 1.0f;
 					} else {
-						QuatMulConjBSk(prev.quat, curr.quat, backQ);
+						QuatMulConjB(prev.quat, curr.quat, backQ);
 					}
 					if (prev.flipped == curr.flipped && bd2 <= self->m_solveMaxDistSq && backQ[3] >= 0.258f &&
 					    (bd2 > 1e-8f || backQ[3] < 0.9999995f)) {
@@ -1003,7 +965,7 @@ void PedSkinBatcher::Flush(mc::gfx::ProxyD3D11Device9 *dev)
 	ResetFrame();
 }
 
-void PedSkinBatcher::ClearLocalPedExitCarry(mc::gfx::ProxyD3D11Device9 *dev)
+void PedSkinBatcher::HandoffLocalPedExitCarry(mc::gfx::ProxyD3D11Device9 *dev, const LiveRigidDelta *deltas, uint32_t count)
 {
 	if (!dev || m_framePatchId != dev->CurrentFrameId() || m_framePatchJobs.empty()) return;
 	for (const auto &pj : m_framePatchJobs) {
@@ -1013,10 +975,17 @@ void PedSkinBatcher::ClearLocalPedExitCarry(mc::gfx::ProxyD3D11Device9 *dev)
 			for (auto &pd : it->second.prevDeltas) pd.hasPrev = 0u;
 		}
 		float *raw = m_frameDeltas.data() + pj.deltaDataOff;
+		const bool applyExit = (deltas != nullptr && count >= pj.boneCount);
 		for (uint32_t b = 0; b < pj.boneCount; ++b) {
 			float *dst = raw + static_cast<size_t>(b) * 12u;
-			dst[4] = dst[5] = dst[6] = 0.0f;
-			dst[8] = dst[9] = dst[10] = 0.0f; dst[11] = 1.0f;
+			if (applyExit) {
+				dst[0] = deltas[b].pivot[0];     dst[1] = deltas[b].pivot[1];     dst[2] = deltas[b].pivot[2];     dst[3] = 0.0f;
+				dst[4] = deltas[b].deltaPos[0];  dst[5] = deltas[b].deltaPos[1];  dst[6] = deltas[b].deltaPos[2];  dst[7] = 0.0f;
+				dst[8] = deltas[b].deltaQuat[0]; dst[9] = deltas[b].deltaQuat[1]; dst[10] = deltas[b].deltaQuat[2]; dst[11] = deltas[b].deltaQuat[3];
+			} else {
+				dst[4] = dst[5] = dst[6] = 0.0f;
+				dst[8] = dst[9] = dst[10] = 0.0f; dst[11] = 1.0f;
+			}
 		}
 		dev->PatchSubmittedSkinnedDeltas(pj.sliceIdx, pj.deltaBoneOff * 3u, raw, pj.boneCount * 3u);
 	}
@@ -1054,7 +1023,7 @@ void PedSkinBatcher::PatchHandoffUPrev(mc::gfx::ProxyD3D11Device9 *dev, float uP
 					if (qn > 1e-6f) { const float inv = 1.0f / qn; qc[0] *= inv; qc[1] *= inv; qc[2] *= inv; qc[3] *= inv; }
 					else            { qc[0] = qc[1] = qc[2] = 0.0f; qc[3] = 1.0f; }
 					float rawQ[4] = { dst[8], dst[9], dst[10], dst[11] };
-					QuatMulSk(qc, rawQ, dst + 8);
+					QuatMul(qc, rawQ, dst + 8);
 					jobPatched = true;
 				}
 				if (!publish) continue;

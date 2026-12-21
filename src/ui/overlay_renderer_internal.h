@@ -104,10 +104,6 @@ public:
 	void PushAtlasQuad(float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t col);
 	void PushRect(float x, float y, float w, float h, uint32_t col);
 	void PushHorizShadow(float x, float y, float w, float h, uint32_t col);
-	void PushRoundRect(float x, float y, float w, float h, float rad, uint32_t col);
-	void PushRoundBorder(float x, float y, float w, float h, float rad, float strokeW, uint32_t col);
-	void PushCircle(float cx, float cy, float r, uint32_t col);
-	void PushCircleBorder(float cx, float cy, float r, float strokeW, uint32_t col);
 	void PushSocialIcon(int32_t iconIdx, float x, float y, float sz, uint32_t col);
 	void PushFlagIcon(int32_t flagIdx, float x, float y, float w, float h, uint32_t col);
 
@@ -129,9 +125,9 @@ public:
 	float CapH(int i) const { return m_capH[i]; }
 
 private:
-	float PushBitmapHudLine(UINT sw, UINT sh, float bottomY, const char *line, uint32_t labelOverrideCol = 0u,
+	float PushBitmapHudLine(UINT hudAreaW, UINT swapW, UINT sh, float bottomY, const char *line, uint32_t labelOverrideCol = 0u,
 	                        int tgLinkStart = -1, int tgLinkLen = 0, bool tgHovered = false);
-	void  RenderHud(UINT sw, UINT sh, const TelemetrySnapshot &t, bool debugHud);
+	void  RenderHud(UINT hudAreaW, UINT swapW, UINT sh, const TelemetrySnapshot &t);
 	void  RecordDrawCommands(ID3D11DeviceContext *target, ID3D11RenderTargetView *bbRtv,
 	                         ID3D11Buffer *vb, UINT sw, UINT sh, UINT drawVertCount) const;
 
@@ -151,6 +147,7 @@ private:
 	ID3D11RasterizerState    *m_rs       = nullptr;
 
 	HDC                       m_hdc      = nullptr;
+	HGDIOBJ                   m_origFont = nullptr;
 	HFONT                     m_fonts[kFontCount]    = {};
 	HFONT                     m_cjkFonts[kFontCount] = {};
 	float                     m_ascent[kFontCount] = { 11.0f, 10.0f, 12.0f, 16.0f, 9.0f };
@@ -166,12 +163,23 @@ private:
 	std::unordered_map<uint32_t, GlyphMetric> m_glyphs;
 	std::vector<UiVert>       m_verts;
 	char                      m_hudLine[128]     = {};
-	char                      m_hudDbgLine1[128] = {};
-	char                      m_hudDbgLine2[128] = {};
+
+	struct TooltipWrapCache {
+		int32_t  row        = -1;
+		uint8_t  lang       = 0xFFu;
+		bool     showWarn   = false;
+		uint32_t pedHz      = 0u;
+		uint32_t worldHz    = 0u;
+		float    textW      = 0.0f;
+		float    fontScale  = 0.0f;
+		char     cmdName[32] = {};
+		std::vector<std::string> titleLines;
+		std::vector<std::string> bodyLines;
+		std::vector<std::string> warnLines;
+	};
+	TooltipWrapCache          m_tipCache{};
 	ULONGLONG                 m_lastHudTick      = 0u;
-	bool                      m_lastDebugHud     = false;
 	bool                      m_lastTgHovered    = false;
-	bool                      m_hudDbgHasErr     = false;
 	UINT                      m_vbCachedCount    = 0u;
 	UINT                      m_vbCacheSw        = 0u;
 	UINT                      m_vbCacheSh        = 0u;

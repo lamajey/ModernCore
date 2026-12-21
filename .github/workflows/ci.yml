@@ -45,25 +45,13 @@ jobs:
         shell: cmd
         run: |
           call build.bat || exit /b 1
+          call build.bat offline || exit /b 1
 
-      - name: Build & run unit tests
+      - name: Build & run unit tests (C++ parallel + Python)
         shell: cmd
         run: |
-          setlocal enabledelayedexpansion
-          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-          for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
-          call "%VSDIR%\VC\Auxiliary\Build\vcvars32.bat" >nul || exit /b 1
-          if not exist build\tests mkdir build\tests
-          set "RAN=0"
-          for %%f in (tests\*.cpp) do (
-            echo [TEST] Building %%f ...
-            cl /nologo /std:c++20 /EHsc /O2 /W4 /WX /utf-8 /DNOMINMAX /Isrc "%%f" /Fo:build\tests\ /Fe:"build\tests\%%~nf.exe" || exit /b 1
-            echo [TEST] Running %%~nf.exe ...
-            "build\tests\%%~nf.exe" || exit /b 1
-            echo [TEST] PASS: %%~nf
-            set /a RAN+=1
-          )
-          echo OK: ran !RAN! unit test suite(s).
+          python -m pip install --quiet numpy || exit /b 1
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\check_pipeline.ps1 tests || exit /b 1
 
       - name: Stage dev build artifact & SHA-256
         shell: pwsh

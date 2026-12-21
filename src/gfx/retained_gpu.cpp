@@ -1,46 +1,20 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "retained_gpu.h"
 #include "retained_frustum.h"
+#include "d3d_util.h"
 #include "d3d11_shaders.h"
 #include "../core/config.h"
 #include "../core/debug_session.h"
 #include "../core/log.h"
 #include "../core/telemetry.h"
 #include "../input/camera_1000hz.h"
-#include "../retained/local_live_pose.h"
+#include "../core/local_live_pose_iface.h"
 #include <algorithm>
 #include <math.h>
 #include <string.h>
 #include <unordered_map>
 
 namespace mc::gfx {
-namespace {
-
-void MergeBoundSpheres(float dst[4], const float src[4])
-{
-	if (dst[3] <= 0.0f) {
-		memcpy(dst, src, 16);
-		return;
-	}
-	const float dx = src[0] - dst[0];
-	const float dy = src[1] - dst[1];
-	const float dz = src[2] - dst[2];
-	const float d  = sqrtf(dx * dx + dy * dy + dz * dz);
-	if (d + src[3] <= dst[3])
-		return;
-	if (d + dst[3] <= src[3]) {
-		memcpy(dst, src, 16);
-		return;
-	}
-	const float newR = 0.5f * (d + dst[3] + src[3]);
-	const float t    = (d > 1e-5f) ? ((newR - dst[3]) / d) : 0.0f;
-	dst[0] += dx * t;
-	dst[1] += dy * t;
-	dst[2] += dz * t;
-	dst[3]  = newR;
-}
-
-} // namespace
 
 bool RetainedGpuRenderer::Init(ID3D11Device *dev, ID3D11DeviceContext *ctx, bool isVirtualGpu, bool isLowEndIgpu)
 {
@@ -53,7 +27,8 @@ bool RetainedGpuRenderer::Init(ID3D11Device *dev, ID3D11DeviceContext *ctx, bool
 	m_ringCount         = m_useDefaultSrvRing ? 4u : kRingCount;
 	m_isLowEndIgpu      = isLowEndIgpu;
 	if (isVirtualGpu || isLowEndIgpu) m_anisoTier = 0u;
-	m_texPool.Init(m_dev, m_ctx, isVirtualGpu);
+	// Use compact Texture2DArray buckets and skip BGRA8 GenerateMips bloat on Intel/low-VRAM iGPUs too (fixes 0x887A0020 TDR on Rodina/Arizona).
+	m_texPool.Init(m_dev, m_ctx, isVirtualGpu || isLowEndIgpu);
 
 	// Default-pool Mega-VB (32 MB) + Mega-IB (16 MB): zero persistent CPU VA.
 	// BindFlags + ALLOW_RAW_VIEWS enable ByteAddressBuffer vertex/index pulling for GPU Super-Bucket Mega-Draw.
@@ -315,10 +290,10 @@ void RetainedGpuRenderer::EvictTexture(uint64_t texKey)
 	else InvalidateCache();
 }
 
-void RetainedGpuRenderer::TrimPools()
+void RetainedGpuRenderer::TrimPools(bool aggressive)
 {
 	const uint32_t prevEpoch = m_texPool.Epoch();
-	m_texPool.TrimUnused();
+	m_texPool.TrimUnused(aggressive);
 	if (m_texPool.Epoch() == prevEpoch) return;
 	if (m_cachedRigidCount == 0u && m_cachedSkinCount == 0u && m_cachedIm3DCount == 0u) m_cachedPoolEpoch = m_texPool.Epoch();
 	else InvalidateCache();
@@ -410,7 +385,7 @@ void RetainedGpuRenderer::UploadSbInitArgs(uint32_t sbBase, const SbIndirectArgs
 void RetainedGpuRenderer::BeginFrame(uint32_t frameSeq, bool isReplay, float subTickAlpha, bool hasLiveView)
 {
 	m_curFrameSeq       = frameSeq;
-	m_curIsReplay       = isReplay; m_curHasLiveView = hasLiveView; mc::retained::BeginRtLocalLivePoseFrame(mc::input::Camera1000Hz::Instance().LastRtEvalQpc());
+	m_curIsReplay       = isReplay; m_curHasLiveView = hasLiveView; mc::retained::BeginRtLocalLivePoseFrame(mc::input::Camera1000Hz::Instance().LastRtEvalQpc(), frameSeq);
 	m_frameDrawCalls    = 0u;
 	m_frameMapCalls     = 0u;
 	if (!isReplay) { m_frameCbUsed = 0u; m_frameCbNext = 0u; }
@@ -424,7 +399,7 @@ void RetainedGpuRenderer::BeginFrame(uint32_t frameSeq, bool isReplay, float sub
 		m_ringIdx = (m_ringIdx + 1u) % m_ringCount;
 		ResetMotionDeltas();
 		if (!m_deferredEvicts.empty()) { for (uint64_t k : m_deferredEvicts) m_texPool.Evict(k); m_deferredEvicts.clear(); }
-		if (m_deferredTrim) { m_texPool.TrimUnused(); m_deferredTrim = false; }
+		if (m_deferredTrim) { m_texPool.TrimUnused(m_deferredTrimAggressive); m_deferredTrim = false; m_deferredTrimAggressive = false; }
 		m_texPool.BeginFrame();
 		if (!m_useDefaultSrvRing) PollCpuHiZ();
 		m_drawBufDiscarded = m_boneBufDiscarded = m_motionBufDiscarded = m_initArgsDiscarded = m_sbInitArgsDiscarded = false;

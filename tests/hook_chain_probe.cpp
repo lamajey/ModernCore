@@ -32,5 +32,9 @@ int main()
 	thunk[0] = 0x90;
 	if (mc::gfx::InlineJumpTarget(address) != 0) return 3;
 	mc::gfx::DescribeModuleAt(address, name, sizeof(name));
-	return std::strcmp(name, "unknown module") == 0 ? 0 : 4;
+	if (std::strcmp(name, "unknown module") != 0) return 4;
+	// #173: ResolveExternalPluginDetour must return nullptr for self-module functions and accept valid external targets.
+	if (mc::gfx::ResolveExternalPluginDetour(reinterpret_cast<void *>(&mc::gfx::DescribeModuleAt)) != nullptr) return 5;
+	if (mc::gfx::ResolveExternalPluginDetour(reinterpret_cast<void *>(&GetTickCount)) != reinterpret_cast<void *>(&GetTickCount)) return 6;
+	return 0;
 }

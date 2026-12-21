@@ -18,7 +18,6 @@ inline void ApplyConfigDefaults(Config &dst, const Config &def)
 	dst.exclusiveFullscreen = def.exclusiveFullscreen;
 	dst.fontAtlas           = def.fontAtlas;
 	dst.d3dxGpuCopy         = def.d3dxGpuCopy;
-	dst.mouseMoveThrottle   = def.mouseMoveThrottle;
 	dst.retainedStatic      = def.retainedStatic;
 	dst.retainedDynamic     = def.retainedDynamic;
 	dst.retainedIm3D        = def.retainedIm3D;
@@ -42,8 +41,6 @@ inline void ApplyConfigDefaults(Config &dst, const Config &def)
 	dst.serverFps           = def.serverFps;
 	dst.autoDumpFrame       = def.autoDumpFrame;
 	dst.startupDiagnostics  = def.startupDiagnostics;
-	dst.autoHitchReport     = def.autoHitchReport;
-	dst.english             = def.english;
 
 	memcpy(dst.hudToggleKeyName, def.hudToggleKeyName, sizeof(dst.hudToggleKeyName));
 	dst.language = def.language;

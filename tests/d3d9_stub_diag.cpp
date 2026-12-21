@@ -43,6 +43,9 @@ int main()
 	const D3D9IgnoredCall all[] = {
 		D3D9IgnoredCall::kProcessVertices, D3D9IgnoredCall::kSetSoftwareVertexProcessing,
 		D3D9IgnoredCall::kSetClipPlane, D3D9IgnoredCall::kSetPaletteEntries,
+		D3D9IgnoredCall::kSetRenderTargetMrt, D3D9IgnoredCall::kSetStreamSourceFreq,
+		D3D9IgnoredCall::kSetShaderConstantI, D3D9IgnoredCall::kSetNPatchMode,
+		D3D9IgnoredCall::kDrawPatch,
 	};
 
 	for (const D3D9IgnoredCall a : all) {
@@ -63,6 +66,11 @@ int main()
 		Check(!log.Claim(D3D9IgnoredCall::kSetClipPlane), "then stays quiet on its own");
 		Check(log.Claim(D3D9IgnoredCall::kSetPaletteEntries), "a third entry point reports");
 		Check(log.Claim(D3D9IgnoredCall::kSetSoftwareVertexProcessing), "a fourth entry point reports");
+		Check(log.Claim(D3D9IgnoredCall::kSetRenderTargetMrt), "SetRenderTargetMrt reports once");
+		Check(log.Claim(D3D9IgnoredCall::kSetStreamSourceFreq), "SetStreamSourceFreq reports once");
+		Check(log.Claim(D3D9IgnoredCall::kSetShaderConstantI), "SetShaderConstantI reports once");
+		Check(log.Claim(D3D9IgnoredCall::kSetNPatchMode), "SetNPatchMode reports once");
+		Check(log.Claim(D3D9IgnoredCall::kDrawPatch), "DrawPatch reports once");
 		for (const D3D9IgnoredCall a : all) {
 			Check(!log.Claim(a), "every entry point is claimed exactly once");
 		}

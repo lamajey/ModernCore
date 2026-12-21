@@ -31,34 +31,16 @@ struct VehOccupantEntry {
 
 VehOccupantEntry g_occ[kMaxVehOccupants]{};
 uint32_t         g_occCount      = 0u;
-bool             g_poolProbed    = false;
-uintptr_t        g_pedPoolAddr   = 0x00B74490u;
-int              g_pedStride     = 0x7C4;
+uintptr_t        g_pedPoolAddr   = 0u;
+int              g_pedStride     = 0;
+bool             g_pedPoolOk     = false;
 
 void ProbePedPoolOnce()
 {
-	if (g_poolProbed) return;
-	g_poolProbed = true;
-	auto readU32 = [](uintptr_t addr, uint32_t &out) -> bool {
-		return IsReadableRange(reinterpret_cast<const void *>(addr), 4) &&
-		       SafeReadBytes(reinterpret_cast<const void *>(addr), &out, 4);
-	};
-	auto matchB = [](uintptr_t addr, const uint8_t *pat, size_t n) -> bool {
-		uint8_t buf[8]{};
-		return n <= sizeof(buf) && SafeReadBytes(reinterpret_cast<const void *>(addr), buf, n) &&
-		       memcmp(buf, pat, n) == 0;
-	};
-	static constexpr uint8_t kMovEdi[2]  = { 0x8B, 0x3D };
-	static constexpr uint8_t kImulEbx[2] = { 0x69, 0xDB };
-	static constexpr uint8_t kSubEbx[2]  = { 0x81, 0xEB };
-	uint32_t pPool = 0, pStr1 = 0, pStr2 = 0;
-	if (matchB(0x00571BC3u, kMovEdi, 2) && matchB(0x00571BD2u, kImulEbx, 2) && matchB(0x00571BE0u, kSubEbx, 2) &&
-	    readU32(0x00571BC5u, pPool) && readU32(0x00571BD4u, pStr1) && readU32(0x00571BE2u, pStr2) &&
-	    pStr1 == pStr2 && pStr1 >= 0x200u && pStr1 <= 0x4000u &&
-	    IsReadableRange(reinterpret_cast<const void *>(pPool), 4)) {
-		g_pedPoolAddr = pPool;
-		g_pedStride   = static_cast<int>(pStr1);
-	}
+	const GtaPoolLayout lay = ProbePedPoolLayout();
+	g_pedPoolOk   = lay.verified;
+	g_pedPoolAddr = lay.poolPtrAddr;
+	g_pedStride   = lay.stride;
 }
 
 inline const rw::RwFrame *EntityRootFrame(const uint8_t *ent)
@@ -108,7 +90,15 @@ void RefreshOccupantsSeh(const rw::RwFrame *localVehRoot)
 		for (uint32_t s = 0; s < 8u; ++s)
 			AddOccupant(*reinterpret_cast<const uint8_t *const *>(veh + 0x464u + s * 4u), localPed);
 
-		// 2. Remote peds standing in the bed/on the roof (m_pContactEntity == veh) or riding in custom seats.
+		// 2. Remote peds standing in the bed/on the roof (m_pContactEntity == veh), riding in custom seats,
+		//    or SA-MP surfing in a moving truck bed (e.g. Bobcat #166) whose contact pointer flickers null.
+		const auto *vehMat = *reinterpret_cast<const float *const *>(veh + 0x14u); // CPlaceable::m_matrix (CMatrix)
+		const float vehVx  = *reinterpret_cast<const float *>(veh + 0x44u);
+		const float vehVy  = *reinterpret_cast<const float *>(veh + 0x48u);
+		const float vehVz  = *reinterpret_cast<const float *>(veh + 0x4Cu);
+		const bool hasVehObb = vehMat && reinterpret_cast<uintptr_t>(vehMat) >= 0x10000u &&
+		                       (vehVx * vehVx + vehVy * vehVy + vehVz * vehVz) >= 0.0025f;
+		if (!g_pedPoolOk || !g_pedPoolAddr || g_pedStride <= 0) return;
 		const GtaPool *pool = *reinterpret_cast<GtaPool *const *>(g_pedPoolAddr);
 		if (!pool || !pool->objects || !pool->flags || pool->size <= 0 || pool->size > 16384) return;
 		for (int32_t i = 0; i < pool->size && g_occCount < kMaxVehOccupants; ++i) {
@@ -118,7 +108,28 @@ void RefreshOccupantsSeh(const rw::RwFrame *localVehRoot)
 			const uint8_t *contact = *reinterpret_cast<const uint8_t *const *>(p + 0x584u);
 			const bool inSameVeh = ((*reinterpret_cast<const uint32_t *>(p + 0x46Cu) & 0x100u) != 0u) &&
 			                       (*reinterpret_cast<const uint8_t *const *>(p + 0x58Cu) == veh);
-			if (contact == veh || inSameVeh)
+			bool surfMatch = false;
+			if (!inSameVeh && contact != veh && hasVehObb) {
+				const auto *pm = *reinterpret_cast<const float *const *>(p + 0x14u);
+				if (pm && reinterpret_cast<uintptr_t>(pm) >= 0x10000u) {
+					const float dx = pm[12] - vehMat[12];
+					const float dy = pm[13] - vehMat[13];
+					const float dz = pm[14] - vehMat[14];
+					if (dx * dx + dy * dy + dz * dz <= 36.0f) {
+						const float lx = dx * vehMat[0] + dy * vehMat[1] + dz * vehMat[2];
+						const float ly = dx * vehMat[4] + dy * vehMat[5] + dz * vehMat[6];
+						const float lz = dx * vehMat[8] + dy * vehMat[9] + dz * vehMat[10];
+						if (fabsf(lx) <= 2.4f && fabsf(ly) <= 4.8f && lz >= -0.5f && lz <= 2.6f) {
+							const float dvx = *reinterpret_cast<const float *>(p + 0x44u) - vehVx;
+							const float dvy = *reinterpret_cast<const float *>(p + 0x48u) - vehVy;
+							const float dvz = *reinterpret_cast<const float *>(p + 0x4Cu) - vehVz;
+							if (dvx * dvx + dvy * dvy + dvz * dvz <= 0.16f)
+								surfMatch = true;
+						}
+					}
+				}
+			}
+			if (contact == veh || inSameVeh || surfMatch)
 				AddOccupant(p, localPed);
 		}
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -332,24 +343,6 @@ bool InterpRigidPoseFieldsInternal(const float aPos[3], const float aQ[4], const
 	outSc[0] = aSc[0] + ts * (bSc[0] - aSc[0]); outSc[1] = aSc[1] + ts * (bSc[1] - aSc[1]);
 	outSc[2] = aSc[2] + ts * (bSc[2] - aSc[2]); outFlip = bFlip;
 	return true;
-}
-
-void QuatMulConjBInternal(const float a[4], const float b[4], float out[4])
-{
-	const float bx = -b[0], by = -b[1], bz = -b[2], bw = b[3];
-	out[0] = a[3] * bx + a[0] * bw + a[1] * bz - a[2] * by;
-	out[1] = a[3] * by - a[0] * bz + a[1] * bw + a[2] * bx;
-	out[2] = a[3] * bz + a[0] * by - a[1] * bx + a[2] * bw;
-	out[3] = a[3] * bw - a[0] * bx - a[1] * by - a[2] * bz;
-	if (out[3] < 0.0f) { out[0] = -out[0]; out[1] = -out[1]; out[2] = -out[2]; out[3] = -out[3]; }
-}
-
-void MulRwMatrixInternal(const rw::RwMatrix &a, const rw::RwMatrix &b, rw::RwMatrix &o)
-{
-	o.right.x = a.right.x * b.right.x + a.right.y * b.up.x + a.right.z * b.at.x; o.right.y = a.right.x * b.right.y + a.right.y * b.up.y + a.right.z * b.at.y; o.right.z = a.right.x * b.right.z + a.right.y * b.up.z + a.right.z * b.at.z; o.flags = 0;
-	o.up.x    = a.up.x * b.right.x + a.up.y * b.up.x + a.up.z * b.at.x;          o.up.y    = a.up.x * b.right.y + a.up.y * b.up.y + a.up.z * b.at.y;          o.up.z    = a.up.x * b.right.z + a.up.y * b.up.z + a.up.z * b.at.z;          o.pad1  = 0;
-	o.at.x    = a.at.x * b.right.x + a.at.y * b.up.x + a.at.z * b.at.x;          o.at.y    = a.at.x * b.right.y + a.at.y * b.up.y + a.at.z * b.at.y;          o.at.z    = a.at.x * b.right.z + a.at.y * b.up.z + a.at.z * b.at.z;          o.pad2  = 0;
-	o.pos.x   = a.pos.x * b.right.x + a.pos.y * b.up.x + a.pos.z * b.at.x + b.pos.x; o.pos.y = a.pos.x * b.right.y + a.pos.y * b.up.y + a.pos.z * b.at.y + b.pos.y; o.pos.z = a.pos.x * b.right.z + a.pos.y * b.up.z + a.pos.z * b.at.z + b.pos.z; o.pad3 = 0;
 }
 
 } // namespace mc::retained

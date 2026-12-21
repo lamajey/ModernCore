@@ -82,10 +82,28 @@ jobs:
             throw 'Pushed tag no longer exists'
           }
 
+      - name: Check src/ file size limit (<= 1500 LOC)
+        shell: pwsh
+        run: |
+          $limit = 1500
+          $over = @()
+          Get-ChildItem -Path "src" -Recurse -File | ForEach-Object {
+            $lines = (Get-Content -Path $_.FullName).Count
+            if ($lines -gt $limit) {
+              $over += "$($_.FullName): $lines lines (limit $limit)"
+            }
+          }
+          if ($over.Count -gt 0) {
+            Write-Error ("Files exceeding $limit LOC:`n" + ($over -join "`n"))
+            exit 1
+          }
+          Write-Host "OK: all files in src/ are <= $limit LOC."
+
       - name: Build ASI (MSVC x86 /W4 /WX)
         shell: cmd
         run: |
           call build.bat || exit /b 1
+          call build.bat offline || exit /b 1
 
       - name: Build & run unit tests
         shell: cmd
@@ -106,6 +124,14 @@ jobs:
           )
           if !RAN! EQU 0 exit /b 1
           echo OK: ran !RAN! unit test suite(s).
+
+      - name: Run Python tool unit tests
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tools -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tools/visual_audit -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage release artifacts & SHA-256 checksums
         shell: pwsh

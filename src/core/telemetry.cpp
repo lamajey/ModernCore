@@ -8,17 +8,9 @@ namespace mc {
 
 namespace {
 
-// Seqlock-protected TelemetrySnapshot (zero locks, wait-free reads on 1000+ Hz RenderThread).
-std::atomic<uint32_t> g_telSeq{ 0u };
-TelemetrySnapshot     g_telData{};
-
 // Atomic UI state read by RenderThread & Input/Camera threads.
 std::atomic<bool>     g_hudVisible{ false };
 std::atomic<bool>     g_menuOpen{ false };
-std::atomic<int32_t>  g_selectedRow{ 0 };
-std::atomic<int32_t>  g_hoverRow{ -1 };
-std::atomic<int32_t>  g_mouseX{ 0 };
-std::atomic<int32_t>  g_mouseY{ 0 };
 std::atomic<uint32_t> g_displayRefreshHz{ 60u };
 
 // Individual atomic channels merged cleanly into TelemetrySnapshot (avoids cross-thread writer races).
@@ -50,8 +42,6 @@ void TelemetrySetRenderMetrics(float fps, float low1, float low01, float renderM
 	g_renderMs.store(renderMs, std::memory_order_relaxed);
 	if (gpuMs >= 0.0f)
 		g_gpuMs.store(gpuMs, std::memory_order_relaxed);
-	(void)g_telSeq;
-	(void)g_telData;
 }
 
 void TelemetrySetSimMetrics(float simHz, float simMs)
@@ -141,22 +131,10 @@ bool UiIsMenuOpen()
 	return g_menuOpen.load(std::memory_order_acquire);
 }
 
-void UiSetMenuSelection(int32_t selectedRow, int32_t hoverRow, int32_t mouseX, int32_t mouseY)
-{
-	g_selectedRow.store(selectedRow, std::memory_order_relaxed);
-	g_hoverRow.store(hoverRow, std::memory_order_relaxed);
-	g_mouseX.store(mouseX, std::memory_order_relaxed);
-	g_mouseY.store(mouseY, std::memory_order_relaxed);
-}
-
 void UiReadState(UiOverlayState &out)
 {
 	out.hudVisible  = g_hudVisible.load(std::memory_order_acquire);
 	out.menuOpen    = g_menuOpen.load(std::memory_order_acquire);
-	out.selectedRow = g_selectedRow.load(std::memory_order_relaxed);
-	out.hoverRow    = g_hoverRow.load(std::memory_order_relaxed);
-	out.mouseX      = g_mouseX.load(std::memory_order_relaxed);
-	out.mouseY      = g_mouseY.load(std::memory_order_relaxed);
 }
 
 void SetDisplayRefreshHz(uint32_t hz)

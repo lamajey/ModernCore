@@ -43,6 +43,13 @@ void HangWatchdogBeat() {}
 void SehProbeEnter() noexcept {}
 void SehProbeLeave() noexcept {}
 
+// patch.cpp names the module that owns an address; the host build has no module to look up, so the
+// stub answers the same way the real one does when GetModuleHandleEx finds nothing.
+void AppendModForAddr(char *buf, size_t cap, uintptr_t addr)
+{
+	_snprintf_s(buf, cap, _TRUNCATE, "0x%08X (?)", static_cast<unsigned>(addr));
+}
+
 void LogInfo(const char *fmt, ...)
 {
 	char buf[512]{};
@@ -162,7 +169,6 @@ void ResetSentinelGlobalsForTest()
 {
 	mc::g_consecutiveFails = 0;
 	mc::g_healthyFrames    = 0;
-	mc::g_bootStartMs      = 0;
 	mc::g_bootArmed        = false;
 	mc::g_bootCleared      = false;
 	mc::g_level.store(static_cast<uint32_t>(mc::DegradeLevel::kL2Passthrough), std::memory_order_release);
@@ -350,6 +356,17 @@ void TestAmazingInterruptedBoot()
 	mc::SentinelBootBegin();
 	Check(strstr(mc::SentinelBootReason(), "prevPhase=unknown") != nullptr &&
 	      !strstr(mc::SentinelBootReason(), "UNRECOGNIZED"), "Amazing: unvalidated phase in boot report");
+	DeleteFileA(mc::StatePath());
+	// Fast GPU boot guard clearance: 5 healthy frames clear BootInProgress immediately without a 3000ms wait (#18).
+	ResetSentinelGlobalsForTest();
+	g_testTickMs = 1000u;
+	mc::SentinelBootBegin();
+	mc::SentinelSetPhase("INIT_D3D11");
+	mc::SentinelSetPhase("RUNNING_M4");
+	for (int f = 0; f < 5; ++f) mc::SentinelOnHealthyFrame();
+	Check(GetFileAttributesA(mc::StatePath()) == INVALID_FILE_ATTRIBUTES,
+	      "Boot guard must clear after 5 healthy frames without waiting 3000ms");
+	g_testTickMs = 0u;
 	DeleteFileA(mc::StatePath());
 	g_simulateGta10US = false;
 }
@@ -541,12 +558,61 @@ void Test4_LiveModernCoreEndToEnd()
 {
 	const char *asiPath = "build\\ModernCore.asi";
 	if (GetFileAttributesA(asiPath) == INVALID_FILE_ATTRIBUTES) {
-		printf("[SKIP] Test4 E2E: %s not built yet\n", asiPath);
+		Check(false, "Test4 E2E: %s not found (build ModernCore.asi before running boot_inject_regression)", asiPath);
 		return;
 	}
 	RunE2eSubprocess("--e2e-early", "e2e_early", asiPath);
 	RunE2eSubprocess("--e2e-late", "e2e_late", asiPath);
 	RunE2eSubprocess("--e2e-disabled", "e2e_disabled", asiPath);
+}
+
+void TestUnicodePathConfigRoundTrip()
+{
+	wchar_t tmpRoot[MAX_PATH]{};
+	if (!GetTempPathW(MAX_PATH, tmpRoot)) {
+		Check(false, "TestUnicode: GetTempPathW failed");
+		return;
+	}
+	wchar_t dir[MAX_PATH]{};
+	_snwprintf_s(dir, _countof(dir), _TRUNCATE, L"%smc_unicode_\u0442\u0435\u0441\u0442_%lu_%lu",
+	             tmpRoot, static_cast<unsigned long>(GetCurrentProcessId()),
+	             static_cast<unsigned long>(GetTickCount()));
+	if (!CreateDirectoryW(dir, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+		Check(false, "TestUnicode: CreateDirectoryW failed (err=%lu)", static_cast<unsigned long>(GetLastError()));
+		return;
+	}
+	wchar_t sysDir[MAX_PATH]{};
+	wchar_t srcDll[MAX_PATH]{};
+	wchar_t dstDll[MAX_PATH]{};
+	GetSystemDirectoryW(sysDir, MAX_PATH);
+	_snwprintf_s(srcDll, _countof(srcDll), _TRUNCATE, L"%s\\version.dll", sysDir);
+	_snwprintf_s(dstDll, _countof(dstDll), _TRUNCATE, L"%s\\ModernCore_unicode.dll", dir);
+	if (!CopyFileW(srcDll, dstDll, FALSE)) {
+		Check(false, "TestUnicode: CopyFileW failed");
+		RemoveDirectoryW(dir);
+		return;
+	}
+	HMODULE hm = LoadLibraryW(dstDll);
+	Check(hm != nullptr, "TestUnicode: LoadLibraryW failed (err=%lu)", static_cast<unsigned long>(GetLastError()));
+	if (hm) {
+		mc::InitPaths(hm);
+		mc::g_cfg = mc::Config{};
+		mc::SetMaxFps(187u, false);
+		mc::g_cfg.simHz = 144u;
+		mc::SaveConfig();
+		Check(GetFileAttributesW(mc::IniPathW()) != INVALID_FILE_ATTRIBUTES,
+		      "TestUnicode: SaveConfig did not create ModernCore.ini in Cyrillic directory");
+		mc::SetMaxFps(0u, false);
+		mc::g_cfg.simHz = 100u;
+		mc::LoadConfig();
+		Check(mc::GetMaxFps() == 187u && mc::g_cfg.simHz == 144u,
+		      "TestUnicode: LoadConfig failed to read MaxFPS=187/SimHz=144 from Cyrillic path (got %u/%u)",
+		      static_cast<unsigned>(mc::GetMaxFps()), static_cast<unsigned>(mc::g_cfg.simHz));
+		DeleteFileW(mc::IniPathW());
+		FreeLibrary(hm);
+	}
+	DeleteFileW(dstDll);
+	RemoveDirectoryW(dir);
 }
 
 void TestVaTelemetryPreservesTrim()
@@ -583,6 +649,7 @@ int main(int argc, char **argv)
 		return RunE2eChild(argv[2], argv[3], true);
 
 	Test1_InitPathsDoesNotRenameModule();
+	TestUnicodePathConfigRoundTrip();
 	Test2_SentinelDoesNotDropToL1WithNonSystemD3D9();
 	Test3_BootSentinelMultiLaunchRecovery();
 	TestAmazingInterruptedBoot();

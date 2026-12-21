@@ -15,15 +15,15 @@ namespace mc {
 namespace {
 
 DiagCounters g_diag;
-std::atomic<bool>     g_debugHud{ false };
 std::atomic<bool>     g_dumpRequested{ false };
 std::atomic<bool>     g_simDumpActive{ false };
 std::atomic<bool>     g_renderDumpActive{ false };
 std::atomic<uint32_t> g_dumpTargetSeq{ 0 };
 std::atomic<uint64_t> g_dumpSimFrameId{ 0 };
 
-SRWLOCK g_dumpLock = SRWLOCK_INIT;
-FILE   *g_dumpFile = nullptr;
+SRWLOCK g_dumpLock   = SRWLOCK_INIT;
+HANDLE  g_dumpDoneEv = nullptr;
+FILE   *g_dumpFile   = nullptr;
 char    g_dumpPath[MAX_PATH] = {};
 
 uint32_t g_nextDumpTicket = 0;
@@ -72,6 +72,8 @@ uint32_t ArmFrameDump(bool owned, uint32_t replaceTicket)
 	const uint32_t ticket = owned ? g_nextDumpTicket : 0;
 	g_reportDumpTicket = ticket;
 	g_reportTail.cursor = g_reportTail.size = 0;
+	if (!g_dumpDoneEv) g_dumpDoneEv = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+	if (g_dumpDoneEv) ResetEvent(g_dumpDoneEv);
 	g_dumpRequested.store(true, std::memory_order_release);
 	ReleaseSRWLockExclusive(&g_dumpLock);
 	return ticket;
@@ -95,16 +97,6 @@ void WriteDumpRaw(const char *line)
 DiagCounters &Diag()
 {
 	return g_diag;
-}
-
-bool UiIsDebugHud()
-{
-	return g_debugHud.load(std::memory_order_acquire);
-}
-
-void UiSetDebugHud(bool on)
-{
-	g_debugHud.store(on, std::memory_order_release);
 }
 
 void RequestFrameDump()
@@ -233,8 +225,23 @@ void DebugDumpEndRenderExec()
 		strcpy_s(completed, g_dumpPath);
 	}
 	g_dumpTargetSeq.store(0u, std::memory_order_release);
+	HANDLE doneEv = g_dumpDoneEv;
 	ReleaseSRWLockExclusive(&g_dumpLock);
+	if (doneEv) SetEvent(doneEv);
 	if (completed[0]) LogInfo("DebugDump: finished writing %s", completed);
+}
+
+void DebugDumpWaitComplete(uint32_t timeoutMs)
+{
+	AcquireSRWLockShared(&g_dumpLock);
+	HANDLE doneEv = g_dumpDoneEv;
+	const bool busy = g_dumpRequested.load(std::memory_order_acquire) ||
+	                  g_simDumpActive.load(std::memory_order_acquire) ||
+	                  g_renderDumpActive.load(std::memory_order_acquire) ||
+	                  g_dumpFile != nullptr || g_reportTail.recording;
+	ReleaseSRWLockShared(&g_dumpLock);
+	if (busy && doneEv)
+		WaitForSingleObject(doneEv, timeoutMs);
 }
 
 void DebugDumpLine(const char *fmt, ...)

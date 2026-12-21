@@ -28,6 +28,7 @@ namespace mc {
 DiagCounters &Diag() { static DiagCounters d{}; return d; }
 bool ShouldLogAnomaly(std::atomic<uint32_t> &, uint32_t) { return false; }
 void LogWarn(const char *, ...) {}
+void LogError(const char *, ...) {}
 std::atomic<bool> g_debugSessionActive{ false };
 void DebugSessionRecordBlitGamma() {}
 namespace gfx {

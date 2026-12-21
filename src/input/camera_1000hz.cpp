@@ -1,9 +1,8 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "camera_1000hz.h"
 #include "camera_mode.h"
-#include "camera_debug.h"
 #include "raw_input_thread.h"
-#include "../retained/local_live_pose.h"
+#include "../core/local_live_pose_iface.h"
 #include "../core/config.h"
 #include "../core/debug_diag.h"
 #include "../core/debug_session.h"
@@ -15,7 +14,7 @@
 #include "../core/rw_types.h"
 #include "../core/samp_detect.h"
 #include "../core/sentinel.h"
-#include "../sim/subtick_engine.h"
+#include "../core/subtick_state.h"
 
 #include <algorithm>
 #include <math.h>
@@ -695,7 +694,16 @@ void Camera1000Hz::PublishSimView(const D3DMATRIX &simView, const D3DMATRIX &sim
 	// C0-continuous mouse-predicted decomposition: only non-mouse residual interpolates across alpha.
 	float predDYaw = 0.0f, predDPitch = 0.0f;
 	const bool rawMoved = (abs(rawDxTick) + ((m_prevSnap.pitchClampDir != 0 && abs(rawDxTick) < 2) ? 0 : abs(rawDyTick))) >= 2;
-	const bool camMovedAng = (fabsf(actualDYaw) > 1e-4f || fabsf(actualDPitch) > 1e-4f); if (camMovedAng) m_padMouseBlocked.store(false, std::memory_order_relaxed);
+	bool camMovedAng = (fabsf(actualDYaw) > 1e-4f || fabsf(actualDPitch) > 1e-4f);
+	if (camMovedAng) m_padMouseBlocked.store(false, std::memory_order_relaxed);
+	if (camMovedAng && !m_prevSnap.mouseIgnored && rawMoved && RawInputThread::Instance().IsRunning()) {
+		const float pY = static_cast<float>(consumedDx) * prevScaleYaw * prevFovScale * prevMouseGain;
+		const float pP = ((m_prevSnap.pitchClampDir > 0 && consumedDy > 0) || (m_prevSnap.pitchClampDir < 0 && consumedDy < 0))
+			? 0.0f : (static_cast<float>(consumedDy) * prevScalePitch * prevFovScale * prevMouseGainPitch);
+		const bool yOk = (fabsf(pY) > 0.003f) ? ((actualDYaw * pY > 0.0f) && (fabsf(actualDYaw) >= 0.15f * fabsf(pY))) : (fabsf(actualDYaw) > 1e-4f);
+		const bool pOk = (fabsf(pP) > 0.003f) ? ((actualDPitch * pP > 0.0f) && (fabsf(actualDPitch) >= 0.15f * fabsf(pP))) : (fabsf(actualDPitch) > 1e-4f);
+		if (!yOk && !pOk && (fabsf(pY) > 0.003f || fabsf(pP) > 0.003f)) camMovedAng = false;
+	}
 	const bool allowCamStillIgnore = !probe.inTransition && !m_prevInTransition && (prevMouseGain >= 0.05f);
 	const bool explLock = m_uiCursorActive.load(std::memory_order_relaxed) || m_padMouseBlocked.load(std::memory_order_relaxed) || mc::IsGtaInputLocked();
 	if (explLock || camMovedAng || next.snapped || !allowCamStillIgnore) m_camStillIgnored = false;
@@ -739,7 +747,7 @@ void Camera1000Hz::PublishSimView(const D3DMATRIX &simView, const D3DMATRIX &sim
 	}
 	if (IsDebugSessionActive()) {
 		DebugCamSimSample cs{}; cs.frameId = frameId; cs.mode = next.mode; cs.snapMask = snapMask; cs.snapped = next.snapped;
-		cs.inTransition = probe.inTransition; cs.cbugActive = mc::sim::IsSubtickEngineActive(); cs.lmbHeld = lmbHeld; cs.rmbHeld = rmbHeld; cs.simDtMs = simDtMs;
+		cs.inTransition = probe.inTransition; cs.cbugActive = mc::IsSubtickEngineActiveFlag(); cs.lmbHeld = lmbHeld; cs.rmbHeld = rmbHeld; cs.simDtMs = simDtMs;
 		cs.periodMs = (freqLi.QuadPart > 0) ? static_cast<float>(static_cast<double>(next.simPeriodQpc) * 1000.0 / static_cast<double>(freqLi.QuadPart)) : 0.0f;
 		cs.consumedDx = consumedDx; cs.consumedDy = consumedDy; cs.rawDx = rawDxTick; cs.rawDy = rawDyTick;
 		cs.baseLagX = baseLagX; cs.baseLagY = baseLagY; cs.baseFallback = baseFb; cs.allow = allow; cs.hasTarget = next.hasTarget;
@@ -776,21 +784,6 @@ void Camera1000Hz::PublishSimView(const D3DMATRIX &simView, const D3DMATRIX &sim
 			cs.bulletErrYaw = WrapPi((clickHasFire ? clickFireYaw : next.currYaw) - cYaw); cs.bulletErrPitch = (clickHasFire ? clickFirePit : next.currPitch) - cPit; cs.postClickDx = clickPostDx; cs.postClickDrift = cPostDrf;
 		}
 		DebugSessionRecordCamSim(cs);
-	}
-
-	if (IsCameraDebugRecording()) {
-		CamDbgSimSample ds{}; ds.qpc = nowLi.QuadPart; ds.publishQpc = next.publishQpc; ds.simPeriodQpc = next.simPeriodQpc;
-		ds.simDtMs = simDtMs; ds.frameId = frameId; ds.activeCam = probe.activeCam; ds.mode = next.mode; ds.prevMode = m_prevMode;
-		ds.cam0Mode = probe.cam0Mode; ds.cam1Mode = probe.cam1Mode; ds.justSwitched = probe.justSwitched ? 1u : 0u;
-		ds.smoothAim = smoothAimBlend ? 1u : 0u; ds.snapped = next.snapped ? 1u : 0u; ds.snapMask = snapMask; ds.allow = allow ? 1u : 0u;
-		ds.hasTarget = next.hasTarget ? 1u : 0u; ds.flipRight = next.flipRight ? 1u : 0u; ds.lmbHeld = lmbHeld ? 1u : 0u; ds.rmbHeld = rmbHeld ? 1u : 0u;
-		ds.targetEntLow = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(probe.targetEnt)); ds.consDx = consumedDx; ds.consDy = consumedDy;
-		ds.gtaDx = gtaDx; ds.gtaDy = gtaDy; ds.baseRawX = next.baseRawX; ds.baseRawY = next.baseRawY; ds.scaleYaw = next.scaleYaw; ds.scalePitch = next.scalePitch;
-		ds.yawHits = cal.yawHits; ds.pitchHits = cal.pitchHits; ds.fov = probe.fov; ds.fovScale = next.fovScale; ds.currProjY = next.currProjY; ds.prevProjY = next.prevProjY;
-		ds.currYaw = next.currYaw; ds.currPitch = next.currPitch; ds.currRoll = next.currRoll; ds.actDYaw = actualDYaw; ds.actDPitch = actualDPitch;
-		ds.predDYaw = predDYaw; ds.predDPitch = predDPitch; ds.nonMouseDYaw = next.nonMouseDYaw; ds.nonMouseDPitch = next.nonMouseDPitch;
-		memcpy(ds.camPos, next.currPos, 12); memcpy(ds.tgtPos, next.currTargetPos, 12); memcpy(ds.locCurr, next.localOffCurr, 12); memcpy(ds.locPrev, next.localOffPrev, 12);
-		CameraDebugRecordSim(ds);
 	}
 
 	if (allow && next.snapped && m_prevSnap.subTickAllowed)
@@ -864,7 +857,10 @@ bool Camera1000Hz::BuildLiveView(D3DMATRIX &outView, float &outSubTickAlpha, flo
 	const bool useSub = subReady && ((sub.mode == s.mode) || ((sub.mode == 4 || sub.mode == 53) && (s.mode == 4 || s.mode == 53)));
 	m_rtLastSnapped = s.snapped || (useSub && sub.snapped); m_rtLastSnapFallback = s.snapped; float uCam = u;
 	if (useSub) {
-		const float subA = MapSmoothAlpha(static_cast<float>(static_cast<double>(nowQpc - sub.publishQpc) / static_cast<double>(sub.periodQpc)));
+		const float rawSubA = static_cast<float>(static_cast<double>(nowQpc - sub.publishQpc) / static_cast<double>(sub.periodQpc));
+		// Match MapSmoothAlphaPose (clamped at 1.0) so camera target, orbit, and non-mouse rotation
+		// never extrapolate past a clamped LocalLivePose ped/vehicle (1000Hz live mouse stays uncapped!).
+		const float subA = (rawSubA <= 0.0f) ? 0.0f : ((rawSubA >= 1.0f) ? 1.0f : rawSubA);
 		uCam = 1.0f - subA;
 	}
 	const float   cCurrYaw  = useSub ? sub.currYaw        : s.currYaw,        cCurrPit  = useSub ? sub.currPitch      : s.currPitch,      cCurrRoll = useSub ? sub.currRoll       : s.currRoll;
@@ -974,29 +970,9 @@ bool Camera1000Hz::BuildLiveView(D3DMATRIX &outView, float &outSubTickAlpha, flo
 			trAct ? (sub.tr.entryYawOff * kR2D) : 0.0f, { pos[0], pos[1], pos[2] }, pedDrf };
 		DebugDeepRecordRenderCam(dr);
 	}
-	if (IsCameraDebugRecording()) {
-		CamDbgRndSample dr{}; dr.nowQpc = nowQpc; dr.publishQpc = s.publishQpc; dr.simPeriodQpc = s.simPeriodQpc;
-		dr.frameId = frameId; dr.mode = s.mode; dr.snapped = s.snapped ? 1u : 0u; dr.hasTarget = s.hasTarget ? 1u : 0u;
-		dr.alpha = alpha; dr.u = uCam; dr.liveDx = liveDx; dr.liveDy = liveDy;
-		dr.liveDYaw = liveDYaw; dr.liveDPitch = liveDPitch; dr.effLiveDPitch = effLiveDPitch; dr.nonMouseDPit = cNmPit;
-		dr.outYaw = yaw; dr.outPitch = pitch; dr.outRoll = roll; memcpy(dr.outPos, pos, 12); dr.projScale = outProjScale; dr.radarDYaw = outRadarDYaw;
-		CameraDebugRecordRender(dr);
-	}
 	if (!isfinite(outSubTickAlpha) || !isfinite(outProjScale) || !isfinite(outRadarDYaw)) return false;
 	if (++m_rtCamAppliedBatch >= 64u) { Diag().camApplied.fetch_add(m_rtCamAppliedBatch, std::memory_order_relaxed); m_rtCamAppliedBatch = 0u; }
 	return true;
 }
-
-template <class T>
-static void FillCamDbgHdr(CamDbgHeaderInfo &hdr, bool yPatched, const T *cal)
-{
-	hdr.yPatchedToX = yPatched;
-	SafeReadBytes(reinterpret_cast<const void *>(gta::kMouseAccelHorz), &hdr.accelH, 4); SafeReadBytes(reinterpret_cast<const void *>(gta::kMouseAccelVert), &hdr.accelV, 4);
-	SafeReadBytes(reinterpret_cast<const void *>(gta::kMousePointerXInvert), &hdr.xInv, 1); SafeReadBytes(reinterpret_cast<const void *>(gta::kMousePointerYInvert), &hdr.yInv, 1);
-	hdr.cal4Yaw = cal[4].scaleYaw; hdr.cal4Pitch = cal[4].scalePitch; hdr.cal4YH = cal[4].yawHits; hdr.cal4PH = cal[4].pitchHits;
-	hdr.cal53Yaw = cal[53].scaleYaw; hdr.cal53Pitch = cal[53].scalePitch; hdr.cal53YH = cal[53].yawHits; hdr.cal53PH = cal[53].pitchHits;
-}
-bool Camera1000Hz::ToggleDebugCapture(uint32_t durationSec) { CamDbgHeaderInfo h{}; FillCamDbgHdr(h, m_yPatchedToX, m_calib); return CameraDebugToggle(durationSec, h); }
-void Camera1000Hz::PollDebugCapture() { if (!IsCameraDebugRecording()) return; CamDbgHeaderInfo h{}; FillCamDbgHdr(h, m_yPatchedToX, m_calib); CameraDebugPoll(h); }
 
 } // namespace mc::input

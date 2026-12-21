@@ -107,6 +107,7 @@ DeepState g_ds{};
 std::atomic<uint64_t> g_rawPktTot{ 0 };
 std::atomic<uint64_t> g_rawHist[5]{}; // <0.5, 0.5-1.5, 1.5-3, 3-6, >6ms
 std::atomic<int64_t>  g_rawPrevQpc{ 0 };
+std::atomic<int64_t>  g_rawQpcFreq{ 0 };
 std::atomic<uint32_t> g_rawMaxGapUs{ 0 };
 std::atomic<uint32_t> g_rawMaxBurst{ 0 };
 std::atomic<uint64_t> g_clSkip[7]{};
@@ -125,6 +126,7 @@ void DebugDeepReset()
 {
 	LARGE_INTEGER fq{};
 	QueryPerformanceFrequency(&fq);
+	if (fq.QuadPart > 0) g_rawQpcFreq.store(fq.QuadPart, std::memory_order_release);
 	AcquireSRWLockExclusive(&g_deepLock);
 	g_ds = DeepState{};
 	if (fq.QuadPart > 0) g_ds.qpcFreq = fq.QuadPart;
@@ -317,7 +319,7 @@ void DebugDeepRecordRawPacket(int64_t qpcNow, int32_t dx, int32_t dy)
 	if (burst > 0u) AtomicMaxU32(g_rawMaxBurst, burst);
 	const int64_t prev = g_rawPrevQpc.exchange(qpcNow, std::memory_order_relaxed);
 	if (prev > 0 && qpcNow > prev) {
-		const int64_t fq = g_ds.qpcFreq;
+		const int64_t fq = g_rawQpcFreq.load(std::memory_order_acquire);
 		const uint32_t us = (fq > 0) ? static_cast<uint32_t>(((qpcNow - prev) * 1000000LL) / fq) : 0u;
 		if (us < 50000u) {
 			AtomicMaxU32(g_rawMaxGapUs, us);

@@ -156,52 +156,58 @@ void BuildStoredShadowMotionBoxes(const uint32_t *slotMotionIds, uint32_t slotCa
 {
 	g_boxCount = 0u;
 	if (!IsSubTickInterpActive()) return;
-	const uint16_t cnt = *reinterpret_cast<const uint16_t *>(gta::kShadowsStoredCount);
 	const uint8_t *arr = ResolveShadowsStoredArraySeh();
-	for (uint16_t i = 0; i < cnt && i < kMaxShadowBoxes; ++i) {
-		const uint8_t *s = arr + static_cast<size_t>(i) * 0x34u;
-		const float cx = *reinterpret_cast<const float *>(s + 0x00u);
-		const float cy = *reinterpret_cast<const float *>(s + 0x04u);
-		const float cz = *reinterpret_cast<const float *>(s + 0x08u);
-		uint32_t mid = (slotMotionIds && i < slotCap) ? slotMotionIds[i] : 0u;
-		// Fallback for modded/unhooked vehicle shadows/neons (e.g. AmazingNeon / Evolve underglow):
-		// match shadow center against rendered moving vehicle centers within 3.2m XY / 2.5m Z tolerance.
-		if (mid == 0u && g_vehPosCount > 0u) {
-			float bestD2 = 10.24f;
-			for (uint32_t v = 0; v < g_vehPosCount; ++v) {
-				const float dx = cx - g_vehPos[v].x;
-				const float dy = cy - g_vehPos[v].y;
-				const float dz = cz - g_vehPos[v].z;
-				if (fabsf(dz) > 2.5f) continue;
-				const float d2 = dx * dx + dy * dy;
-				if (d2 <= bestD2) {
-					bestD2 = d2;
-					mid    = g_vehPos[v].motionId;
+	const uint32_t arrCap = (arr == reinterpret_cast<const uint8_t *>(gta::kShadowsStoredArray))
+		? 48u : kMaxShadowBoxes;
+	__try {
+		const uint16_t cnt = *reinterpret_cast<const uint16_t *>(gta::kShadowsStoredCount);
+		const uint32_t lim = (std::min)(static_cast<uint32_t>(cnt), arrCap);
+		for (uint32_t i = 0; i < lim; ++i) {
+			const uint8_t *s = arr + static_cast<size_t>(i) * 0x34u;
+			const float cx = *reinterpret_cast<const float *>(s + 0x00u);
+			const float cy = *reinterpret_cast<const float *>(s + 0x04u);
+			const float cz = *reinterpret_cast<const float *>(s + 0x08u);
+			uint32_t mid = (slotMotionIds && i < slotCap) ? slotMotionIds[i] : 0u;
+			// Fallback for modded/unhooked vehicle shadows/neons (e.g. AmazingNeon / Evolve underglow):
+			// match shadow center against rendered moving vehicle centers within 3.2m XY / 2.5m Z tolerance.
+			if (mid == 0u && g_vehPosCount > 0u) {
+				float bestD2 = 10.24f;
+				for (uint32_t v = 0; v < g_vehPosCount; ++v) {
+					const float dx = cx - g_vehPos[v].x;
+					const float dy = cy - g_vehPos[v].y;
+					const float dz = cz - g_vehPos[v].z;
+					if (fabsf(dz) > 2.5f) continue;
+					const float d2 = dx * dx + dy * dy;
+					if (d2 <= bestD2) {
+						bestD2 = d2;
+						mid    = g_vehPos[v].motionId;
+					}
 				}
 			}
-		}
-		if (mid == 0u && g_pedPosCount > 0u) {
-			float bestD2 = 3.24f; // 1.8m XY / 2.2m Z for real-time ped shadows (shadows.asi)
-			for (uint32_t p = 0; p < g_pedPosCount; ++p) {
-				const float dx = cx - g_pedPos[p].x, dy = cy - g_pedPos[p].y, dz = cz - g_pedPos[p].z;
-				if (fabsf(dz) > 2.2f) continue;
-				const float d2 = dx * dx + dy * dy;
-				if (d2 <= bestD2) { bestD2 = d2; mid = g_pedPos[p].motionId; }
+			if (mid == 0u && g_pedPosCount > 0u) {
+				float bestD2 = 3.24f; // 1.8m XY / 2.2m Z for real-time ped shadows (shadows.asi)
+				for (uint32_t p = 0; p < g_pedPosCount; ++p) {
+					const float dx = cx - g_pedPos[p].x, dy = cy - g_pedPos[p].y, dz = cz - g_pedPos[p].z;
+					if (fabsf(dz) > 2.2f) continue;
+					const float d2 = dx * dx + dy * dy;
+					if (d2 <= bestD2) { bestD2 = d2; mid = g_pedPos[p].motionId; }
+				}
+			}
+			if (mid == 0u) continue;
+			const float ax = *reinterpret_cast<const float *>(s + 0x0Cu);
+			const float ay = *reinterpret_cast<const float *>(s + 0x10u);
+			const float bx = *reinterpret_cast<const float *>(s + 0x14u);
+			const float by = *reinterpret_cast<const float *>(s + 0x18u);
+			const float det = ax * by - ay * bx;
+			if (fabsf(det) > 1e-4f) {
+				g_boxes[g_boxCount++] = {
+					cx, cy,
+					(fabsf(ax) + fabsf(bx)) * 1.09f, (fabsf(ay) + fabsf(by)) * 1.09f,
+					ax, ay, bx, by, 1.0f / det, mid
+				};
 			}
 		}
-		if (mid == 0u) continue;
-		const float ax = *reinterpret_cast<const float *>(s + 0x0Cu);
-		const float ay = *reinterpret_cast<const float *>(s + 0x10u);
-		const float bx = *reinterpret_cast<const float *>(s + 0x14u);
-		const float by = *reinterpret_cast<const float *>(s + 0x18u);
-		const float det = ax * by - ay * bx;
-		if (fabsf(det) > 1e-4f) {
-			g_boxes[g_boxCount++] = {
-				cx, cy,
-				(fabsf(ax) + fabsf(bx)) * 1.09f, (fabsf(ay) + fabsf(by)) * 1.09f,
-				ax, ay, bx, by, 1.0f / det, mid
-			};
-		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
 }
 

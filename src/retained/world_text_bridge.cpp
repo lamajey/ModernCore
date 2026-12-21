@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "world_text_bridge.h"
+#include "motion_tracker.h"
 #include "stage_counter.h"
 #include "../core/config.h"
 #include "../core/log.h"
@@ -451,7 +452,9 @@ void FlushHealthBarsSeh()
 				}
 				if (!matched && g_hpPrevFrame + 1u == cf) {
 					int bestIdx = -1;
-					float bestD2 = 16.0f;
+					// Allow high-speed vehicle travel (>144 km/h) instead of dropping HP-bar motion at 4m/tick (#166).
+					const float frameMax = MotionTracker::Instance().FrameMaxDistSq();
+					float bestD2 = (frameMax > 16.0f) ? frameMax : 16.0f;
 					for (uint32_t i = 0; i < g_hpPrevCount; ++i) {
 						if (g_hpPrev[i].used) continue;
 						const float dx = g_hpPrev[i].pos[0] - a.pos[0];
@@ -698,7 +701,8 @@ void PatchWorldTextHandoffUPrev(gfx::ProxyD3D11Device9 *dev, float uPrev)
 {
 	if (!dev || !g_installed || g_wtFramePatchId != dev->CurrentFrameId() || g_wtFrameBatchCount == 0u)
 		return;
-	const bool applyCarry = (fabsf(uPrev) > 1e-4f);
+	const bool spikeClear = (uPrev < 0.0f);
+	const bool applyCarry = (!spikeClear && fabsf(uPrev) > 1e-4f);
 	for (uint32_t bi = 0; bi < g_wtFrameBatchCount; ++bi) {
 		const auto &b = g_wtFrameBatches[bi];
 		uint32_t cnt = 0;
@@ -717,19 +721,20 @@ void PatchWorldTextHandoffUPrev(gfx::ProxyD3D11Device9 *dev, float uPrev)
 				a.negDeltaPos[1] += uPrev * m.prevNegDelta[1];
 				a.negDeltaPos[2] += uPrev * m.prevNegDelta[2];
 			}
+			const bool keepPrev = moved && !spikeClear;
 			if (m.currIdx != 0xFFFFu) {
 				if (m.streamKind == 0u && m.currIdx < g_currLabelCount) {
 					auto &dst = g_currLabels[m.currIdx];
 					dst.prevNegDelta[0] = a.negDeltaPos[0]; dst.prevNegDelta[1] = a.negDeltaPos[1]; dst.prevNegDelta[2] = a.negDeltaPos[2];
-					dst.hasPrevDelta = moved;
+					dst.hasPrevDelta = keepPrev;
 				} else if (m.streamKind == 1u && m.currIdx < g_currTagCount) {
 					auto &dst = g_currTags[m.currIdx];
 					dst.prevNegDelta[0] = a.negDeltaPos[0]; dst.prevNegDelta[1] = a.negDeltaPos[1]; dst.prevNegDelta[2] = a.negDeltaPos[2];
-					dst.hasPrevDelta = moved;
+					dst.hasPrevDelta = keepPrev;
 				} else if (m.streamKind == 2u && m.currIdx < g_hpCurrCount) {
 					auto &dst = g_hpCurr[m.currIdx];
 					dst.prevNegDelta[0] = a.negDeltaPos[0]; dst.prevNegDelta[1] = a.negDeltaPos[1]; dst.prevNegDelta[2] = a.negDeltaPos[2];
-					dst.hasPrevDelta = moved;
+					dst.hasPrevDelta = keepPrev;
 				}
 			}
 		}

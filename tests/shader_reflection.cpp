@@ -36,6 +36,19 @@ namespace mc {
 Config g_cfg{};
 std::string g_fixtureDir;
 const char *PluginDir() { return g_fixtureDir.c_str(); }
+const wchar_t *PluginDirW()
+{
+	static std::wstring w;
+	w.clear();
+	if (!g_fixtureDir.empty()) {
+		const int n = MultiByteToWideChar(CP_UTF8, 0, g_fixtureDir.c_str(), -1, nullptr, 0);
+		if (n > 1) {
+			w.resize(static_cast<size_t>(n - 1));
+			MultiByteToWideChar(CP_UTF8, 0, g_fixtureDir.c_str(), -1, w.data(), n);
+		}
+	}
+	return w.c_str();
+}
 std::atomic<uint32_t> g_compiles{0};
 HANDLE g_alphaStarted = nullptr;
 bool g_alphaStartedDuringBase = false;
@@ -96,6 +109,12 @@ bool CompileHlsl(const char *src, size_t len, const char *entry, const char *pro
 	code->Release();
 	if (err) err->Release();
 	return true;
+}
+
+bool CompileHlslWithOptions(const char *src, size_t len, const char *entry, const char *profile,
+                            std::vector<uint8_t> &outDxbc, bool silent, UINT, bool)
+{
+	return CompileHlsl(src, len, entry, profile, outDxbc, silent);
 }
 
 } // namespace gfx

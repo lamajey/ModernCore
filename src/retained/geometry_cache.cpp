@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "geometry_cache.h"
+#include "rw_quat_math.h"
 #include "leaf_capture.h"
 #include "../core/gta_addrs.h"
 #include "../core/debug_skin.h"
@@ -41,41 +42,12 @@ __m128 LoadRwV3d(const rw::RwV3d &v)
 	return _mm_movelh_ps(xy, _mm_load_ss(&v.z));
 }
 
-uint32_t PackSnorm10(const rw::RwV3d &normal)
-{
-	const __m128 xyz = LoadRwV3d(normal);
-	const __m128 clamped = _mm_min_ps(_mm_set1_ps(1.0f), _mm_max_ps(_mm_set1_ps(-1.0f), xyz));
-	const __m128 bias = _mm_or_ps(_mm_set1_ps(0.5f), _mm_and_ps(clamped, _mm_set1_ps(-0.0f)));
-	const __m128i q = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(clamped, _mm_set1_ps(511.0f)), bias));
-	const __m128i fields = _mm_and_si128(_mm_packs_epi32(q, q), _mm_set1_epi16(0x3FF));
-	// Pairwise multiply-add packs X and Y together and leaves Z in the next lane.
-	const __m128i merged = _mm_madd_epi16(fields, _mm_set1_epi32(0x04000001));
-	const uint32_t xyField = static_cast<uint32_t>(_mm_cvtsi128_si32(merged));
-	const uint32_t zField = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(merged, 4)));
-	return xyField | (zField << 20u);
-}
-
 uint32_t PackRgba(const rw::RwRGBA &c)
 {
 	return static_cast<uint32_t>(c.r) |
 	       (static_cast<uint32_t>(c.g) << 8u) |
 	       (static_cast<uint32_t>(c.b) << 16u) |
 	       (static_cast<uint32_t>(c.a) << 24u);
-}
-
-uint16_t FloatToHalfGc(float f)
-{
-	uint32_t x = 0;
-	memcpy(&x, &f, 4);
-	const uint32_t sign = (x >> 16u) & 0x8000u;
-	int32_t  exp  = static_cast<int32_t>((x >> 23u) & 0xFFu) - 127;
-	uint32_t mant = x & 0x007FFFFFu;
-	if (exp == 128 && mant != 0u) return 0u;
-	if (exp < -14) return static_cast<uint16_t>(sign);
-	mant += 0x00001000u;
-	if (mant & 0x00800000u) { mant = 0u; ++exp; }
-	if (exp > 15) return static_cast<uint16_t>(sign | 0x7BFFu);
-	return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp + 15) << 10u) | (mant >> 13u));
 }
 
 struct VertexPackCtx {
@@ -102,7 +74,7 @@ void PackVertRange(uint32_t begin, uint32_t end, void *rawCtx)
 		v.dayCol   = c->dayCols   ? PackRgba(c->dayCols[i])   : 0xFFFFFFFFu;
 		v.nightCol = c->nightCols
 			? PackRgba(c->nightCols[i])
-			: (c->uv1 ? (static_cast<uint32_t>(FloatToHalfGc(c->uv1[i].u)) | (static_cast<uint32_t>(FloatToHalfGc(c->uv1[i].v)) << 16u)) : v.dayCol);
+			: (c->uv1 ? (static_cast<uint32_t>(FloatToHalf(c->uv1[i].u)) | (static_cast<uint32_t>(FloatToHalf(c->uv1[i].v)) << 16u)) : v.dayCol);
 		v.uv0[0]   = c->uv0 ? c->uv0[i].u : 0.0f;
 		v.uv0[1]   = c->uv0 ? c->uv0[i].v : 0.0f;
 	}

@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "retained_gpu.h"
+#include "retained_frustum.h"
 #include "../core/debug_session.h"
 #include "../core/log.h"
-#include "../core/render_debug.h"
 #include "../core/telemetry.h"
 
 #include <algorithm>
@@ -51,16 +51,6 @@ float BitCastU32ToFloat(uint32_t u)
 	float f = 0.0f;
 	memcpy(&f, &u, sizeof(f));
 	return f;
-}
-
-bool SmallSphereInFrustum(const float s[4], const float planes[6][4])
-{
-	const float r = s[3] + 0.5f;
-	for (int i = 0; i < 6; ++i) {
-		if (planes[i][0] * s[0] + planes[i][1] * s[1] + planes[i][2] * s[2] + planes[i][3] < -r)
-			return false;
-	}
-	return true;
 }
 
 } // namespace
@@ -817,16 +807,17 @@ void RetainedGpuRenderer::DrawDirectSmallPass(const FrameCB &baseCb, const std::
 	m_ctx->OMSetDepthStencilState(ds, 0);
 
 	RigidBindState st{}; st.curDs = ds;
+	const RetainedFrustum frustum(baseCb.frustumPlanes);
 	const size_t nRefs = refs.size();
 	for (size_t i = 0; i < nRefs; ) {
 		const TransDrawRef &r = refs[i];
-		if (!m_recordingReplayCl && !SmallSphereInFrustum(r.boundSphere, baseCb.frustumPlanes)) { ++i; continue; }
+		if (!m_recordingReplayCl && !frustum.Contains(r.boundSphere)) { ++i; continue; }
 		uint32_t run = 1u;
 		while (i + run < nRefs) {
 			const TransDrawRef &nx = refs[i + run];
 			if (nx.sortOrder != r.sortOrder + run || nx.baseVertex != r.baseVertex || nx.indexStart != r.indexStart || nx.indexCount != r.indexCount ||
 			    nx.cullMode != r.cullMode || nx.bucketId != r.bucketId || nx.singleSrv != r.singleSrv || nx.envSrv != r.envSrv || nx.carShader != r.carShader) break;
-			if (!m_recordingReplayCl && !SmallSphereInFrustum(nx.boundSphere, baseCb.frustumPlanes)) break;
+			if (!m_recordingReplayCl && !frustum.Contains(nx.boundSphere)) break;
 			++run;
 		}
 		BindRigidMaterialState(st, r.cullMode, r.bucketId, r.singleSrv, r.envSrv, r.carShader, opaqueEarlyZ);
@@ -847,7 +838,6 @@ bool RetainedGpuRenderer::ExecuteSuperBucketBatch(const FrameCB &baseCb, const R
 {
 	const bool inWideGuard    = isReplay && IsReplayViewInWideGuardEnv(b.sbCullView, b.sbCullProj, b.sbCullCamPos, b.sbWideScale, b.sbHiZBaked, env);
 	const bool canReuseSb     = b.sbSimValid && inWideGuard;
-	const bool hiZBuiltBefore = m_hiZBuiltThisFrame;
 	uint8_t hiZPath = 0u; // 0=Direct, 1=WideGuardReuseSB, 2=ReplayFlickCull, 3=TwoPhaseHiZ, 4=SinglePhaseHiZ
 	RigidBindState st{};
 	bool sbPipeBound = false;
@@ -984,23 +974,6 @@ bool RetainedGpuRenderer::ExecuteSuperBucketBatch(const FrameCB &baseCb, const R
 	m_ctx->VSSetShaderResources(7, 1, nullSrvs);
 
 	mc::DebugSessionRecordSbExec(hiZPath, isReplay, false, false, 0u);
-	if (mc::IsRenderDebugRecording()) { LARGE_INTEGER qNow{}; QueryPerformanceCounter(&qNow);
-		mc::RndDbgBatchExec ev{};
-		ev.qpc = qNow.QuadPart; ev.frameSeq = m_curFrameSeq; ev.cmdOff = b.cmdOff;
-		ev.drawCount[0] = b.drawCount[0]; ev.drawCount[1] = b.drawCount[1]; ev.drawCount[2] = b.drawCount[2];
-		ev.sbCount[0] = static_cast<uint32_t>(b.superBuckets[0].size()); ev.sbCount[1] = static_cast<uint32_t>(b.superBuckets[1].size());
-		ev.sbTotalIdx[0] = b.sbTotalIdx[0]; ev.sbTotalIdx[1] = b.sbTotalIdx[1];
-		ev.lastDrawCalls = m_lastDrawCalls; ev.texPoolEpoch = m_texPool.Epoch();
-		ev.isReplay = isReplay ? 1u : 0u; ev.hiZPath = hiZPath;
-		ev.directP0 = b.useDirectPass[0] ? 1u : 0u; ev.directP1 = useStaticCut ? 0u : 1u;
-		ev.sameView = canReuseSb ? 1u : 0u; ev.hiZValid = m_hiZValid ? 1u : 0u; ev.hiZBuiltBefore = hiZBuiltBefore ? 1u : 0u;
-		ev.ringIdx = static_cast<uint8_t>(m_ringIdx); ev.dnBalance = env.dnBalance; ev.subTickBack = m_subTickBackAlpha;
-		ev.fogStart = env.fogStart; ev.fogEnd = env.fogEnd;
-		ev.proj11 = env.proj._11; ev.proj33 = env.proj._33; ev.proj43 = env.proj._43;
-		memcpy(ev.camPos, env.camPos, 12);
-		ev.camFwd[0] = env.view._13; ev.camFwd[1] = env.view._23; ev.camFwd[2] = env.view._33;
-		mc::RenderDebugRecordBatchExec(ev);
-	}
 	return transHandled;
 }
 

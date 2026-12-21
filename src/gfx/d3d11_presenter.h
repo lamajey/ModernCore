@@ -2,6 +2,7 @@
 #pragma once
 
 #include "d3d11_cmd_stream.h"
+#include "device_loss_policy.h"
 #include "d3d11_gamma.h"
 #include "presenter_pace_policy.h"
 #include "present_fps_accounting.h"
@@ -15,9 +16,9 @@
 
 #include <atomic>
 #include <d3d11.h>
-#include <deque>
 #include <dxgi1_5.h>
 #include <stdint.h>
+#include <vector>
 #include <windows.h>
 
 namespace mc::gfx {
@@ -41,10 +42,10 @@ public:
 	bool Init(HWND hwnd, UINT width, UINT height);
 	void Shutdown();
 
-	void          SetLiveViewProvider(LiveViewFn fn) { m_liveViewFn = fn; }
+	void          SetLiveViewProvider(LiveViewFn fn) { m_liveViewFn.store(fn, std::memory_order_release); }
 	void          SetOverlayCallbacks(OverlayRenderFn renderFn, OverlayShutFn shutFn) {
-		m_overlayFn = renderFn;
-		m_overlayShutFn = shutFn;
+		m_overlayFn.store(renderFn, std::memory_order_release);
+		m_overlayShutFn.store(shutFn, std::memory_order_release);
 	}
 	float         MeasuredRenderFps() const { return m_measuredRenderFps.load(std::memory_order_relaxed); }
 	float         TakeMaxFrameDtMs() {
@@ -62,7 +63,15 @@ public:
 	UINT          SwapWidth() const { return m_swapW; }
 	UINT          SwapHeight() const { return m_swapH; }
 	void          RequestReadbackTrim() { m_trimReadback.store(true, std::memory_order_release); }
+	void          RequestDxgiTrim() { m_trimRequested.store(true, std::memory_order_release); if (m_evWake) SetEvent(m_evWake); }
+
+	// VA pressure: release excess arena/command storage from idle slots not held by SimThread.
+	size_t        TrimIdleArenaMemory(int activeWriteSlot = -1);
 	bool          IsDeviceRemoved() const { return m_deviceRemoved.load(std::memory_order_acquire) || FAILED(m_textureLoss.Reason()); }
+	HRESULT       EvaluateCooperativeLevel();
+	bool          CanRecoverFromDeviceLoss();
+	bool          RecreateDeviceAfterLoss(UINT width, UINT height);
+	ID3D11DeviceContext *ImmediateContext() const { return m_ctx; }
 	TextureDeviceLoss &TextureLoss() { return m_textureLoss; }
 
 	FrameCmdBuffer &AcquireWriteSlot(int &outSlot);
@@ -85,9 +94,10 @@ public:
 	bool            FseOwnsDisplayMode() const;
 	bool            IsInMainSwapOp() const { return m_inMainSwapOp.load(std::memory_order_acquire); }
 	void            Drain();
+	void            DrainStaticUploadsSync();
 	uint32_t        NotifyActivated()   { const uint32_t seq = m_focusState.OnActivateApp(true); m_focusInvalidated.store(true, std::memory_order_release); return seq; }
-	uint32_t        NotifyDeactivated() { const uint32_t seq = m_focusState.OnActivateApp(false); m_noTearFrames.store(4, std::memory_order_release); m_focusInvalidated.store(true, std::memory_order_release); m_lastFocused.store(false, std::memory_order_release); m_trimRequested.store(true, std::memory_order_release); if (m_evWake) SetEvent(m_evWake); return seq; }
-	void            NotifyRestored()    { m_noTearFrames.store(4, std::memory_order_release); m_focusInvalidated.store(true, std::memory_order_release); m_vsyncResetReq.store(true, std::memory_order_release); }
+	uint32_t        NotifyDeactivated() { const uint32_t seq = m_focusState.OnActivateApp(false); ArmNoTearWindow(); m_focusInvalidated.store(true, std::memory_order_release); m_lastFocused.store(false, std::memory_order_release); m_trimRequested.store(true, std::memory_order_release); if (m_evWake) SetEvent(m_evWake); return seq; }
+	void            NotifyRestored()    { ArmNoTearWindow(); m_focusInvalidated.store(true, std::memory_order_release); m_vsyncResetReq.store(true, std::memory_order_release); }
 	const WindowFocusState &FocusState() const { return m_focusState; }
 	bool            IsAppActive() const { return m_focusState.IsAppActive(); }
 	bool            HasTearingSwapChain() const { return m_swapChainHasTearing; }
@@ -117,6 +127,7 @@ public:
 	void            GetGpuBreakdownMs(float outMs[5]) const { m_exec.GetGpuBreakdownMs(outMs); }
 	void            GetReplayDiagStats(ReplayDiagStats &out);
 	bool            IsVirtualGpu() const { return m_exec.IsVirtualGpu(); }
+	bool            IsLowEndIgpu() const { return m_exec.IsLowEndIgpu(); }
 	unsigned        AdapterVramMb() const { return m_exec.AdapterVramMb(); }
 	bool            IsHybridGpu() const { return m_exec.IsHybridGpu(); }
 	bool            IsAppleMetal() const { return m_exec.IsAppleMetal(); }
@@ -206,10 +217,13 @@ private:
 	ID3D11ShaderResourceView *m_msaaResolveSrv    = nullptr;
 	UINT                    m_msaaResolveW        = 0;
 	UINT                    m_msaaResolveH        = 0;
-	std::atomic<int>        m_noTearFrames{3};      // [Atomic: Main->Render]
+	void            ArmNoTearWindow() { m_noTearFrames.store(static_cast<int>(SwapBufferCount()) + 1, std::memory_order_release); }
+	std::atomic<int>        m_noTearFrames{4};      // [Atomic: Main->Render]
 	std::atomic<bool>       m_focusInvalidated{false}; // [Atomic: Main->Render] immediate Alt+Tab invalidation
 	WindowFocusState        m_focusState{};
 	std::atomic<bool>       m_deviceRemoved{false}; // [Atomic: Render->Main]
+	SRWLOCK                 m_lossLock = SRWLOCK_INIT;
+	DeviceLossRecoveryState m_lossState{};          // [Guarded by m_lossLock]
 	TextureDeviceLoss       m_textureLoss;
 	std::atomic<uint64_t>   m_heartbeatMs{0};       // [Atomic: Render->Main]
 	std::atomic<bool>       m_inPresent{false};     // [Atomic: Render->Main]
@@ -259,7 +273,31 @@ private:
 		bool             ownsData = true;
 	};
 	SRWLOCK                     m_staticUpLock = SRWLOCK_INIT;
-	std::deque<StaticTexUpload> m_staticUpQ;
+	std::vector<StaticTexUpload> m_staticUpBuf;
+	size_t                      m_staticUpHead  = 0;
+	size_t                      m_staticUpCount = 0;
+	void PushStaticUploadLocked(const StaticTexUpload &op)
+	{
+		if (m_staticUpBuf.empty()) m_staticUpBuf.resize(64u);
+		if (m_staticUpCount == m_staticUpBuf.size()) {
+			const size_t oldCap = m_staticUpBuf.size();
+			std::vector<StaticTexUpload> grown(oldCap * 2u);
+			for (size_t i = 0; i < m_staticUpCount; ++i)
+				grown[i] = m_staticUpBuf[(m_staticUpHead + i) % oldCap];
+			m_staticUpBuf.swap(grown);
+			m_staticUpHead = 0;
+		}
+		m_staticUpBuf[(m_staticUpHead + m_staticUpCount) % m_staticUpBuf.size()] = op;
+		++m_staticUpCount;
+	}
+	bool PopStaticUploadLocked(StaticTexUpload &out)
+	{
+		if (m_staticUpCount == 0u) return false;
+		out = m_staticUpBuf[m_staticUpHead];
+		m_staticUpHead = (m_staticUpHead + 1u) % m_staticUpBuf.size();
+		--m_staticUpCount;
+		return true;
+	}
 	std::atomic<bool>           m_hasStaticUploads{false};
 	std::atomic<size_t>         m_staticUpBytes{0};
 
@@ -279,9 +317,9 @@ private:
 	std::atomic<UINT>         m_gameW{ 0u }, m_gameH{ 0u };
 
 	// Decoupled 1000+ Hz RenderThread replay state (owned strictly by [RenderThread])
-	LiveViewFn                m_liveViewFn     = nullptr;
-	OverlayRenderFn           m_overlayFn      = nullptr;
-	OverlayShutFn             m_overlayShutFn  = nullptr;
+	std::atomic<LiveViewFn>      m_liveViewFn{ nullptr };    // [Atomic: Main/Sim->Render]
+	std::atomic<OverlayRenderFn> m_overlayFn{ nullptr };     // [Atomic: Main/Sim->Render]
+	std::atomic<OverlayShutFn>   m_overlayShutFn{ nullptr }; // [Atomic: Main/Sim->Render]
 	int                       m_replaySlot     = -1;
 	std::atomic<int>          m_replaySlotAtomic{ -1 };
 	uint64_t                  m_replayFrameId  = 0;

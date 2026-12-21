@@ -5,8 +5,6 @@
 #include "gfx/tex_array_pool.cpp"
 #pragma comment(lib, "d3d11.lib")
 namespace mc {
-bool IsRenderDebugRecording() { return false; }
-void RenderDebugRecordPoolEvent(const RndDbgPoolEvent &) {}
 void DebugSessionRecordTexPoolEvent(uint8_t) {}
 void LogInfo(const char *, ...) {}
 }

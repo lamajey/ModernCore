@@ -4,6 +4,7 @@
 
 #include "../core/log.h"
 #include "../core/patch.h"
+#include "../core/site_owner.h"
 #include "../core/visibility_lists.h"
 
 #include <stdint.h>
@@ -247,13 +248,27 @@ int InstallRendererPreAndInsertOpt(uintptr_t modelInfoPtrs, bool unsignedId, voi
 	// 2. Patch the 4 GTA call sites to CVisibilityPlugins::InsertEntityIntoSortedList (0x734570)
 	//    so non-CObjects bypass third-party 7B SMC hooks while CObjects forward identically.
 	int insSites = 0;
+	int insTaken  = 0;
 	if (g_fnInsertSorted) {
 		static constexpr uintptr_t kCallSites[4] = { 0x005534D1u, 0x0055350Cu, 0x0055455Au, 0x00553C45u };
 		for (uintptr_t at : kCallSites) {
 			uint8_t before[5] = { 0xE8u, 0, 0, 0, 0 };
 			const int32_t r0 = Rel32(reinterpret_cast<const void *>(at), reinterpret_cast<const void *>(0x00734570u));
 			memcpy(before + 1, &r0, 4);
-			if (!SafeMatch(at, before, 5)) continue;
+			if (!SafeMatch(at, before, 5)) {
+				// Another mod owns this call site. Say which one, once: "InsertFastSites=2/4"
+				// alone is what made #186 unreportable.
+				++insTaken;
+				uint8_t actual[5]{};
+				const auto probe = SafeReadBytes(reinterpret_cast<const void *>(at), actual, sizeof(actual))
+					? ProbeSite(actual, sizeof(actual), at)
+					: mc::SiteProbe{ mc::SiteShape::kUnreadable, 0 };
+				char owner[160]{};
+				AppendModForAddr(owner, sizeof(owner), probe.target ? probe.target : at);
+				LogWarn("RendererOpt [Pre/Ins]: call site 0x%08X not patched - %s (%s)",
+				        static_cast<unsigned>(at), mc::SiteShapeNote(probe.shape), owner);
+				continue;
+			}
 			uint8_t after[5] = { 0xE8u, 0, 0, 0, 0 };
 			const int32_t r1 = Rel32(reinterpret_cast<const void *>(at), reinterpret_cast<const void *>(&HkInsertEntityIntoSortedListFast));
 			memcpy(after + 1, &r1, 4);
@@ -261,7 +276,8 @@ int InstallRendererPreAndInsertOpt(uintptr_t modelInfoPtrs, bool unsignedId, voi
 		}
 	}
 	if (insSites > 0) done |= (insSites << 4);
-	LogInfo("RendererOpt [Pre/Ins]: PreRndFull=%d InsertFastSites=%d/4", (done & 1), insSites);
+	LogInfo("RendererOpt [Pre/Ins]: PreRndFull=%d InsertFastSites=%d/4 (taken by other modules: %d)",
+	        (done & 1), insSites, insTaken);
 	return done;
 }
 

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "d3d11_cmd_stream.h"
+#include "d3d_util.h"
 #include "../core/log.h"
 
 #include <algorithm>
@@ -66,17 +67,6 @@ namespace {
 
 constexpr uint32_t kMaxShadowBufBytes = 16u * 1024u * 1024u;
 constexpr uint32_t kMaxFanTris        = 16384u;
-
-D3D11_PRIMITIVE_TOPOLOGY MapTopology(D3DPRIMITIVETYPE pt)
-{
-	switch (pt) {
-	case D3DPT_POINTLIST:     return D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
-	case D3DPT_LINELIST:      return D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
-	case D3DPT_LINESTRIP:     return D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
-	case D3DPT_TRIANGLESTRIP: return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
-	default:                  return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-	}
-}
 
 void MergeValidSpan(std::vector<BufValidSpan> &spans, uint32_t s, uint32_t e)
 {
@@ -526,12 +516,15 @@ bool D3D11Executor::TryPromoteSimDrawPrimGeneral(const FrameCmdBuffer &, uint32_
 	const uint32_t drawMask = ComputeRhwTileMask(
 		primSrc, srcVerts, stride, c.primType, IsRhwPosAtZero(m_vdecl, m_fvf), m_curRtW, m_curRtH);
 	if (m_hudCapturing) m_hudLayers[m_hudCaptureIdx].tileMask |= drawMask;
+	uint32_t tagBase = m_world2d.MoonTag(cmdOff);
+	if (tagBase == UINT32_MAX && m_upCacheValid)
+		TryTagW2dNonIndexed(primSrc, static_cast<uint32_t>(srcBytes), stride, c.primType, c.primCount, 0u, tagBase);
 	if (m_upCacheValid) {
-		m_dynPrimCache.push_back({ cmdOff, upBaseV, srcVerts, stride, drawMask, m_world2d.MoonTag(cmdOff),
-		                           static_cast<uint16_t>(c.primType), static_cast<uint16_t>(c.primCount) });
+		m_dynPrimCache.push_back({ cmdOff, upBaseV, srcVerts, stride, drawMask, tagBase,
+		                           static_cast<uint16_t>(c.primType), 0u, c.primCount });
 	}
 	++passDrawCnt;
-	BindPipelineForDraw(false, cmdOff);
+	BindPipelineForDraw(false, cmdOff, c.primType, c.primCount);
 	if (dumping) DumpDrawState("DrawPrimProm", c.primType, c.primCount, static_cast<int32_t>(upBaseV), 0u, false);
 	if (m_prepSkipDraw && m_curRtv == m_execMainRtv) return true;
 	const UINT str = stride, off = 0u;
@@ -579,7 +572,7 @@ void D3D11Executor::PreUploadUnsafeSingleGenBufs(const FrameCmdBuffer &buf)
 {
 	bool any = false;
 	for (const auto &e : m_dynBufStats) {
-		if (e.hasUnpromotedReplayDraw && e.isDynamic && e.discardCount <= 1u &&
+		if (e.hasUnpromotedReplayDraw && e.isDynamic && e.discardCount == 0u &&
 		    e.unsafe && e.buf) {
 			any = true;
 			break;
@@ -594,7 +587,7 @@ void D3D11Executor::PreUploadUnsafeSingleGenBufs(const FrameCmdBuffer &buf)
 			const auto &c = *static_cast<const CmdUploadBuffer *>(static_cast<const void *>(hdr + 1));
 			for (auto &e : m_dynBufStats) {
 				if (e.buf == c.buf && e.hasUnpromotedReplayDraw && e.isDynamic &&
-				    e.discardCount <= 1u && e.unsafe) {
+				    e.discardCount == 0u && e.unsafe) {
 					if (const uint8_t *src = buf.ArenaPtr(c.arenaOff); src && c.size > 0u) {
 						const D3D11_MAP mt = c.discard ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
 						SafeMapWriteBuf(m_ctx, c.buf, mt, c.dstOff, src, c.size, "PreUploadUnsafe");
@@ -606,7 +599,7 @@ void D3D11Executor::PreUploadUnsafeSingleGenBufs(const FrameCmdBuffer &buf)
 		p += hdr->size;
 	}
 	for (auto &e : m_dynBufStats) {
-		if (e.hasUnpromotedReplayDraw && e.isDynamic && e.discardCount <= 1u &&
+		if (e.hasUnpromotedReplayDraw && e.isDynamic && e.discardCount == 0u &&
 		    e.unsafe) {
 			e.unsafe = false;
 		}

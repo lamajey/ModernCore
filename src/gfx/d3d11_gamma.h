@@ -26,11 +26,16 @@ inline D3DGAMMARAMP MakeIdentityGammaRamp() noexcept
 
 inline bool IsIdentityGammaRamp(const D3DGAMMARAMP &ramp) noexcept
 {
+	// Accept both canonical D3D9 identity encodings: ((i << 8) | i) [0..65535] and (i << 8) [0..65280]
+	// (used by GTA:SA CGamma::Init / crashes.asi default brightness) so default ramps keep DirectBb=true.
+	auto isIdentCh = [](WORD v, uint32_t i) noexcept -> bool {
+		const int iv    = static_cast<int>(v);
+		const int eFull = static_cast<int>((i << 8u) | i);
+		const int eHi   = static_cast<int>(i << 8u);
+		return abs(iv - eFull) <= 128 || abs(iv - eHi) <= 128;
+	};
 	for (uint32_t i = 0u; i < 256u; ++i) {
-		const int e = static_cast<int>((i << 8u) | i);
-		if (abs(static_cast<int>(ramp.red[i]) - e) > 128 ||
-		    abs(static_cast<int>(ramp.green[i]) - e) > 128 ||
-		    abs(static_cast<int>(ramp.blue[i]) - e) > 128) {
+		if (!isIdentCh(ramp.red[i], i) || !isIdentCh(ramp.green[i], i) || !isIdentCh(ramp.blue[i], i)) {
 			return false;
 		}
 	}

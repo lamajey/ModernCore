@@ -9,9 +9,10 @@
 #include "../core/debug_session.h"
 #include "../core/issue_reporter.h"
 #include "../core/log.h"
+#include "../core/local_live_pose_iface.h"
 #include "../core/sentinel.h"
 #include "../core/telemetry.h"
-#include "../sim/subtick_engine.h"
+#include "../core/subtick_state.h"
 #include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
@@ -158,18 +159,25 @@ void D3D11Presenter::Shutdown()
 		m_stop.store(true, std::memory_order_release);
 		SetEvent(m_evWake);
 		if (m_evMainResume) SetEvent(m_evMainResume);
-		const uint64_t tEnd = GetTickCount64() + 3000ull;
-		while (GetTickCount64() < tEnd) {
+		const uint64_t tStart = GetTickCount64();
+		uint64_t nextWarn = tStart + 3000ull;
+		for (;;) {
 			const DWORD wr = MsgWaitForMultipleObjects(1, &m_thread, FALSE, 50, QS_SENDMESSAGE);
-			if (wr == WAIT_OBJECT_0) break;
+			if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED) break;
 			MSG msg{};
 			PeekMessageA(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+			const uint64_t now = GetTickCount64();
+			if (now >= nextWarn) {
+				LogWarn("D3D11Presenter::Shutdown: waiting for RenderThread exit (%llums elapsed)",
+				        static_cast<unsigned long long>(now - tStart));
+				nextWarn = now + 3000ull;
+			}
 		}
 		CloseHandle(m_thread);
 		m_thread = nullptr;
 	}
 	DiscardStaticTexUploads();
-	if (m_overlayShutFn) m_overlayShutFn();
+	if (auto shutFn = m_overlayShutFn.load(std::memory_order_acquire)) shutFn();
 	for (int i = 0; i < kGpuQuerySlots; ++i) {
 		if (m_tsDisjoint[i]) { m_tsDisjoint[i]->Release(); m_tsDisjoint[i] = nullptr; }
 		if (m_tsStart[i])    { m_tsStart[i]->Release();    m_tsStart[i]    = nullptr; }
@@ -256,7 +264,7 @@ bool D3D11Presenter::CreateSwapChainAndBackbuffer(UINT w, UINT h)
 		parentFac->Release();
 	}
 
-	m_noTearFrames.store(3, std::memory_order_release);
+	ArmNoTearWindow();
 
 	hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&m_bbTex));
 	if (FAILED(hr) || !m_bbTex) {
@@ -264,7 +272,23 @@ bool D3D11Presenter::CreateSwapChainAndBackbuffer(UINT w, UINT h)
 		return false;
 	}
 	hr = m_dev->CreateRenderTargetView(m_bbTex, nullptr, &m_bbRtv);
-	IssueReportRecordGpuInfo(m_dev);
+	{
+		IDXGIDevice *dxgiDev = nullptr;
+		if (SUCCEEDED(m_dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgiDev))) && dxgiDev) {
+			IDXGIAdapter *adp = nullptr;
+			if (SUCCEEDED(dxgiDev->GetAdapter(&adp)) && adp) {
+				DXGI_ADAPTER_DESC desc{};
+				if (SUCCEEDED(adp->GetDesc(&desc))) {
+					char gpuName[128]{};
+					WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, gpuName, sizeof(gpuName), nullptr, nullptr);
+					const uint32_t vramMB = static_cast<uint32_t>(desc.DedicatedVideoMemory / (1024ull * 1024ull));
+					IssueReportRecordGpuInfo(gpuName, desc.VendorId, desc.DeviceId, vramMB);
+				}
+				adp->Release();
+			}
+			dxgiDev->Release();
+		}
+	}
 	DebugSessionSetHwnd(m_hwnd);
 	DebugSessionRecordSwapMeta(w, h, SwapBufferCount(), m_curMaxLatency, m_swapChainHasTearing,
 	                           m_isExclusiveFs.load(std::memory_order_relaxed), m_hasWaitableLatency, IsVirtualGpu(), !IsVirtualGpu());
@@ -284,11 +308,42 @@ void D3D11Presenter::ReleaseBackbuffer()
 	if (m_msaaResolveSrv) { m_msaaResolveSrv->Release(); m_msaaResolveSrv = nullptr; }
 	if (m_msaaResolveTex) { m_msaaResolveTex->Release(); m_msaaResolveTex = nullptr; }
 	m_msaaResolveW = m_msaaResolveH = 0;
-	if (m_overlayFn) m_overlayFn(m_dev, m_ctx, nullptr, 0u, 0u);
+	if (auto ovFn = m_overlayFn.load(std::memory_order_acquire)) ovFn(m_dev, m_ctx, nullptr, 0u, 0u);
 	if (m_ctx) m_ctx->OMSetRenderTargets(0, nullptr, nullptr);
 	if (m_bbRtv) { m_bbRtv->Release(); m_bbRtv = nullptr; }
 	if (m_bbTex) { m_bbTex->Release(); m_bbTex = nullptr; }
-	if (m_ctx) m_ctx->Flush();
+	if (m_ctx) {
+		m_ctx->ClearState();
+		m_exec.MarkBindCacheDirty();
+		// Drain in-flight GPU work before FSE/ResizeBuffers transitions so AMD Polaris never TDRs on SetFullscreenState(FALSE).
+		if (m_dev && !IsDeviceRemoved()) {
+			D3D11_QUERY_DESC qd{ D3D11_QUERY_EVENT, 0u };
+			ID3D11Query *idleQ = nullptr;
+			if (SUCCEEDED(m_dev->CreateQuery(&qd, &idleQ)) && idleQ) {
+				m_ctx->End(idleQ);
+				m_ctx->Flush();
+				const uint64_t t0 = GetTickCount64();
+				BOOL done = FALSE;
+				for (;;) {
+					const HRESULT hr = m_ctx->GetData(idleQ, &done, sizeof(done), 0);
+					if (hr == S_OK && done) break;
+					if (FAILED(hr)) {
+						if (IsTextureDeviceLoss(hr)) HandleDeviceLoss("ReleaseBackbuffer", hr, m_dev->GetDeviceRemovedReason());
+						break;
+					}
+					RenderHeartbeat();
+					if (IsDeviceRemoved() || m_stop.load(std::memory_order_acquire) || (GetTickCount64() - t0) >= 250ull)
+						break;
+					Sleep(1);
+				}
+				idleQ->Release();
+			} else {
+				m_ctx->Flush();
+			}
+		} else {
+			m_ctx->Flush();
+		}
+	}
 }
 
 void D3D11Presenter::WaitWithMsgPump(HANDLE ev)
@@ -364,6 +419,25 @@ FrameCmdBuffer &D3D11Presenter::AcquireWriteSlot(int &outSlot)
 	return m_cmdBufs[slot];
 }
 
+size_t D3D11Presenter::TrimIdleArenaMemory(int activeWriteSlot)
+{
+	// Only slots the presenter already handed back (and not currently recorded by SimThread) qualify:
+	// a queued or pinned-replay slot still owns the memory RenderThread walks through its command stream.
+	// ReleaseCommandSlot() leaves old m_cmdBytes/m_arenaBytes intact until AcquireWriteSlot(), so reset
+	// each idle slot before releasing its excess arena/cmd storage.
+	size_t released = 0u;
+	for (int i = 0; i < kNumSlots; ++i) {
+		if (i == activeWriteSlot || !m_slotFree[i].load(std::memory_order_acquire))
+			continue;
+		const size_t beforeCap = m_cmdBufs[i].ArenaCap();
+		m_cmdBufs[i].Reset(0u);
+		if (beforeCap > m_cmdBufs[i].ArenaCap())
+			released += beforeCap - m_cmdBufs[i].ArenaCap();
+		released += m_cmdBufs[i].ReleaseIdleMemory(true);
+	}
+	return released;
+}
+
 void D3D11Presenter::SubmitSlot(int slot, ID3D11ShaderResourceView *colorSrv, ID3D11RenderTargetView *mainRtv,
                                 bool isMinimized, DeferredReleaseQueue *releaseQueue, uint64_t frameId,
                                 bool allowReplay, bool preserveReplay)
@@ -384,6 +458,13 @@ void D3D11Presenter::SubmitSlot(int slot, ID3D11ShaderResourceView *colorSrv, ID
 	SetEvent(m_evWake);
 
 	if (executed) WaitWithMsgPump(executed);
+}
+
+void D3D11Presenter::DrainStaticUploadsSync()
+{
+	if (!m_thread || !m_hasStaticUploads.load(std::memory_order_acquire))
+		return;
+	RunSyncOnRenderThread([](void *, ID3D11Device *, ID3D11DeviceContext *) {}, nullptr, /*preserveReplay=*/true);
 }
 
 void D3D11Presenter::RunSyncOnRenderThread(SyncTaskFn fn, void *user, bool preserveReplay)
@@ -494,7 +575,13 @@ bool D3D11Presenter::ExecuteReadbackNow(ID3D11Device *dev, ID3D11DeviceContext *
 	} else {
 		dctx->CopySubresourceRegion(staging, 0, 0, 0, 0, tex, subres, nullptr);
 	}
-	const bool canInterleave = (m_replaySlot >= 0) && m_cachedFocused && g_cfg.decoupledTick &&
+	LARGE_INTEGER rbT0{};
+	QueryPerformanceCounter(&rbT0);
+	const bool inReadbackBurst = (m_lastReadbackDoneQpc > 0) &&
+	                             ((rbT0.QuadPart - m_lastReadbackDoneQpc) < (m_qpcFreq * 5LL) / 1000LL) &&
+	                             ((rbT0.QuadPart - m_lastPresentQpc) < (m_qpcFreq * 16LL) / 1000LL);
+	const bool canInterleave = !inReadbackBurst && (m_lastGpuMs <= 8.0f) &&
+	                           (m_replaySlot >= 0) && m_cachedFocused && g_cfg.decoupledTick &&
 	                           g_cfg.cameraInterp && (GetMaxFps() == 0u || GetMaxFps() > g_cfg.simHz) &&
 	                           SentinelLevel() >= DegradeLevel::kL4UniversalUltra &&
 	                           !m_deviceRemoved.load(std::memory_order_acquire);
@@ -504,10 +591,10 @@ bool D3D11Presenter::ExecuteReadbackNow(ID3D11Device *dev, ID3D11DeviceContext *
 	if (times && QueryPerformanceCounter(&stamp)) times->mapBegin = stamp.QuadPart;
 	if (canInterleave) {
 		dctx->Flush();
-		LARGE_INTEGER rbT0{}, rbNow{};
-		QueryPerformanceCounter(&rbT0);
+		LARGE_INTEGER rbNow{};
 		const int64_t fastPollLimit = (m_qpcFreq * 2LL) / 1000LL; // 2.0 ms fast-poll before interleaving a live Replay frame
 		int64_t nextReplayQpc = rbT0.QuadPart + fastPollLimit;
+		uint32_t interleaved = 0u;
 		for (;;) {
 			if (IsDeviceRemoved()) return false;
 			hr = dctx->Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms);
@@ -518,11 +605,13 @@ bool D3D11Presenter::ExecuteReadbackNow(ID3D11Device *dev, ID3D11DeviceContext *
 				continue;
 			}
 			RenderHeartbeat();
-			if (m_stop.load(std::memory_order_acquire) || !ExecuteDecoupledReplay(false)) {
+			// Cap to at most 1 interleaved Replay per readback so busy GPUs never starve SimHz.
+			if (interleaved >= 1u || m_stop.load(std::memory_order_acquire) || !ExecuteDecoupledReplay(false)) {
 				if (IsDeviceRemoved()) return false;
 				hr = dctx->Map(staging, 0, D3D11_MAP_READ, 0, &ms);
 				break;
 			}
+			++interleaved;
 			QueryPerformanceCounter(&rbNow);
 			nextReplayQpc = rbNow.QuadPart + fastPollLimit;
 		}
@@ -602,11 +691,71 @@ void D3D11Presenter::HandleDeviceLoss(const char *source, HRESULT hr, HRESULT re
 	if (m_deviceRemoved.exchange(true, std::memory_order_acq_rel)) return;
 	Diag().dxgiErr.fetch_add(1u, std::memory_order_relaxed);
 	m_gpuPaceCompletedSeq = m_gpuPaceIssuedSeq;
+	bool canRecover = false;
+	AcquireSRWLockExclusive(&m_lossLock);
+	canRecover = m_lossState.OnDeviceLost(GetTickCount64());
+	ReleaseSRWLockExclusive(&m_lossLock);
 	if (FAILED(hr))
-		LogError("D3D11Presenter: %s device lost (hr=0x%08X, reason=0x%08X)", source, static_cast<unsigned>(hr), static_cast<unsigned>(reason));
+		LogError("D3D11Presenter: %s device lost (hr=0x%08X, reason=0x%08X, recovery=%d)",
+		         source, static_cast<unsigned>(hr), static_cast<unsigned>(reason), canRecover ? 1 : 0);
 	else
-		LogError("D3D11Presenter: %s device lost (reason=0x%08X)", source, static_cast<unsigned>(reason));
+		LogError("D3D11Presenter: %s device lost (reason=0x%08X, recovery=%d)",
+		         source, static_cast<unsigned>(reason), canRecover ? 1 : 0);
 	SentinelOnTdr();
+}
+
+HRESULT D3D11Presenter::EvaluateCooperativeLevel()
+{
+	if (!IsDeviceRemoved())
+		return D3D_OK;
+	const uint64_t now = GetTickCount64();
+	AcquireSRWLockExclusive(&m_lossLock);
+	if (m_lossState.phase == DeviceLossPhase::kHealthy)
+		m_lossState.OnDeviceLost(now);
+	const HRESULT hr = m_lossState.EvaluateCooperativeLevel(now);
+	ReleaseSRWLockExclusive(&m_lossLock);
+	return hr;
+}
+
+bool D3D11Presenter::CanRecoverFromDeviceLoss()
+{
+	if (!IsDeviceRemoved())
+		return false;
+	const uint64_t now = GetTickCount64();
+	AcquireSRWLockExclusive(&m_lossLock);
+	if (m_lossState.phase == DeviceLossPhase::kHealthy)
+		m_lossState.OnDeviceLost(now);
+	const bool ok = m_lossState.CanAttemptReset(now);
+	ReleaseSRWLockExclusive(&m_lossLock);
+	return ok;
+}
+
+bool D3D11Presenter::RecreateDeviceAfterLoss(UINT width, UINT height)
+{
+	HWND hwnd = m_hwnd;
+	const UINT w = (width >= 64u) ? width : ((m_swapW >= 64u) ? m_swapW : 640u);
+	const UINT h = (height >= 64u) ? height : ((m_swapH >= 64u) ? m_swapH : 480u);
+	LogWarn("D3D11Presenter: recreating D3D11 device & swapchain after TDR (%ux%u)", w, h);
+	Shutdown();
+	m_textureLoss.Reset();
+	m_deviceRemoved.store(false, std::memory_order_release);
+	m_needSwapRecreate.store(false, std::memory_order_release);
+	m_fseSyncDue.store(false, std::memory_order_release);
+	m_isExclusiveFs.store(false, std::memory_order_release);
+	if (Init(hwnd, w, h)) {
+		AcquireSRWLockExclusive(&m_lossLock);
+		m_lossState.OnResetSucceeded();
+		ReleaseSRWLockExclusive(&m_lossLock);
+		LogInfo("D3D11Presenter: D3D11 device recovery succeeded (%ux%u)", w, h);
+		return true;
+	}
+	m_deviceRemoved.store(true, std::memory_order_release);
+	AcquireSRWLockExclusive(&m_lossLock);
+	m_lossState.OnResetFailed(GetTickCount64());
+	ReleaseSRWLockExclusive(&m_lossLock);
+	SentinelOnTdr();
+	LogError("D3D11Presenter: D3D11 device recovery failed (%ux%u)", w, h);
+	return false;
 }
 
 void D3D11Presenter::NoteSwapChainLoss(const char *source, HRESULT hr)
@@ -688,8 +837,8 @@ void D3D11Presenter::PresentBackbuffer(ID3D11ShaderResourceView *colorSrv, bool 
 		if (!copied)
 			m_exec.BlitToBackbuffer(m_bbRtv, m_swapW, m_swapH, colorSrv, gammaActive, false);
 	}
-	if (m_overlayFn && (UiIsHudVisible() || UiIsMenuOpen() || UiIsDebugHud())) {
-		m_overlayFn(m_dev, m_ctx, m_bbRtv, m_swapW, m_swapH);
+	if (auto ovFn = m_overlayFn.load(std::memory_order_acquire); ovFn && (UiIsHudVisible() || UiIsMenuOpen())) {
+		ovFn(m_dev, m_ctx, m_bbRtv, m_swapW, m_swapH);
 		m_exec.MarkBindCacheDirty();
 	}
 	if (m_cursorVis.load(std::memory_order_acquire)) {
@@ -841,7 +990,7 @@ void D3D11Presenter::ExecutePresent(const WorkItem &wi)
 	if (m_repTsIssued[0] || m_repTsIssued[1]) PollReplayGpuTimer();
 
 	const uint32_t cap = GetMaxFps();
-	const bool subtickDownsample = mc::sim::IsSubtickDownsampleActive();
+	const bool subtickDownsample = mc::IsSubtickDownsampleActiveFlag();
 	const uint32_t effCfgSimHz = (g_cfg.cameraInterp || (cap > 0u && g_cfg.simHz > cap)) ? g_cfg.simHz : 0u;
 	uint32_t effSimHz = 0u, presentStride = 0u;
 	ComputeSimPacing(effCfgSimHz, cap, effSimHz, presentStride);
@@ -896,11 +1045,12 @@ void D3D11Presenter::ExecutePresent(const WorkItem &wi)
 		evalQpc = (nextPresentQpc > t0.QuadPart + simLeadQpc) ? nextPresentQpc : (t0.QuadPart + simLeadQpc);
 	}
 	evalQpc = m_presentSchedule.ClampEvalQpc(evalQpc, m_qpcFreq);
-	const bool hudActive = UiIsHudVisible() || UiIsMenuOpen() || UiIsDebugHud();
+	const bool hudActive = UiIsHudVisible() || UiIsMenuOpen();
 	static uint32_t s_hiddenGpuQ = 0u;
-	const bool periodicGpuQ = !hudActive && ((++s_hiddenGpuQ & (s_hiddenGpuQ < 256u ? 7u : 31u)) == 0u);
+	const bool sampleGpuQ = GpuBoundNoReplayState::ShouldSampleSimGpuTimer(
+		hudActive, m_gpuBoundState.active, m_lastGpuMs, effCfgSimHz, s_hiddenGpuQ);
 	const bool doGpuQ = !m_exec.WantsGpuProfNextSim() &&
-	                    (hudActive || periodicGpuQ) &&
+	                    sampleGpuQ &&
 	                    m_tsDisjoint[m_tsWriteIdx] && m_tsStart[m_tsWriteIdx] && m_tsEnd[m_tsWriteIdx];
 	if (doGpuQ) { PollGpuTimer(); m_ctx->Begin(m_tsDisjoint[m_tsWriteIdx]); m_ctx->End(m_tsStart[m_tsWriteIdx]); }
 
@@ -924,13 +1074,16 @@ void D3D11Presenter::ExecutePresent(const WorkItem &wi)
 	}
 	const bool simCanDirectBb = visible && !lockStepDownsample && !m_gammaState.IsActive() && simMatchSwap && m_bbRtv && m_bbTex;
 	m_lastCmdBytes = static_cast<uint32_t>(m_cmdBufs[wi.slot].CmdBytes());
-	const bool willRefreshSim = canPinReplay && wantInterp && m_liveViewFn && !m_exec.IsVirtualGpu() && (m_lastGpuMs < 6.0f) &&
+	const auto liveFn = m_liveViewFn.load(std::memory_order_acquire);
+	const bool willRefreshSim = canPinReplay && wantInterp && liveFn && !m_exec.IsVirtualGpu() && (m_lastGpuMs < 6.0f) &&
 	                            simCanDirectBb && m_exec.LastSimDirectBb() && (m_lastCmdBytes >= 65536u || m_localEmaSimLeadMs >= 1.2f);
 	if (!willRefreshSim) m_presentSchedule.lastEvalQpc = evalQpc;
 	D3DMATRIX liveView{};
 	float subTickAlpha = 1.0f, projScale = 1.0f, radarDYaw = 0.0f;
-	const bool hasLive = !willRefreshSim && wantInterp && wi.allowReplay && g_cfg.decoupledTick && m_liveViewFn &&
-	                     m_liveViewFn(liveView, subTickAlpha, projScale, radarDYaw, evalQpc, wi.frameId);
+	if (!willRefreshSim && wantInterp && wi.allowReplay && g_cfg.decoupledTick && liveFn)
+		mc::retained::BeginRtLocalLivePoseFrame(evalQpc, m_cmdBufs[wi.slot].FrameSeq());
+	const bool hasLive = !willRefreshSim && wantInterp && wi.allowReplay && g_cfg.decoupledTick && liveFn &&
+	                     liveFn(liveView, subTickAlpha, projScale, radarDYaw, evalQpc, wi.frameId);
 	// Texture creation runs concurrently with camera preparation on the render thread.
 	if (IsDeviceRemoved()) {
 		if (simColorTex) simColorTex->Release();

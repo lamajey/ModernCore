@@ -34,6 +34,7 @@ Camera1000Hz &Camera1000Hz::Instance()
 
 namespace mc::retained {
 bool HasLocalLivePose() { return true; }
+bool HasLocalLivePoseForFrame(uint32_t) { return true; }
 
 bool ReadLocalAttachLiveDeltas(uint32_t, LiveAttachBatch &batch, int64_t)
 {

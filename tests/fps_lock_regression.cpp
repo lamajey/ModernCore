@@ -199,6 +199,29 @@ void TestGpuBoundNoReplayCpuBoundVsGpuBound()
 		}
 		Check(st.active && flips == 1, "#51426 RT-bound (RT=12.5ms, Gpu=6.0ms) must lock active with 0 oscillation (flips=%d)", flips);
 	}
+
+	// Case 4 (#165/#155): When HudEnabled=0, GPU timer must NEVER throttle to 1/32 while gpuBoundNoReplay
+	// is active or lastGpuMs is near/over Sim budget, and unavailable timer (lastGpuMs=0) with clean RT headroom recovers.
+	{
+		uint32_t ctr = 500u;
+		for (int f = 0; f < 16; ++f) {
+			Check(GpuBoundNoReplayState::ShouldSampleSimGpuTimer(false, true, 5.0f, 100u, ctr),
+			      "#165 gpuBoundActive must sample GPU timer every Sim frame even with HUD hidden");
+			Check(GpuBoundNoReplayState::ShouldSampleSimGpuTimer(false, false, 9.5f, 100u, ctr),
+			      "#165 high lastGpuMs (>=7.8ms) must sample GPU timer every Sim frame even with HUD hidden");
+		}
+		GpuBoundNoReplayState st{};
+		for (int f = 0; f < 15; ++f) {
+			bool entered = false;
+			st.Update(100u, 0u, 72.0f, 0u, 1.8f, 0.2f, 13.2f, entered);
+		}
+		Check(st.active, "#165 setup: expected active");
+		for (int f = 0; f < 12; ++f) {
+			bool entered = false;
+			st.Update(100u, 0u, 75.0f, 0u, 2.0f, 0.5f, 0.0f, entered);
+		}
+		Check(!st.active, "#165 clean RT headroom with unavailable GPU timer (0ms) must recover cleanly");
+	}
 }
 
 void TestCefGpuPaceDepthNo1InFlightTrap()

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "samp_detect.h"
 #include "config.h"
+#include "gta_addrs.h"
 #include "log.h"
 #include "patch.h"
 
@@ -44,50 +45,78 @@ constexpr SampSyncOffsets kSyncVersions[] = {
 	{ "0.3.DL-R1",  0x0FDB60u, 0x2ACA24u, 0x2ACA14u, 0x2ACA3Cu, 0x2AC9E0u, 0x2AC9DCu, 0x1170u, 0x1A80u, 0x72D0u, 0x3CD,  5, 0x61, 0x08 },
 };
 
-HMODULE                g_syncMod      = nullptr;
-const uint8_t         *g_syncBase     = nullptr;
-const SampSyncOffsets *g_syncVer      = nullptr;
-DWORD                  g_syncLastChk  = 0;
-uint32_t               g_drunkOff     = 0;
-bool                   g_drunkScanned = false;
-int32_t                g_lastDrunk    = 0;
-double                 g_drunkFrac    = 0.0;
-int64_t                g_lastDrunkQpc = 0;
-int64_t                g_drunkQpcFreq = 0;
+struct SyncResolved {
+	HMODULE                mod  = nullptr;
+	const uint8_t         *base = nullptr;
+	const SampSyncOffsets *ver  = nullptr;
+};
 
-void EnsureSyncVersionResolved()
+SRWLOCK                         g_syncLock     = SRWLOCK_INIT;
+SyncResolved                    g_syncStorage{};
+std::atomic<const SyncResolved *> g_syncResolved{ nullptr };
+HMODULE                         g_syncTriedMod = nullptr;
+DWORD                           g_syncLastChk  = 0;
+uint32_t                        g_drunkOff     = 0;
+bool                            g_drunkScanned = false;
+int32_t                         g_lastDrunk    = 0;
+double                          g_drunkFrac    = 0.0;
+int64_t                         g_lastDrunkQpc = 0;
+int64_t                         g_drunkQpcFreq = 0;
+
+const SyncResolved *EnsureSyncVersionResolved()
 {
-	if (g_syncVer) return;
+	if (const SyncResolved *r = g_syncResolved.load(std::memory_order_acquire))
+		return r;
+	AcquireSRWLockExclusive(&g_syncLock);
+	if (const SyncResolved *r = g_syncResolved.load(std::memory_order_acquire)) {
+		ReleaseSRWLockExclusive(&g_syncLock);
+		return r;
+	}
 	const DWORD now = GetTickCount();
-	if (g_syncLastChk != 0 && (now - g_syncLastChk) < 500u) return;
+	if (g_syncLastChk != 0 && (now - g_syncLastChk) < 500u) {
+		ReleaseSRWLockExclusive(&g_syncLock);
+		return nullptr;
+	}
 	g_syncLastChk = now;
 
-	const char *modName = "samp.dll";
-	HMODULE mod = GetModuleHandleA(modName);
-	if (!mod) {
-		modName = "azmp.dll";
-		mod = GetModuleHandleA(modName);
+	// Amazing RP's azmp.dll shares R3-1's entry point but diverges internally: never resolve raw R3-1 offsets on azmp.dll.
+	if (GetModuleHandleA("azmp.dll") != nullptr) {
+		ReleaseSRWLockExclusive(&g_syncLock);
+		return nullptr;
 	}
-	if (!mod || mod == g_syncMod) return;
-	g_syncMod = mod;
+	HMODULE mod = GetModuleHandleA("samp.dll");
+	if (!mod || mod == g_syncTriedMod) {
+		ReleaseSRWLockExclusive(&g_syncLock);
+		return nullptr;
+	}
 
+	bool validPe = false;
+	const SyncResolved *published = nullptr;
 	__try {
 		const auto *base = reinterpret_cast<const uint8_t *>(mod);
 		const auto *dos  = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-		if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
-		if (nt->Signature != IMAGE_NT_SIGNATURE) return;
-		const DWORD ep = nt->OptionalHeader.AddressOfEntryPoint;
-		for (const auto &v : kSyncVersions) {
-			if (v.entryPoint == ep) {
-				g_syncBase = base;
-				g_syncVer  = &v;
-				LogInfo("SampSync: %s detected via %s (directSync=%d)", v.name, modName, v.localProcess ? 1 : 0);
-				return;
+		if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+			const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+			if (nt->Signature == IMAGE_NT_SIGNATURE) {
+				validPe = true;
+				const DWORD ep = nt->OptionalHeader.AddressOfEntryPoint;
+				for (const auto &v : kSyncVersions) {
+					if (v.entryPoint == ep) {
+						g_syncStorage = { mod, base, &v };
+						g_syncResolved.store(&g_syncStorage, std::memory_order_release);
+						published = &g_syncStorage;
+						LogInfo("SampSync: %s detected via samp.dll (directSync=%d)", v.name, v.localProcess ? 1 : 0);
+						break;
+					}
+				}
 			}
 		}
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
+	if (validPe && !published)
+		g_syncTriedMod = mod;
+	ReleaseSRWLockExclusive(&g_syncLock);
+	return published;
 }
 
 struct RegCmdSlot {
@@ -722,21 +751,21 @@ void FlushPendingSampChatOnSimThread()
 
 bool SampSyncLocalPlayer()
 {
-	EnsureSyncVersionResolved();
-	if (!g_syncBase || !g_syncVer || !g_syncVer->localProcess || !g_syncVer->getPlayerPool || !g_syncVer->getLocalPlayer)
+	const SyncResolved *s = EnsureSyncVersionResolved();
+	if (!s || !s->base || !s->ver || !s->ver->localProcess || !s->ver->getPlayerPool || !s->ver->getLocalPlayer)
 		return false;
 	using GetPtrFn       = void *(__thiscall *)(void *);
 	using LocalProcessFn = void (__thiscall *)(void *);
 	__try {
-		void *netGame = *reinterpret_cast<void *const *>(g_syncBase + g_syncVer->netGame);
+		void *netGame = *reinterpret_cast<void *const *>(s->base + s->ver->netGame);
 		if (!netGame) return false;
-		if (*reinterpret_cast<const int *>(static_cast<const uint8_t *>(netGame) + g_syncVer->netStateOff) != g_syncVer->netConnectedVal)
+		if (*reinterpret_cast<const int *>(static_cast<const uint8_t *>(netGame) + s->ver->netStateOff) != s->ver->netConnectedVal)
 			return false;
-		void *playerPool = reinterpret_cast<GetPtrFn>(const_cast<uint8_t *>(g_syncBase + g_syncVer->getPlayerPool))(netGame);
+		void *playerPool = reinterpret_cast<GetPtrFn>(const_cast<uint8_t *>(s->base + s->ver->getPlayerPool))(netGame);
 		if (!playerPool) return false;
-		void *localPlayer = reinterpret_cast<GetPtrFn>(const_cast<uint8_t *>(g_syncBase + g_syncVer->getLocalPlayer))(playerPool);
+		void *localPlayer = reinterpret_cast<GetPtrFn>(const_cast<uint8_t *>(s->base + s->ver->getLocalPlayer))(playerPool);
 		if (!localPlayer) return false;
-		reinterpret_cast<LocalProcessFn>(const_cast<uint8_t *>(g_syncBase + g_syncVer->localProcess))(localPlayer);
+		reinterpret_cast<LocalProcessFn>(const_cast<uint8_t *>(s->base + s->ver->localProcess))(localPlayer);
 		return true;
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		return false;
@@ -745,26 +774,26 @@ bool SampSyncLocalPlayer()
 
 bool SampIsUiActive()
 {
-	EnsureSyncVersionResolved();
-	if (!g_syncBase || !g_syncVer) return false;
+	const SyncResolved *s = EnsureSyncVersionResolved();
+	if (!s || !s->base || !s->ver) return false;
 	__try {
-		if (g_syncVer->game && g_syncVer->cursorModeOff) {
-			void *pGame = *reinterpret_cast<void *const *>(g_syncBase + g_syncVer->game);
-			if (pGame && *reinterpret_cast<const int *>(static_cast<const uint8_t *>(pGame) + g_syncVer->cursorModeOff) != 0)
+		if (s->ver->game && s->ver->cursorModeOff) {
+			void *pGame = *reinterpret_cast<void *const *>(s->base + s->ver->game);
+			if (pGame && *reinterpret_cast<const int *>(static_cast<const uint8_t *>(pGame) + s->ver->cursorModeOff) != 0)
 				return true;
 		}
-		if (g_syncVer->input) {
-			void *pInput = *reinterpret_cast<void *const *>(g_syncBase + g_syncVer->input);
+		if (s->ver->input) {
+			void *pInput = *reinterpret_cast<void *const *>(s->base + s->ver->input);
 			if (pInput && *reinterpret_cast<const int *>(static_cast<const uint8_t *>(pInput) + 0x14E0) != 0)
 				return true;
 		}
-		if (g_syncVer->dialog) {
-			void *pDialog = *reinterpret_cast<void *const *>(g_syncBase + g_syncVer->dialog);
+		if (s->ver->dialog) {
+			void *pDialog = *reinterpret_cast<void *const *>(s->base + s->ver->dialog);
 			if (pDialog && *reinterpret_cast<const int *>(static_cast<const uint8_t *>(pDialog) + 0x28) != 0)
 				return true;
 		}
-		if (g_syncVer->scoreboard) {
-			void *pScore = *reinterpret_cast<void *const *>(g_syncBase + g_syncVer->scoreboard);
+		if (s->ver->scoreboard) {
+			void *pScore = *reinterpret_cast<void *const *>(s->base + s->ver->scoreboard);
 			if (pScore && *reinterpret_cast<const int *>(pScore) != 0)
 				return true;
 		}
@@ -775,12 +804,13 @@ bool SampIsUiActive()
 
 bool IsGtaInputLocked()
 {
+	if (!IsGta10US()) return SampIsUiActive();
 	__try {
-		if (*reinterpret_cast<const uint8_t *>(0x00BA67A4u) != 0u) return true;
-		if (*reinterpret_cast<const uint16_t *>(0x00B73458u + 0x10Eu) != 0u) return true;
-		if (*reinterpret_cast<const uint8_t *>(0x0053F417u) == 0x90u) return true;
-		if (*reinterpret_cast<const uint8_t *>(0x0053F41Fu) == 0x33u) return true;
-		if (*reinterpret_cast<const uint8_t *>(0x00541DF5u) == 0x90u) return true;
+		if (*reinterpret_cast<const uint8_t *>(gta::kFrontEndMenuActive) != 0u) return true;
+		if (*reinterpret_cast<const uint16_t *>(gta::kPadActiveState + 0x10Eu) != 0u) return true;
+		if (*reinterpret_cast<const uint8_t *>(gta::kPadMouseLock1) == 0x90u) return true;
+		if (*reinterpret_cast<const uint8_t *>(gta::kPadMouseLock2) == 0x33u) return true;
+		if (*reinterpret_cast<const uint8_t *>(gta::kPadMouseLock3) == 0x90u) return true;
 		if (SampIsUiActive()) return true;
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
@@ -795,22 +825,22 @@ void SampTickServerFps(float measuredRenderFps)
 		g_lastDrunkQpc = 0;
 		return;
 	}
-	EnsureSyncVersionResolved();
-	if (!g_syncMod || !g_syncBase || !g_syncVer || !g_syncVer->game)
+	const SyncResolved *s = EnsureSyncVersionResolved();
+	if (!s || !s->mod || !s->base || !s->ver || !s->ver->game)
 		return;
 	if (!g_drunkScanned) {
 		g_drunkScanned = true;
 		g_drunkOff     = 0x2C9u;
 		PeImage pe{};
-		if (ParsePe(g_syncMod, pe)) {
+		if (ParsePe(s->mod, pe)) {
 			// Scan .text for CPlayerPed::SetDrunkLevel clamp: `mov dword ptr [esi+off32], 50000` (C7 86 <off32> 50 C3 00 00).
 			static constexpr uint8_t kClamp50k[4] = { 0x50, 0xC3, 0x00, 0x00 };
-			for (WORD s = 0; s < pe.nSecs; ++s) {
-				if ((pe.secs[s].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
-				if (pe.secs[s].VirtualAddress >= pe.imgSize) continue;
-				const size_t sz = (std::min)(static_cast<size_t>(pe.secs[s].Misc.VirtualSize),
-				                             static_cast<size_t>(pe.imgSize - pe.secs[s].VirtualAddress));
-				const uint8_t *p = pe.base + pe.secs[s].VirtualAddress;
+			for (WORD sec = 0; sec < pe.nSecs; ++sec) {
+				if ((pe.secs[sec].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+				if (pe.secs[sec].VirtualAddress >= pe.imgSize) continue;
+				const size_t sz = (std::min)(static_cast<size_t>(pe.secs[sec].Misc.VirtualSize),
+				                             static_cast<size_t>(pe.imgSize - pe.secs[sec].VirtualAddress));
+				const uint8_t *p = pe.base + pe.secs[sec].VirtualAddress;
 				if (sz < 16u || !IsReadableRange(p, sz)) continue;
 				for (size_t i = 6u; i + 4u <= sz; ++i) {
 					if (p[i - 6u] == 0xC7u && p[i - 5u] == 0x86u && memcmp(p + i, kClamp50k, 4) == 0) {
@@ -836,9 +866,9 @@ void SampTickServerFps(float measuredRenderFps)
 	const int64_t nowQpc = nowLi.QuadPart;
 
 	__try {
-		void *pGame = *reinterpret_cast<void *const *>(g_syncBase + g_syncVer->game);
+		void *pGame = *reinterpret_cast<void *const *>(s->base + s->ver->game);
 		if (!pGame) return;
-		auto *pPed = *reinterpret_cast<uint8_t *const *>(static_cast<const uint8_t *>(pGame) + g_syncVer->gamePedOff);
+		auto *pPed = *reinterpret_cast<uint8_t *const *>(static_cast<const uint8_t *>(pGame) + s->ver->gamePedOff);
 		if (!pPed) return;
 		auto *pDrunk = reinterpret_cast<int32_t *>(pPed + g_drunkOff);
 		int32_t curDrunk = *pDrunk;

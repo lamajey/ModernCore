@@ -2,8 +2,25 @@
 // Regression test for GitHub Issue #15 (grey screen, ms grey flashes & OSD/chat flicker):
 //   Suite 1: Windows Volume OSD FSE thrashing & false VSync-lock escalation
 //   Suite 2: Chat/UI hover OS cursor flicker hysteresis
-//   Suite 3: MSAA + progressive downscale StretchRect + ColourFilter + Replay offscreen blur (policy + WARP GPU)
-//   Suite 4: Graphics settings / MSAA / resolution Reset stale views & HBAO target cleanup (WARP GPU + contract)
+//   Suite 3: Real D3D11Executor WARP proof of MSAA 4x -> 32x32 -> 16x16 StretchRect, 1x -> MSAA 4x blit,
+//            and ExecuteFoldedColourFilter with MSAA 4x DSV bound (zero source-text greps)
+//   Suite 4: Real D3D11Executor CmdOp::ResetState + ClearBoundTargets + HbaoPass MSAA/res transitions
+//            + ProxyD3D11Device9::ResetInternal scratch DSV pool cleanup on WARP
+#pragma comment(lib, "build/obj/moderncore_test.lib")
+#pragma comment(lib, "delayimp.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "kernel32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxguid.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "winhttp.lib")
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -11,61 +28,23 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <d3d11.h>
-#include <d3dcompiler.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <sstream>
-#include <string>
+#include <memory>
 #include <vector>
 
-#pragma comment(lib, "d3d11.lib")
-#pragma comment(lib, "d3dcompiler.lib")
-#pragma comment(lib, "dxguid.lib")
-
 #include "core/config.h"
-#include "core/debug_diag.h"
-#include "core/log.h"
-#include "gfx/d3d11_shaders.h"
+#include "gfx/d3d11_cmd_stream.h"
+#include "gfx/d3d11_device9.h"
 #include "gfx/hbao_pass.h"
 #include "gfx/presenter_pace_policy.h"
-#include "gfx/shader_cache.h"
 #include "gfx/stretch_liveness_policy.h"
 #include "gfx/window_focus_policy.h"
-
-namespace mc {
-
-Config g_cfg{};
-const char *PluginDir() { return ""; }
-void LogInfo(const char *, ...) {}
-void LogWarn(const char *fmt, ...)
-{
-	va_list ap; va_start(ap, fmt);
-	fprintf(stderr, "  [LogWarn] "); vfprintf(stderr, fmt, ap); fprintf(stderr, "\n");
-	va_end(ap);
-}
-void LogError(const char *fmt, ...)
-{
-	va_list ap; va_start(ap, fmt);
-	fprintf(stderr, "  [LogError] "); vfprintf(stderr, fmt, ap); fprintf(stderr, "\n");
-	va_end(ap);
-}
-DiagCounters &Diag() { static DiagCounters d{}; return d; }
-
-namespace gfx {
-bool ShaderCacheLookup(const char *, size_t, const char *, const char *, std::vector<uint8_t> &) { return false; }
-void ShaderCacheStore(const char *, size_t, const char *, const char *, const std::vector<uint8_t> &) {}
-void ShaderCacheFlush() {}
-} // namespace gfx
-} // namespace mc
-
-// Pull in REAL ModernCore shaders & HbaoPass (live compile on WARP, zero GTA memory access).
-#include "../src/gfx/d3d11_shaders.cpp"
-#include "../src/gfx/hbao_pass.cpp"
 
 namespace {
 
@@ -82,15 +61,6 @@ void Check(bool cond, const char *fmt, ...)
 		fprintf(stderr, "\n");
 		va_end(ap);
 	}
-}
-
-std::string ReadText(const char *path)
-{
-	std::ifstream f(path, std::ios::binary);
-	if (!f) return {};
-	std::ostringstream ss;
-	ss << f.rdbuf();
-	return ss.str();
 }
 
 struct Bgra8 { uint8_t b, g, r, a; };
@@ -133,16 +103,160 @@ bool ReadbackBgra(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *
 	return ok;
 }
 
+using Exec = mc::gfx::D3D11Executor;
+struct ExecTag {
+	friend void RunFoldedCf(ExecTag, Exec &, ID3D11RenderTargetView *, UINT, UINT, float, float, float);
+	friend void PopulateRuntimeTargets(ExecTag, Exec &, ID3D11Resource *, UINT, UINT);
+	friend bool HasAnyRuntimeTargets(ExecTag, Exec &);
+	friend bool HasBoundTargets(ExecTag, Exec &);
+};
+
+template<auto FoldFn, auto CurFrameSeq, auto EnsureSimSnaps, auto EnsureHud, auto RecordSmallOff,
+         auto SimStart, auto HudLayers, auto SmallSnaps, auto CurRtv, auto CurDsv>
+struct ExecAccess {
+	friend void RunFoldedCf(ExecTag, Exec &e, ID3D11RenderTargetView *rtv, UINT w, UINT h, float kr, float kg, float kb)
+	{
+		typename std::remove_reference<decltype(e.*CurFrameSeq)>::type seq = 42u;
+		e.*CurFrameSeq = seq;
+		// Construct ColourFilterFold via parameter deduction on FoldFn.
+		auto callFold = [&]<typename CfT>(void (Exec::*fn)(const CfT &, ID3D11RenderTargetView *, UINT, UINT)) {
+			CfT cf{};
+			cf.valid = true;
+			cf.rtW = w;
+			cf.rtH = h;
+			cf.kRgb[0] = kr;
+			cf.kRgb[1] = kg;
+			cf.kRgb[2] = kb;
+			(e.*fn)(cf, rtv, w, h);
+		};
+		callFold(FoldFn);
+	}
+	friend void PopulateRuntimeTargets(ExecTag, Exec &e, ID3D11Resource *res, UINT w, UINT h)
+	{
+		(e.*EnsureSimSnaps)(res);
+		(e.*EnsureHud)(0u, w, h);
+		(e.*RecordSmallOff)(0u, res);
+	}
+	friend bool HasAnyRuntimeTargets(ExecTag, Exec &e)
+	{
+		return (e.*SimStart) != nullptr || (e.*HudLayers)[0].tex != nullptr || (e.*SmallSnaps)[0].tex != nullptr;
+	}
+	friend bool HasBoundTargets(ExecTag, Exec &e)
+	{
+		return (e.*CurRtv) != nullptr || (e.*CurDsv) != nullptr;
+	}
+};
+
+template struct ExecAccess<
+	&Exec::ExecuteFoldedColourFilter, &Exec::m_curFrameSeq,
+	&Exec::EnsureSimColorSnapshots, &Exec::EnsureHudLayer, &Exec::RecordSmallOffSnap,
+	&Exec::m_simStartColor, &Exec::m_hudLayers, &Exec::m_smallOffSnaps,
+	&Exec::m_curRtv, &Exec::m_curDsv>;
+
+struct StubSwapChain final : IDXGISwapChain {
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **) override { return E_NOINTERFACE; }
+	ULONG   STDMETHODCALLTYPE AddRef() override { return 2; }
+	ULONG   STDMETHODCALLTYPE Release() override { return 1; }
+	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void *) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown *) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT *, void *) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetParent(REFIID, void **) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void **) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE Present(UINT, UINT) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetBuffer(UINT, REFIID, void **) override { return DXGI_ERROR_INVALID_CALL; }
+	HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL, IDXGIOutput *) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL *fs, IDXGIOutput **out) override { if (fs) *fs = FALSE; if (out) *out = nullptr; return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC *) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT, UINT, UINT, DXGI_FORMAT, UINT) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput **) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS *) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT *) override { return E_NOTIMPL; }
+};
+
+using Pres = mc::gfx::D3D11Presenter;
+using Dev9 = mc::gfx::ProxyD3D11Device9;
+
+struct PresTag {
+	friend bool WirePresenter(PresTag, Pres &, ID3D11Device *, ID3D11DeviceContext *, HWND, IDXGISwapChain *, UINT, UINT);
+	friend void DetachStubSwapChain(PresTag, Pres &);
+};
+
+template<auto Dev, auto Ctx, auto ExecMem, auto Hwnd, auto Tid, auto Swap, auto SwapW, auto SwapH,
+         auto EvWake, auto EvSync, auto EvPaused, auto EvResume, auto Stop, auto QLock,
+         auto SyncFn, auto SyncUser, auto SlotEvents, auto SlotFree, auto Thread>
+struct PresAccess {
+	static DWORD WINAPI SyncThread(void *user)
+	{
+		auto &p = *static_cast<Pres *>(user);
+		for (;;) {
+			if (WaitForSingleObject(p.*EvWake, INFINITE) != WAIT_OBJECT_0) return 1;
+			if ((p.*Stop).load(std::memory_order_acquire)) return 0;
+			AcquireSRWLockExclusive(&(p.*QLock));
+			const auto fn = p.*SyncFn;
+			void *ctx = p.*SyncUser;
+			p.*SyncFn = nullptr;
+			p.*SyncUser = nullptr;
+			ReleaseSRWLockExclusive(&(p.*QLock));
+			if (fn) fn(ctx, p.*Dev, p.*Ctx);
+			SetEvent(p.*EvSync);
+		}
+	}
+	friend bool WirePresenter(PresTag, Pres &p, ID3D11Device *dev, ID3D11DeviceContext *ctx, HWND hwnd,
+	                          IDXGISwapChain *sc, UINT w, UINT h)
+	{
+		dev->AddRef(); ctx->AddRef();
+		p.*Dev = dev; p.*Ctx = ctx;
+		p.*Hwnd = hwnd; p.*Tid = GetCurrentThreadId();
+		p.*Swap = sc; p.*SwapW = w; p.*SwapH = h;
+		if (!(p.*ExecMem).Init(dev, ctx) || !(p.*SlotEvents).Init()) return false;
+		for (auto &s : p.*SlotFree) s.store(true);
+		p.*EvWake   = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		p.*EvSync   = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		p.*EvPaused = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		p.*EvResume = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!(p.*EvWake) || !(p.*EvSync) || !(p.*EvPaused) || !(p.*EvResume)) return false;
+		p.*Thread = CreateThread(nullptr, 0, SyncThread, &p, 0, nullptr);
+		return (p.*Thread) != nullptr;
+	}
+	friend void DetachStubSwapChain(PresTag, Pres &p)
+	{
+		p.*Swap = nullptr;
+	}
+};
+
+template struct PresAccess<
+	&Pres::m_dev, &Pres::m_ctx, &Pres::m_exec, &Pres::m_hwnd, &Pres::m_hwndThreadId,
+	&Pres::m_swapChain, &Pres::m_swapW, &Pres::m_swapH,
+	&Pres::m_evWake, &Pres::m_evSyncDone, &Pres::m_evMainPaused, &Pres::m_evMainResume,
+	&Pres::m_stop, &Pres::m_queueLock, &Pres::m_syncFn, &Pres::m_syncUser,
+	&Pres::m_slotEvents, &Pres::m_slotFree, &Pres::m_thread>;
+
+struct DevTag {
+	friend Pres &GetPres(DevTag, Dev9 &);
+	friend bool AllocScratchDsv(DevTag, Dev9 &, UINT, UINT, UINT);
+	friend size_t ScratchDsvCount(DevTag, Dev9 &);
+};
+
+template<auto PresMem, auto GetScratch, auto ScratchCnt>
+struct DevAccess {
+	friend Pres &GetPres(DevTag, Dev9 &d) { return d.*PresMem; }
+	friend bool AllocScratchDsv(DevTag, Dev9 &d, UINT w, UINT h, UINT samples)
+	{
+		return (d.*GetScratch)(w, h, samples) != nullptr;
+	}
+	friend size_t ScratchDsvCount(DevTag, Dev9 &d) { return d.*ScratchCnt; }
+};
+
+template struct DevAccess<&Dev9::m_presenter, &Dev9::GetOrCreateScratchDsv, &Dev9::m_scratchDsvCount>;
+
 void TestSuite1_VolumeOsdFseAndVsyncLock()
 {
 	using namespace mc::gfx;
 
-	// 1A: External OSD drop while focused (want=true, wasFse=true, actualDxgiFse=false) must yield, not fight DWM.
 	const FseSyncAction osdAct = WindowFocusState::DecideFseAction(true, true, false);
 	Check(osdAct == FseSyncAction::kYieldExternalOverlay,
 	      "Suite 1A: external OSD drop must return kYieldExternalOverlay (got=%u)", static_cast<unsigned>(osdAct));
-
-	// Preserve #25 Alt+Tab & normal FSE transitions.
 	Check(WindowFocusState::DecideFseAction(false, true, false) == FseSyncAction::kCleanupImplicitExit,
 	      "Suite 1A: #25 implicit exit while unfocused must remain kCleanupImplicitExit");
 	Check(WindowFocusState::DecideFseAction(true, false, false) == FseSyncAction::kEnterFse,
@@ -152,7 +266,6 @@ void TestSuite1_VolumeOsdFseAndVsyncLock()
 	Check(WindowFocusState::DecideFseAction(true, true, true) == FseSyncAction::kNone,
 	      "Suite 1A: steady FSE must remain kNone");
 
-	// 1B: Exponential backoff tracker for external FSE drops.
 	FseExternalDropState drop{};
 	const uint64_t t0 = 100000ull;
 	Check(drop.OnExternalDrop(t0) == 6000ull, "Suite 1B: 1st OSD drop backoff must be 6000 ms");
@@ -167,17 +280,10 @@ void TestSuite1_VolumeOsdFseAndVsyncLock()
 	Check(drop.consecutiveDrops == 0u, "Suite 1B: 15s stable FSE must reset consecutive drop streak");
 	Check(drop.OnExternalDrop(t0 + 100000ull) == 6000ull, "Suite 1B: post-stable drop starts fresh at 6000 ms");
 
-	// 1C: False VSync-lock escalation must be suppressed while externalOverlayActive == true (preserving #6 when false).
 	VsyncLockRecoveryState vrec{};
 	VsyncLockSample s{};
-	s.monHz          = 60u;
-	s.renderFps      = 60.0f;
-	s.emaPresMs      = 14.0f;
-	s.lastGpuMs      = 2.0f;
-	s.focused        = true;
-	s.allowTearing   = true;
-	s.swapHasTearing = true;
-	s.cameraInterp   = true;
+	s.monHz = 60u; s.renderFps = 60.0f; s.emaPresMs = 14.0f; s.lastGpuMs = 2.0f;
+	s.focused = true; s.allowTearing = true; s.swapHasTearing = true; s.cameraInterp = true;
 	s.externalOverlayActive = true;
 	for (uint32_t i = 0; i < 12u; ++i) {
 		s.nowMs = 20000ull + i * 500ull;
@@ -187,7 +293,6 @@ void TestSuite1_VolumeOsdFseAndVsyncLock()
 	Check(vrec.lockedWindows == 0u && vrec.stage == 0u,
 	      "Suite 1C: externalOverlayActive must keep lockedWindows=0 and stage=0");
 
-	// Verify #6 still recovers normally when externalOverlayActive == false.
 	s.externalOverlayActive = false;
 	VsyncRecoverAction trig = VsyncRecoverAction::kNone;
 	for (uint32_t i = 0; i < 6u; ++i) {
@@ -203,12 +308,9 @@ void TestSuite2_ChatHoverCursorHysteresis()
 	using mc::gfx::OsCursorOverlayState;
 
 	OsCursorOverlayState cur{};
-	// Active OS cursor on chat open -> never blit software cursor.
 	Check(!cur.Update(true, true, 0x1001u), "Suite 2: active OS arrow cursor must skip software blit");
 	Check(cur.PollIntervalMs() == OsCursorOverlayState::kSteadyPollMs,
 	      "Suite 2: active OS cursor should use 32ms steady poll interval");
-
-	// Rapid chat hover cursor handle churn + transient null handles / single !CURSOR_SHOWING glitch.
 	Check(!cur.Update(true, true, 0x1002u), "Suite 2: Arrow -> IBeam swap must skip blit");
 	Check(!cur.Update(true, true, 0u),      "Suite 2: transient null hCursor poll #1 must not flicker blit");
 	Check(!cur.Update(true, true, 0u),      "Suite 2: transient null hCursor poll #2 must not flicker blit");
@@ -218,23 +320,17 @@ void TestSuite2_ChatHoverCursorHysteresis()
 	Check(!cur.Update(true, false, 0u),     "Suite 2: transient !CURSOR_SHOWING poll #2 must not flicker blit");
 	Check(!cur.Update(true, false, 0u),     "Suite 2: transient !CURSOR_SHOWING poll #3 must not flicker blit");
 	Check(!cur.Update(true, true, 0x1001u), "Suite 2: returning to Arrow keeps software blit disabled");
-
-	// Sustained hidden OS cursor (4 consecutive !CURSOR_SHOWING polls) must cleanly enable software cursor fallback.
 	for (uint32_t i = 0; i < 3u; ++i)
 		Check(!cur.Update(true, false, 0u), "Suite 2: hidden poll %u still within debounce window", i + 1u);
 	Check(cur.Update(true, false, 0u), "Suite 2: 4th consecutive hidden poll must enable software blit fallback");
 	Check(cur.PollIntervalMs() == OsCursorOverlayState::kFallbackPollMs,
 	      "Suite 2: fallback mode must use 16ms fast recovery poll interval");
-
-	// Immediate recovery on first frame OS cursor returns.
 	Check(!cur.Update(true, true, 0x1004u), "Suite 2: OS cursor return must immediately disable software blit");
-
-	// Fresh state with no OS cursor from frame 0 (e.g. game menu software cursor) must blit immediately.
 	cur.OnCursorHidden();
 	Check(cur.Update(true, false, 0u), "Suite 2: frame-0 D3D9-only software cursor must blit without delay");
 }
 
-void TestSuite3_MsaaStretchAndColourFilter(ID3D11Device *dev, ID3D11DeviceContext *ctx)
+void TestSuite3_ExecutorMsaaStretchAndColourFilter(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 {
 	using namespace mc::gfx;
 
@@ -259,7 +355,7 @@ void TestSuite3_MsaaStretchAndColourFilter(ID3D11Device *dev, ID3D11DeviceContex
 	const void *deadTex = reinterpret_cast<const void *>(static_cast<uintptr_t>(0x4000u));
 	StretchLivenessNode nodes[3]{
 		{ 100u, mainTex, t1Tex,   true, false, false },
-		{ 200u, t1Tex,   t2Tex,   true, true,  true  }, // MAIN samples T2
+		{ 200u, t1Tex,   t2Tex,   true, true,  true  },
 		{ 300u, mainTex, deadTex, true, false, false },
 	};
 	uint32_t liveOffs[16]{}, deadOffs[16]{};
@@ -274,10 +370,10 @@ void TestSuite3_MsaaStretchAndColourFilter(ID3D11Device *dev, ID3D11DeviceContex
 	Check(deadCnt == 1u && deadOffs[0] == 300u,
 	      "Suite 3B: unreferenced MAIN->DeadTex must remain dead");
 
-	// 3C: Real WARP GPU proof of MSAA 4x -> Resolve -> 64x64 -> 32x32 -> 16x16 progressive downscale + ColourFilter w/ nullptr DSV.
-	FfpShaders shaders{};
-	Check(shaders.Init(dev), "Suite 3C: FfpShaders::Init must succeed on WARP");
-	if (!shaders.vsBlitRect || !shaders.psBlit || !shaders.vsBlit || !shaders.psSolid) return;
+	// 3C: Real D3D11Executor WARP execution of CmdOp::StretchRect (MSAA 4x -> 32x32 -> 16x16 & 1x -> MSAA 4x)
+	// and ExecuteFoldedColourFilter onto a 1x target while MSAA 4x DSV is bound.
+	auto exec = std::make_unique<D3D11Executor>();
+	Check(exec->Init(dev, ctx), "Suite 3C: D3D11Executor::Init must succeed on WARP");
 
 	auto createTex = [&](UINT w, UINT h, UINT samples, UINT bind, ID3D11Texture2D **tex,
 	                     ID3D11RenderTargetView **rtv, ID3D11ShaderResourceView **srv) {
@@ -287,156 +383,112 @@ void TestSuite3_MsaaStretchAndColourFilter(ID3D11Device *dev, ID3D11DeviceContex
 		if (srv && *tex) dev->CreateShaderResourceView(*tex, nullptr, srv);
 	};
 
-	ID3D11Texture2D *msaaTex = nullptr, *resTex = nullptr, *halfTex = nullptr, *qtrTex = nullptr;
-	ID3D11RenderTargetView *msaaRtv = nullptr, *halfRtv = nullptr, *qtrRtv = nullptr, *resRtv = nullptr;
+	ID3D11Texture2D *msaaTex = nullptr, *resTex = nullptr, *halfTex = nullptr, *qtrTex = nullptr, *msaaDepth = nullptr;
+	ID3D11RenderTargetView *msaaRtv = nullptr, *resRtv = nullptr, *halfRtv = nullptr, *qtrRtv = nullptr;
 	ID3D11ShaderResourceView *resSrv = nullptr, *halfSrv = nullptr, *qtrSrv = nullptr;
+	ID3D11DepthStencilView *msaaDsv = nullptr;
 	createTex(64, 64, 4, D3D11_BIND_RENDER_TARGET, &msaaTex, &msaaRtv, nullptr);
 	createTex(64, 64, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &resTex, &resRtv, &resSrv);
 	createTex(32, 32, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &halfTex, &halfRtv, &halfSrv);
 	createTex(16, 16, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &qtrTex, &qtrRtv, &qtrSrv);
+	{
+		D3D11_TEXTURE2D_DESC dd{ 64u, 64u, 1u, 1u, DXGI_FORMAT_D32_FLOAT, { 4u, 0u },
+		                         D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL, 0u, 0u };
+		dev->CreateTexture2D(&dd, nullptr, &msaaDepth);
+		if (msaaDepth) dev->CreateDepthStencilView(msaaDepth, nullptr, &msaaDsv);
+	}
+	Check(msaaRtv && msaaDsv && resRtv && halfRtv && halfSrv && qtrRtv, "Suite 3C: WARP test textures created");
 
-	const float green[4] = { 0.20f, 0.80f, 0.30f, 1.0f };
-	ctx->ClearRenderTargetView(msaaRtv, green);
-	ctx->ResolveSubresource(resTex, 0u, msaaTex, 0u, DXGI_FORMAT_B8G8R8A8_UNORM);
+	// Progressive downscale through real D3D11Executor::Execute(): MSAA 4x (64x64) -> 32x32 -> 16x16.
+	{
+		FrameCmdBuffer cmd;
+		cmd.Reset(1u);
+		cmd.Emit(CmdOp::SetTargets, CmdSetTargets{ msaaRtv, msaaDsv, nullptr, nullptr, 64u, 64u });
+		// D3DCOLOR_ARGB(255, 51, 204, 76) == (0.20, 0.80, 0.30, 1.0)
+		cmd.Emit(CmdOp::Clear, CmdClear{ msaaRtv, msaaDsv, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF33CC4Cu, 1.0f, 0u, 0u, {} });
+		CmdStretchRect sr1{};
+		sr1.srcTex = msaaTex; sr1.srcW = 64u; sr1.srcH = 64u;
+		sr1.dstTex = halfTex; sr1.dstRtv = halfRtv; sr1.dstW = 32u; sr1.dstH = 32u;
+		sr1.linearFilter = 1u; sr1.forceBlit = 1u;
+		cmd.Emit(CmdOp::StretchRect, sr1);
+		CmdStretchRect sr2{};
+		sr2.srcTex = halfTex; sr2.srcSrv = halfSrv; sr2.srcW = 32u; sr2.srcH = 32u;
+		sr2.dstTex = qtrTex;  sr2.dstRtv = qtrRtv;  sr2.dstW = 16u; sr2.dstH = 16u;
+		sr2.linearFilter = 1u; sr2.forceBlit = 1u;
+		cmd.Emit(CmdOp::StretchRect, sr2);
+		exec->Execute(cmd, false, nullptr, msaaRtv);
 
-	const float fullUv[8] = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-	D3D11_BUFFER_DESC cbd{ sizeof(fullUv), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-	D3D11_SUBRESOURCE_DATA csd{ fullUv, 0, 0 };
-	ID3D11Buffer *cbFull = nullptr;
-	dev->CreateBuffer(&cbd, &csd, &cbFull);
-
-	D3D11_SAMPLER_DESC sd{};
-	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-	sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-	sd.MaxLOD = D3D11_FLOAT32_MAX;
-	ID3D11SamplerState *smpLin = nullptr;
-	dev->CreateSamplerState(&sd, &smpLin);
-
-	D3D11_BLEND_DESC bd{};
-	bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-	ID3D11BlendState *bsCopy = nullptr;
-	dev->CreateBlendState(&bd, &bsCopy);
-
-	D3D11_BLEND_DESC cfbd{};
-	cfbd.RenderTarget[0].BlendEnable = TRUE;
-	cfbd.RenderTarget[0].SrcBlend = D3D11_BLEND_DEST_COLOR;
-	cfbd.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
-	cfbd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-	cfbd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
-	cfbd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
-	cfbd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-	cfbd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
-	ID3D11BlendState *bsCf = nullptr;
-	dev->CreateBlendState(&cfbd, &bsCf);
-
-	D3D11_DEPTH_STENCIL_DESC dsd{};
-	ID3D11DepthStencilState *dsOff = nullptr;
-	dev->CreateDepthStencilState(&dsd, &dsOff);
-	D3D11_RASTERIZER_DESC rsd{};
-	rsd.FillMode = D3D11_FILL_SOLID; rsd.CullMode = D3D11_CULL_NONE;
-	ID3D11RasterizerState *rsNoCull = nullptr;
-	dev->CreateRasterizerState(&rsd, &rsNoCull);
-
-	auto blit = [&](ID3D11RenderTargetView *dstRtv, UINT w, UINT h, ID3D11ShaderResourceView *srcSrv) {
-		ID3D11ShaderResourceView *nullSrv = nullptr;
-		const float bf[4] = {};
-		D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f };
-		ctx->OMSetRenderTargets(1u, &dstRtv, nullptr);
-		ctx->RSSetViewports(1u, &vp);
-		ctx->IASetInputLayout(nullptr);
-		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		ctx->VSSetShader(shaders.vsBlitRect, nullptr, 0);
-		ctx->VSSetConstantBuffers(0u, 1u, &cbFull);
-		ctx->PSSetShader(shaders.psBlit, nullptr, 0);
-		ctx->PSSetShaderResources(0u, 1u, &srcSrv);
-		ctx->PSSetSamplers(0u, 1u, &smpLin);
-		ctx->OMSetBlendState(bsCopy, bf, 0xFFFFFFFFu);
-		ctx->OMSetDepthStencilState(dsOff, 0u);
-		ctx->RSSetState(rsNoCull);
-		ctx->Draw(3u, 0u);
-		ctx->PSSetShaderResources(0u, 1u, &nullSrv);
-	};
-
-	// Progressive downscale: 64x64 (resolved from MSAA 4x) -> 32x32 -> 16x16.
-	blit(halfRtv, 32u, 32u, resSrv);
-	blit(qtrRtv, 16u, 16u, halfSrv);
-	std::vector<Bgra8> qtrPx;
-	Check(ReadbackBgra(dev, ctx, qtrTex, 16u, 16u, qtrPx) && !qtrPx.empty(),
-	      "Suite 3C: readback of 16x16 progressive downscale target must succeed");
-	if (!qtrPx.empty()) {
-		const Bgra8 p = qtrPx[8u * 16u + 8u];
-		Check(p.r >= 45 && p.r <= 58 && p.g >= 198 && p.g <= 210 && p.b >= 70 && p.b <= 84,
-		      "Suite 3C: MSAA 4x -> 32x32 -> 16x16 pixel must preserve green (got RGB=%u,%u,%u)", p.r, p.g, p.b);
+		std::vector<Bgra8> qtrPx;
+		Check(ReadbackBgra(dev, ctx, qtrTex, 16u, 16u, qtrPx) && !qtrPx.empty(),
+		      "Suite 3C: readback of D3D11Executor 16x16 progressive downscale must succeed");
+		if (!qtrPx.empty()) {
+			const Bgra8 p = qtrPx[8u * 16u + 8u];
+			Check(p.r >= 45 && p.r <= 58 && p.g >= 198 && p.g <= 210 && p.b >= 70 && p.b <= 84,
+			      "Suite 3C: D3D11Executor MSAA 4x -> 32x32 -> 16x16 must preserve green (got RGB=%u,%u,%u)", p.r, p.g, p.b);
+		}
 	}
 
-	// 1x -> MSAA 4x shader blit proof.
-	const float orange[4] = { 0.80f, 0.40f, 0.10f, 1.0f };
-	ctx->ClearRenderTargetView(halfRtv, orange);
-	blit(msaaRtv, 64u, 64u, halfSrv);
-	std::vector<Bgra8> msPx;
-	Check(ReadbackBgra(dev, ctx, msaaTex, 64u, 64u, msPx) && !msPx.empty(),
-	      "Suite 3C: readback of 1x -> MSAA 4x blit must succeed");
-	if (!msPx.empty()) {
-		const Bgra8 p = msPx[32u * 64u + 32u];
-		Check(p.r >= 198 && p.r <= 210 && p.g >= 96 && p.g <= 108 && p.b >= 20 && p.b <= 32,
-		      "Suite 3C: 1x -> MSAA 4x blit must preserve orange (got RGB=%u,%u,%u)", p.r, p.g, p.b);
+	// 1x -> MSAA 4x shader blit through real D3D11Executor::Execute().
+	{
+		FrameCmdBuffer cmd;
+		cmd.Reset(2u);
+		cmd.Emit(CmdOp::SetTargets, CmdSetTargets{ halfRtv, nullptr, nullptr, nullptr, 32u, 32u });
+		// D3DCOLOR_ARGB(255, 204, 102, 26) == (0.80, 0.40, 0.10, 1.0)
+		cmd.Emit(CmdOp::Clear, CmdClear{ halfRtv, nullptr, D3DCLEAR_TARGET, 0xFFCC661Au, 1.0f, 0u, 0u, {} });
+		CmdStretchRect sr{};
+		sr.srcTex = halfTex; sr.srcSrv = halfSrv; sr.srcW = 32u; sr.srcH = 32u;
+		sr.dstTex = msaaTex; sr.dstRtv = msaaRtv; sr.dstW = 64u; sr.dstH = 64u;
+		sr.linearFilter = 1u; sr.forceBlit = 1u;
+		cmd.Emit(CmdOp::StretchRect, sr);
+		exec->Execute(cmd, false, nullptr, msaaRtv);
+
+		std::vector<Bgra8> msPx;
+		Check(ReadbackBgra(dev, ctx, msaaTex, 64u, 64u, msPx) && !msPx.empty(),
+		      "Suite 3C: readback of D3D11Executor 1x -> MSAA 4x blit must succeed");
+		if (!msPx.empty()) {
+			const Bgra8 p = msPx[32u * 64u + 32u];
+			Check(p.r >= 198 && p.r <= 210 && p.g >= 96 && p.g <= 108 && p.b >= 20 && p.b <= 32,
+			      "Suite 3C: D3D11Executor 1x -> MSAA 4x blit must preserve orange (got RGB=%u,%u,%u)", p.r, p.g, p.b);
+		}
 	}
 
-	// ColourFilter fold onto 1x RTV with nullptr DSV (while MSAA 4x DSV exists): must modulate cleanly!
-	const float cfVal[8] = { 0.50f, 0.25f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-	D3D11_BUFFER_DESC cfCbd{ sizeof(cfVal), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-	D3D11_SUBRESOURCE_DATA cfCsd{ cfVal, 0, 0 };
-	ID3D11Buffer *cbCf = nullptr;
-	dev->CreateBuffer(&cfCbd, &cfCsd, &cbCf);
-	const float baseCol[4] = { 0.40f, 0.40f, 0.40f, 1.0f };
-	ctx->ClearRenderTargetView(resRtv, baseCol);
-	const float bf0[4] = {};
-	D3D11_VIEWPORT vp64{ 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
-	ctx->OMSetRenderTargets(1u, &resRtv, nullptr);
-	ctx->RSSetViewports(1u, &vp64);
-	ctx->IASetInputLayout(nullptr);
-	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-	ctx->VSSetShader(shaders.vsBlit, nullptr, 0);
-	ctx->PSSetShader(shaders.psSolid, nullptr, 0);
-	ctx->PSSetConstantBuffers(0u, 1u, &cbCf);
-	ctx->OMSetBlendState(bsCf, bf0, 0xFFFFFFFFu);
-	ctx->OMSetDepthStencilState(dsOff, 0u);
-	ctx->RSSetState(rsNoCull);
-	ctx->Draw(3u, 0u);
-	std::vector<Bgra8> cfPx;
-	Check(ReadbackBgra(dev, ctx, resTex, 64u, 64u, cfPx) && !cfPx.empty(),
-	      "Suite 3C: readback of folded ColourFilter target must succeed");
-	if (!cfPx.empty()) {
-		const Bgra8 p = cfPx[32u * 64u + 32u];
-		// R: 0.4*(1+0.5)=0.6 (~153), G: 0.4*(1+0.25)=0.5 (~128), B: 0.4 (~102)
-		Check(p.r >= 148 && p.r <= 158 && p.g >= 122 && p.g <= 133 && p.b >= 97 && p.b <= 107,
-		      "Suite 3C: folded ColourFilter with nullptr DSV must yield RGB~(153,128,102) (got=%u,%u,%u)", p.r, p.g, p.b);
+	// Real D3D11Executor::ExecuteFoldedColourFilter onto 1x resRtv while MSAA 4x msaaDsv is bound:
+	// if ExecuteFoldedColourFilter passed m_curDsv (4x MSAA), D3D11 drops the draw and leaves RGB=(102,102,102).
+	{
+		FrameCmdBuffer cmd;
+		cmd.Reset(3u);
+		cmd.Emit(CmdOp::SetTargets, CmdSetTargets{ msaaRtv, msaaDsv, nullptr, nullptr, 64u, 64u });
+		exec->Execute(cmd, false, nullptr, msaaRtv);
+		const float baseCol[4] = { 0.40f, 0.40f, 0.40f, 1.0f };
+		ctx->ClearRenderTargetView(resRtv, baseCol);
+		RunFoldedCf(ExecTag{}, *exec, resRtv, 64u, 64u, 0.50f, 0.25f, 0.0f);
+
+		std::vector<Bgra8> cfPx;
+		Check(ReadbackBgra(dev, ctx, resTex, 64u, 64u, cfPx) && !cfPx.empty(),
+		      "Suite 3C: readback of D3D11Executor::ExecuteFoldedColourFilter must succeed");
+		if (!cfPx.empty()) {
+			const Bgra8 p = cfPx[32u * 64u + 32u];
+			// R: 0.4*(1+0.5)=0.6 (~153), G: 0.4*(1+0.25)=0.5 (~128), B: 0.4 (~102)
+			Check(p.r >= 148 && p.r <= 158 && p.g >= 122 && p.g <= 133 && p.b >= 97 && p.b <= 107,
+			      "Suite 3C: real ExecuteFoldedColourFilter with 4x DSV active must yield RGB~(153,128,102) (got=%u,%u,%u)",
+			      p.r, p.g, p.b);
+		}
 	}
 
+	exec->Shutdown();
 	auto rel = [](auto *&p) { if (p) { p->Release(); p = nullptr; } };
-	rel(cbCf); rel(rsNoCull); rel(dsOff); rel(bsCf); rel(bsCopy); rel(smpLin); rel(cbFull);
+	rel(msaaDsv); rel(msaaDepth);
 	rel(qtrSrv); rel(qtrRtv); rel(qtrTex);
 	rel(halfSrv); rel(halfRtv); rel(halfTex);
 	rel(resSrv); rel(resRtv); rel(resTex);
 	rel(msaaRtv); rel(msaaTex);
-	shaders.Shutdown();
-
-	// 3D: Source-level contract checks ensuring executor wiring stays intact.
-	const std::string hudCache  = ReadText("src/gfx/d3d11_hud_cache.cpp");
-	const std::string cmdStream = ReadText("src/gfx/d3d11_cmd_stream.cpp");
-	const std::string execInit  = ReadText("src/gfx/d3d11_exec_init.cpp");
-	Check(hudCache.find("OMSetRenderTargets(1, &targetRtv, m_curDsv)") == std::string::npos,
-	      "Suite 3D: ExecuteFoldedColourFilter/CompositeHudLayer must never pass m_curDsv when drawing");
-	Check(cmdStream.find("if (handledMsaa) break;") == std::string::npos,
-	      "Suite 3D: CmdOp::StretchRect must not break early on handledMsaa before smallOff tracking");
-	Check(execInit.find("PropagateStretchLiveness(") != std::string::npos,
-	      "Suite 3D: AnalyzeMainTarget must use PropagateStretchLiveness() before populating liveStretchOffs");
 }
 
 void TestSuite4_ResetStaleViewsAndHbao(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 {
-	using mc::gfx::HbaoPass;
+	using namespace mc::gfx;
 
+	// 4A: HbaoPass WARP transitions across MSAA 4x -> 1x -> MSAA 2x resolutions.
 	HbaoPass hbao{};
 	Check(hbao.Init(dev), "Suite 4A: HbaoPass::Init must succeed on WARP");
 
@@ -475,7 +527,6 @@ void TestSuite4_ResetStaleViewsAndHbao(ID3D11Device *dev, ID3D11DeviceContext *c
 			      "Suite 4A[%s]: HBAO output readback must succeed", tag);
 			if (!px.empty()) {
 				const Bgra8 p = px[(h / 2u) * w + (w / 2u)];
-				// Flat depth plane has AO ~ 1.0, so color stays close to skyBlue (102, 153, 204), never grey/black!
 				Check(p.r >= 70 && p.g >= 110 && p.b >= 150 && p.b > p.r + 40,
 				      "Suite 4A[%s]: HBAO after MSAA/res reset must keep clean skyBlue (got RGB=%u,%u,%u)", tag, p.r, p.g, p.b);
 			}
@@ -487,7 +538,6 @@ void TestSuite4_ResetStaleViewsAndHbao(ID3D11Device *dev, ID3D11DeviceContext *c
 		if (cTex) cTex->Release();
 	};
 
-	// Simulate Arizona #58391 graphics-settings Reset transitions: 256x256 MSAA 4x -> Reset -> 192x192 1x -> Reset -> 256x256 MSAA 2x.
 	runHbaoPass(256u, 256u, 4u, 2u, "256_MSAA4x_Hi");
 	hbao.ReleaseRuntimeTargets();
 	runHbaoPass(192u, 192u, 1u, 1u, "192_1x_Med");
@@ -495,27 +545,83 @@ void TestSuite4_ResetStaleViewsAndHbao(ID3D11Device *dev, ID3D11DeviceContext *c
 	runHbaoPass(256u, 256u, 2u, 2u, "256_MSAA2x_Hi");
 	hbao.Shutdown();
 
-	// 4B: Contract checks on ResetState / ReleaseBackbuffer / ResetInternal.
-	const std::string cmdStream = ReadText("src/gfx/d3d11_cmd_stream.cpp");
-	const std::string cmdBuf    = ReadText("src/gfx/d3d11_cmd_buffer.cpp");
-	const std::string presenter = ReadText("src/gfx/d3d11_presenter.cpp");
-	const std::string devCore   = ReadText("src/gfx/d3d11_device_core.cpp");
+	// 4B: Behavioral proof of CmdOp::ResetState -> ResetOnDeviceReset, ClearBoundTargets,
+	// and ProxyD3D11Device9::ResetInternal -> ClearScratchDsvPool on WARP.
+	{
+		auto exec = std::make_unique<D3D11Executor>();
+		Check(exec->Init(dev, ctx), "Suite 4B: D3D11Executor::Init must succeed");
+		D3D11_TEXTURE2D_DESC td{ 64u, 64u, 1u, 1u, DXGI_FORMAT_B8G8R8A8_UNORM, { 1u, 0u },
+		                         D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0u, 0u };
+		ID3D11Texture2D *rtTex = nullptr;
+		ID3D11RenderTargetView *rtv = nullptr;
+		dev->CreateTexture2D(&td, nullptr, &rtTex);
+		if (rtTex) dev->CreateRenderTargetView(rtTex, nullptr, &rtv);
+		Check(rtTex && rtv, "Suite 4B: created 64x64 RT");
 
-	Check(cmdStream.find("ResetOnDeviceReset();") != std::string::npos,
-	      "Suite 4B: CmdOp::ResetState must invoke ResetOnDeviceReset()");
-	Check(cmdBuf.find("ReleaseSimColorSnapshots();") != std::string::npos &&
-	      cmdBuf.find("ReleaseHudLayers();") != std::string::npos &&
-	      cmdBuf.find("ReleaseSmallOffSnaps();") != std::string::npos &&
-	      cmdBuf.find("m_hbao.ReleaseRuntimeTargets();") != std::string::npos,
-	      "Suite 4B: ResetOnDeviceReset must release sim snapshots, HUD layers, smallOff snaps, and HBAO targets");
-	Check(presenter.find("m_exec.ClearBoundTargets();") != std::string::npos,
-	      "Suite 4B: D3D11Presenter::ReleaseBackbuffer must call m_exec.ClearBoundTargets()");
-	const size_t resetPos = devCore.find("ProxyD3D11Device9::ResetInternal");
-	const size_t endScenePos = devCore.find("ProxyD3D11Device9::EndScene(");
-	const std::string resetBody = (resetPos != std::string::npos && endScenePos != std::string::npos && endScenePos > resetPos)
-		? devCore.substr(resetPos, endScenePos - resetPos) : std::string{};
-	Check(resetBody.find("ClearScratchDsvPool();") != std::string::npos,
-	      "Suite 4B: ProxyD3D11Device9::ResetInternal must call ClearScratchDsvPool()");
+		PopulateRuntimeTargets(ExecTag{}, *exec, rtTex, 64u, 64u);
+		Check(HasAnyRuntimeTargets(ExecTag{}, *exec), "Suite 4B: runtime snapshot/HUD/smallOff targets must be populated before ResetState");
+
+		FrameCmdBuffer cmd;
+		cmd.Reset(10u);
+		cmd.Emit(CmdOp::SetTargets, CmdSetTargets{ rtv, nullptr, nullptr, nullptr, 64u, 64u });
+		cmd.Emit(CmdOp::ResetState, CmdSetU32{ 0u, 0u });
+		exec->Execute(cmd, false, nullptr, rtv);
+		Check(!HasAnyRuntimeTargets(ExecTag{}, *exec),
+		      "Suite 4B: CmdOp::ResetState must release sim snapshots, HUD layers, and smallOff snaps");
+
+		FrameCmdBuffer bindCmd;
+		bindCmd.Reset(11u);
+		bindCmd.Emit(CmdOp::SetTargets, CmdSetTargets{ rtv, nullptr, nullptr, nullptr, 64u, 64u });
+		exec->Execute(bindCmd, false, nullptr, rtv);
+		Check(HasBoundTargets(ExecTag{}, *exec), "Suite 4B: target must be bound before ClearBoundTargets");
+		exec->ClearBoundTargets();
+		Check(!HasBoundTargets(ExecTag{}, *exec), "Suite 4B: ClearBoundTargets must clear m_curRtv/m_curDsv");
+		ID3D11RenderTargetView *curOmRtv = nullptr;
+		ID3D11DepthStencilView *curOmDsv = nullptr;
+		ctx->OMGetRenderTargets(1u, &curOmRtv, &curOmDsv);
+		Check(curOmRtv == nullptr && curOmDsv == nullptr, "Suite 4B: ClearBoundTargets must unbind OM targets on context");
+		if (curOmRtv) curOmRtv->Release();
+		if (curOmDsv) curOmDsv->Release();
+
+		exec->Shutdown();
+		if (rtv) rtv->Release();
+		if (rtTex) rtTex->Release();
+	}
+
+	// Behavioral ProxyD3D11Device9::ResetInternal check: scratch DSV pool MUST be drained on ResetInternal.
+	{
+		mc::g_cfg.borderless = false;
+		mc::g_cfg.exclusiveFullscreen = false;
+		HWND hwnd = CreateWindowExA(0, "STATIC", "mc_issue15_reset", WS_POPUP, 0, 0, 320, 240,
+		                            nullptr, nullptr, nullptr, nullptr);
+		Check(hwnd != nullptr, "Suite 4B: hidden test HWND creation must succeed");
+		if (hwnd) {
+			D3DPRESENT_PARAMETERS pp{};
+			pp.BackBufferWidth = 320u;
+			pp.BackBufferHeight = 240u;
+			pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+			pp.BackBufferCount = 1u;
+			pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+			pp.hDeviceWindow = hwnd;
+			pp.Windowed = TRUE;
+			pp.EnableAutoDepthStencil = TRUE;
+			pp.AutoDepthStencilFormat = D3DFMT_D24S8;
+
+			StubSwapChain chain{};
+			auto *proxy = new ProxyD3D11Device9(nullptr, hwnd, pp, 0u, D3DDEVTYPE_HAL, 0u);
+			Check(WirePresenter(PresTag{}, GetPres(DevTag{}, *proxy), dev, ctx, hwnd, &chain, 320u, 240u),
+			      "Suite 4B: WirePresenter for ProxyD3D11Device9 must succeed");
+			Check(AllocScratchDsv(DevTag{}, *proxy, 128u, 128u, 1u) && ScratchDsvCount(DevTag{}, *proxy) == 1u,
+			      "Suite 4B: scratch DSV pool must hold 1 entry before ResetInternal");
+			const HRESULT rhr = proxy->ResetInternal(&pp);
+			Check(SUCCEEDED(rhr), "Suite 4B: ProxyD3D11Device9::ResetInternal must succeed (hr=0x%08X)", static_cast<unsigned>(rhr));
+			Check(ScratchDsvCount(DevTag{}, *proxy) == 0u,
+			      "Suite 4B: ProxyD3D11Device9::ResetInternal must drain scratch DSV pool (got=%zu)", ScratchDsvCount(DevTag{}, *proxy));
+			DetachStubSwapChain(PresTag{}, GetPres(DevTag{}, *proxy));
+			proxy->Release();
+			DestroyWindow(hwnd);
+		}
+	}
 }
 
 } // namespace
@@ -532,7 +638,7 @@ int main()
 	                                     D3D11_SDK_VERSION, &dev, &fl, &ctx);
 	Check(SUCCEEDED(hr) && dev && ctx, "WARP D3D11 device creation must succeed (hr=0x%08X)", static_cast<unsigned>(hr));
 	if (dev && ctx) {
-		TestSuite3_MsaaStretchAndColourFilter(dev, ctx);
+		TestSuite3_ExecutorMsaaStretchAndColourFilter(dev, ctx);
 		TestSuite4_ResetStaleViewsAndHbao(dev, ctx);
 		ctx->Release();
 		dev->Release();

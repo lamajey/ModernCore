@@ -1,10 +1,11 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "retained_gpu.h"
+#include "retained_frustum.h"
 #include "d3d11_shaders.h"
 #include "mapped_upload.h"
 #include "../core/log.h"
 #include "../input/camera_1000hz.h"
-#include "../retained/local_live_pose.h"
+#include "../core/local_live_pose_iface.h"
 
 #include <algorithm>
 #include <atomic>
@@ -39,16 +40,7 @@ void MergeBoundSpheresSk(float dst[4], const float src[4])
 	dst[3]  = newR;
 }
 
-bool SphereInFrustumSk(const float s[4], const float planes[6][4])
-{
-	if (s[3] <= 0.0f) return true;
-	const float r = s[3] + 0.5f;
-	for (int i = 0; i < 6; ++i) {
-		if (planes[i][0] * s[0] + planes[i][1] * s[1] + planes[i][2] * s[2] + planes[i][3] < -r)
-			return false;
-	}
-	return true;
-}
+// Local skinned frustum uses shared SSE2 RetainedFrustum::ContainsOrUnbounded.
 
 } // namespace
 
@@ -312,7 +304,7 @@ void RetainedGpuRenderer::DrawSkinnedRuns(const RetainedFrameEnv &env, const std
 	bool hasLiveLocalPed = false;
 	if (anyLocalPedRun && m_curHasLiveView &&
 	    m_localPedBoneBuf && m_localPedBoneSrv && m_localPedDrawBuf && m_localPedDrawSrv &&
-	    mc::retained::HasLocalLivePose()) {
+	    mc::retained::HasLocalLivePoseForFrame(m_curFrameSeq)) {
 		if (m_recordingReplayCl) {
 			// ReplayCL recording: never Map() dynamic buffers on deferred context; UpdateReplayClFrameCbs uploads on immCtx!
 			hasLiveLocalPed = true;
@@ -344,13 +336,14 @@ void RetainedGpuRenderer::DrawSkinnedRuns(const RetainedFrameEnv &env, const std
 	bool curIsSingle = false;
 	float bf[4] = {};
 
+	const RetainedFrustum frustum(cb.frustumPlanes);
 	for (const SkinnedInstRun &r : runs) {
 		if (r.indexCount == 0 || r.instanceCount == 0) {
 			if (m_traceSkin) m_skinTrace.rejected += r.instanceCount;
 			continue;
 		}
 		const bool useLocalLive = hasLiveLocalPed && (r.isLocalPed != 0u);
-		if (!useLocalLive && !SphereInFrustumSk(r.boundSphere, cb.frustumPlanes)) {
+		if (!useLocalLive && !frustum.ContainsOrUnbounded(r.boundSphere)) {
 			if (m_traceSkin) m_skinTrace.culled += r.instanceCount;
 			continue;
 		}
@@ -366,9 +359,12 @@ void RetainedGpuRenderer::DrawSkinnedRuns(const RetainedFrameEnv &env, const std
 			curCull = r.cullMode;
 			m_ctx->RSSetState((curCull == 1u) ? m_rsCullNone : ((curCull == 2u) ? m_rsCullCw : m_rsCullCcw));
 		}
-		const bool earlyZ = (r.hasAlphaTest == 0u && r.alphaBlend == 0u && r.zWrite != 0u);
+		const bool earlyZ  = (r.hasAlphaTest == 0u && r.alphaBlend == 0u && r.zWrite != 0u);
+		const bool msaaCut = m_rtIsMsaa && !earlyZ && (r.zWrite != 0u);
 		if (r.bucketId != TexArrayHandle::kInvalidBucket) {
-			ID3D11PixelShader *wantPs = (earlyZ && m_shaders.psArrayOpaque) ? m_shaders.psArrayOpaque : m_shaders.psArray;
+			ID3D11PixelShader *wantPs = (earlyZ && m_shaders.psArrayOpaque)
+				? m_shaders.psArrayOpaque
+				: ((msaaCut && m_shaders.psArrayMsaa) ? m_shaders.psArrayMsaa : m_shaders.psArray);
 			if (curPs != wantPs) {
 				curPs = wantPs;
 				m_ctx->PSSetShader(curPs, nullptr, 0);
@@ -380,7 +376,9 @@ void RetainedGpuRenderer::DrawSkinnedRuns(const RetainedFrameEnv &env, const std
 				m_ctx->PSSetShaderResources(2, 1, &srv);
 			}
 		} else {
-			ID3D11PixelShader *wantPs = (earlyZ && m_shaders.psSingleOpaque) ? m_shaders.psSingleOpaque : m_shaders.psSingle;
+			ID3D11PixelShader *wantPs = (earlyZ && m_shaders.psSingleOpaque)
+				? m_shaders.psSingleOpaque
+				: ((msaaCut && m_shaders.psSingleMsaa) ? m_shaders.psSingleMsaa : m_shaders.psSingle);
 			if (curPs != wantPs) {
 				curPs = wantPs;
 				m_ctx->PSSetShader(curPs, nullptr, 0);
@@ -667,13 +665,24 @@ void RetainedGpuRenderer::DrawIm3DRuns(const RetainedFrameEnv &env, const Compil
 	const uint32_t nRuns = static_cast<uint32_t>(batch.runs.size());
 	for (uint32_t i = 0; i < nRuns; ++i) {
 		const Im3DMergedRun &r = batch.runs[i];
-		ID3D11PixelShader *wantPs = ((r.flags & 8u) == 0u && m_shaders.psIm3DOpaque)
+		const bool zWriteOff = (r.ds == m_dsReadOnly || r.ds == m_dsOff);
+		// With ZWrite=0 and SrcAlpha/InvSrcAlpha or SrcAlpha/One blending, alpha==0 is already a no-op.
+		// Using psIm3DOpaque ([earlydepthstencil], no discard) is bit-identical while keeping hardware
+		// Early-Z active for heavy particle/steam overdraw (GitHub #190).
+		const bool redundantAlphaTest = (r.flags & 8u) != 0u && r.alphaRef <= 0.0f && zWriteOff &&
+			(r.bs == m_bsAlpha || r.bs == m_bsAdditive);
+		ID3D11PixelShader *wantPs = (((r.flags & 8u) == 0u || redundantAlphaTest) && m_shaders.psIm3DOpaque)
 			? m_shaders.psIm3DOpaque : m_shaders.psIm3D;
 		if (wantPs != curPs) { curPs = wantPs; m_ctx->PSSetShader(curPs, nullptr, 0); }
 		if (r.bs != curBs) { curBs = r.bs; m_ctx->OMSetBlendState(curBs, bf, 0xFFFFFFFFu); }
 		if (r.ds != curDs) { curDs = r.ds; m_ctx->OMSetDepthStencilState(curDs, 0); }
 		if (r.rs != curRs) { curRs = r.rs; m_ctx->RSSetState(curRs); }
-		ID3D11SamplerState *wantSmp = ((r.flags & 32u) && m_smpClamp) ? m_smpClamp : worldSmp;
+		// Camera-facing alpha/additive billboards (particles, steam, smoke, splashes: ZWrite=0, non-shadow)
+		// gain nothing from 16x anisotropic filtering, which multiplies TMU cost on heavy overdraw (#190).
+		const bool isParticleBillboard = zWriteOff && (r.flags & 128u) == 0u &&
+			(r.bs == m_bsAlpha || r.bs == m_bsAdditive || r.bs == m_bsAddOne);
+		ID3D11SamplerState *wantSmp = ((r.flags & 32u) && m_smpClamp) ? m_smpClamp
+			: ((isParticleBillboard && m_smpTrilinear) ? m_smpTrilinear : worldSmp);
 		if (wantSmp != curSmp) { curSmp = wantSmp; m_ctx->PSSetSamplers(0, 1, &curSmp); }
 		if ((r.flags & 1u) && r.srv != curSrv) {
 			curSrv = r.srv;

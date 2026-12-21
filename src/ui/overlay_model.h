@@ -13,7 +13,6 @@ enum class ControlKind : uint8_t {
 	Toggle = 0,
 	SliderInt,
 	Segment3,
-	Segment2,
 	Keybind,
 	CommandName,
 	ActionReset,
@@ -56,7 +55,7 @@ struct RowLayout {
 	UiRect trackRect{};    // slider track (SliderInt)
 	UiRect trackHitRect{}; // generous vertical hit rect for slider dragging
 	UiRect inputRect{};    // editable value box
-	UiRect segGroupRect{}; // segmented bar outer rect (Segment2 / Segment3)
+	UiRect segGroupRect{}; // segmented bar outer rect (Segment3)
 	UiRect segRect[3]{};   // individual segment hit rects
 	UiRect actionRect{};   // full-width action button (ActionReset)
 	float  labelX   = 0.0f;
@@ -70,7 +69,6 @@ struct DrawerLayout {
 	float     padX       = 22.0f;
 	UiRect    panelRect{};
 	UiRect    headerRect{};
-	UiRect    footerRect{};
 	float     socialSecY = 0.0f;
 	UiRect    socialRect[4]{}; // 0=Telegram, 1=YouTube, 2=TikTok, 3=Discord
 	RowLayout rows[kSettingCount]{};
@@ -79,7 +77,6 @@ struct DrawerLayout {
 struct DrawerRenderState {
 	bool      menuOpen            = false;
 	bool      hudVisible          = true;
-	bool      debugHud            = false;
 	float     mouseX              = 0.0f;
 	float     mouseY              = 0.0f;
 	int32_t   hoverRow            = -1;
@@ -92,6 +89,7 @@ struct DrawerRenderState {
 	bool      editSelectAll       = false;
 	bool      bindingKey          = false;
 	char      editBuf[32]         = {};
+	char      hudToggleKeyName[16] = "F12";
 	char      chatCommandName[32] = "mc";
 	SampCommandEditResult chatCommandResult = SampCommandEditResult::Applied;
 	int32_t   editLen             = 0;
@@ -115,9 +113,6 @@ struct SettingDescriptor {
 	const char *tipBodyRu;
 	const char *tipBodyEn;
 	const char *tipBodyZh;
-	const char *tipHintRu;
-	const char *tipHintEn;
-	const char *tipHintZh;
 	uint32_t    minNonZero;
 	uint32_t    maxVal;
 	uint32_t    wheelStep;

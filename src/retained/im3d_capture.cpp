@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "im3d_capture.h"
+#include "rw_quat_math.h"
 #include "../core/debug_activity.h"
 #include "capture_policy.h"
 #include "im3d_shadow_motion.h"
@@ -80,7 +81,8 @@ VehHeadReflSglFn  g_origVehHeadReflSgl  = nullptr;
 VehHeadReflTwinFn g_origVehHeadReflTwin = nullptr;
 StoreShadowVehFn  g_origStoreShadowVeh  = nullptr;
 RenderStoredShdFn g_origRenderStoredShd = nullptr;
-CalcScreenCoorsFn g_origCoronaCalcCoors = nullptr;
+CalcScreenCoorsFn g_origCoronaCalcRawCoors = nullptr;
+CalcScreenCoorsFn g_origCoronaCalcCoors    = nullptr;
 DrawCoronaSprFn   g_origCoronaDrawSpr   = nullptr;
 RadarDrawFn       g_origRadarDrawMap    = nullptr;
 RadarDrawFn       g_origRadarDrawBlips  = nullptr;
@@ -217,7 +219,7 @@ uint32_t ResolveCoronaMotionIdSeh(const rw::RwV3d &worldPos)
 
 uint8_t __cdecl hkCoronaCalcRawCoors(const rw::RwV3d *inPos, rw::RwV3d *outPos, float *outW, float *outH, uint8_t checkFar, uint8_t checkNear)
 {
-	const uint8_t ok = g_origCoronaCalcCoors(inPos, outPos, outW, outH, checkFar, checkNear);
+	const uint8_t ok = (g_origCoronaCalcRawCoors ? g_origCoronaCalcRawCoors : g_origCoronaCalcCoors)(inPos, outPos, outW, outH, checkFar, checkNear);
 	if (ok && inPos && outPos && outPos->z > 0.05f) { g_corRawWorldPos = *inPos; g_corRawScreenZ = outPos->z; g_corRawValid = true; }
 	else g_corRawValid = false;
 	return ok;
@@ -233,20 +235,6 @@ uint8_t __cdecl hkCoronaCalcScreenCoors(const rw::RwV3d *inPos, rw::RwV3d *outPo
 }
 
 mc::gfx::D11Texture9 *ExtractStage0RwTexture();
-
-uint16_t FloatToHalfIm3D(float f)
-{
-	uint32_t x = 0; memcpy(&x, &f, 4);
-	const uint32_t sign = (x >> 16u) & 0x8000u;
-	int32_t  exp  = static_cast<int32_t>((x >> 23u) & 0xFFu) - 127;
-	uint32_t mant = x & 0x007FFFFFu;
-	if (exp == 128 && mant != 0u) return 0u;
-	if (exp < -14) return static_cast<uint16_t>(sign);
-	mant += 0x00001000u;
-	if (mant & 0x00800000u) { mant = 0u; ++exp; }
-	if (exp > 15) return static_cast<uint16_t>(sign | 0x7BFFu);
-	return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp + 15) << 10u) | (mant >> 13u));
-}
 
 void __cdecl hkCoronaDrawSprite(float sx, float sy, float sz, float halfW, float halfH,
                                 uint8_t r, uint8_t g, uint8_t b, int16_t intensity, float rhw, float angle, uint8_t a)
@@ -310,7 +298,7 @@ void __cdecl hkCoronaDrawSprite(float sx, float sy, float sz, float halfW, float
 	for (int k = 0; k < 4; ++k) {
 		const float rx = (uv[k][0] * 2.0f - 1.0f) * worldRx, ry = (uv[k][1] * 2.0f - 1.0f) * worldRy;
 		const float dx = rx * ca + ry * sa, dy = -rx * sa + ry * ca;
-		const uint32_t pk = static_cast<uint32_t>(FloatToHalfIm3D(dx)) | (static_cast<uint32_t>(FloatToHalfIm3D(dy)) << 16u);
+		const uint32_t pk = static_cast<uint32_t>(FloatToHalf(dx)) | (static_cast<uint32_t>(FloatToHalf(dy)) << 16u);
 		mc::gfx::WorldIm3DVertex v{};
 		v.posW[0] = usePos.x; v.posW[1] = usePos.y; v.posW[2] = usePos.z;
 		v.bgra = bgra; v.u = uv[k][0]; v.v = uv[k][1]; memcpy(&v.zBias, &pk, 4); v.motionId = mid;
@@ -550,12 +538,6 @@ int32_t __cdecl hkRwIm3DRenderIndexedPrimitive(uint32_t primType, uint16_t *indi
 	}
 
 	const uint32_t idxStart = static_cast<uint32_t>(g_indices.size());
-	if (g_inRenderStoredShadows && primType == kRwPrimTriList && HasActiveShadowMotionBoxes() && g_curNumVerts <= 4096u) {
-		static std::vector<uint16_t> s_seqIdx;
-		s_seqIdx.resize(g_curNumVerts);
-		for (uint32_t i = 0; i < g_curNumVerts; ++i) s_seqIdx[i] = static_cast<uint16_t>(i);
-		ApplyStoredShadowMotionToMesh(g_verts.data() + g_curBaseVert, g_curNumVerts, s_seqIdx.data(), g_curNumVerts);
-	}
 	if (primType == kRwPrimTriList) {
 		if (g_inRenderStoredShadows && g_activeIm3DMotionId == 0u && HasActiveShadowMotionBoxes()) {
 			ApplyStoredShadowMotionToMesh(g_verts.data() + g_curBaseVert, g_curNumVerts, indices, n);
@@ -818,16 +800,26 @@ bool InstallIm3DCapture(mc::gfx::ProxyD3D11Device9 *dev)
 		if (SafeReadBytes(reinterpret_cast<const void *>(gta::kCoronasCallCalcCoors), bCalc, 5) && bCalc[0] == 0xE8u &&
 		    SafeReadBytes(reinterpret_cast<const void *>(gta::kCoronasCallDrawSprite), bDraw, 5) && bDraw[0] == 0xE8u) {
 			int32_t relC = 0, relD = 0; memcpy(&relC, bCalc + 1, 4); memcpy(&relD, bDraw + 1, 4);
-			g_origCoronaCalcCoors = reinterpret_cast<CalcScreenCoorsFn>(static_cast<intptr_t>(gta::kCoronasCallCalcCoors + 5u) + relC);
-			g_origCoronaDrawSpr   = reinterpret_cast<DrawCoronaSprFn>(static_cast<intptr_t>(gta::kCoronasCallDrawSprite + 5u) + relD);
-			auto patchE8 = [](uintptr_t site, void *fn) {
-				uint8_t p[5] = { 0xE8u }; const int32_t r = static_cast<int32_t>(reinterpret_cast<intptr_t>(fn) - static_cast<intptr_t>(site + 5u));
-				memcpy(p + 1, &r, 4); return PatchBytes(site, nullptr, p, 5);
-			};
-			if (SafeReadBytes(reinterpret_cast<const void *>(gta::kCoronasCallCalcRawCoors), bRaw, 5) && bRaw[0] == 0xE8u)
-				patchE8(gta::kCoronasCallCalcRawCoors, reinterpret_cast<void *>(&hkCoronaCalcRawCoors));
-			okCor = patchE8(gta::kCoronasCallCalcCoors, reinterpret_cast<void *>(&hkCoronaCalcScreenCoors)) &&
-			        patchE8(gta::kCoronasCallDrawSprite, reinterpret_cast<void *>(&hkCoronaDrawSprite));
+			const uintptr_t tgtC = static_cast<uintptr_t>(static_cast<intptr_t>(gta::kCoronasCallCalcCoors + 5u) + relC);
+			const uintptr_t tgtD = static_cast<uintptr_t>(static_cast<intptr_t>(gta::kCoronasCallDrawSprite + 5u) + relD);
+			if (IsExecutableCodeAddr(tgtC) && IsExecutableCodeAddr(tgtD)) {
+				g_origCoronaCalcCoors = reinterpret_cast<CalcScreenCoorsFn>(tgtC);
+				g_origCoronaDrawSpr   = reinterpret_cast<DrawCoronaSprFn>(tgtD);
+				auto patchE8 = [](uintptr_t site, const uint8_t expect[5], void *fn) {
+					uint8_t p[5] = { 0xE8u }; const int32_t r = static_cast<int32_t>(reinterpret_cast<intptr_t>(fn) - static_cast<intptr_t>(site + 5u));
+					memcpy(p + 1, &r, 4); return PatchBytes(site, expect, p, 5);
+				};
+				if (SafeReadBytes(reinterpret_cast<const void *>(gta::kCoronasCallCalcRawCoors), bRaw, 5) && bRaw[0] == 0xE8u) {
+					int32_t relR = 0; memcpy(&relR, bRaw + 1, 4);
+					const uintptr_t tgtR = static_cast<uintptr_t>(static_cast<intptr_t>(gta::kCoronasCallCalcRawCoors + 5u) + relR);
+					if (IsExecutableCodeAddr(tgtR)) {
+						g_origCoronaCalcRawCoors = reinterpret_cast<CalcScreenCoorsFn>(tgtR);
+						patchE8(gta::kCoronasCallCalcRawCoors, bRaw, reinterpret_cast<void *>(&hkCoronaCalcRawCoors));
+					}
+				}
+				okCor = patchE8(gta::kCoronasCallCalcCoors, bCalc, reinterpret_cast<void *>(&hkCoronaCalcScreenCoors)) &&
+				        patchE8(gta::kCoronasCallDrawSprite, bDraw, reinterpret_cast<void *>(&hkCoronaDrawSprite));
+			}
 		}
 	}
 	LogInfo("Im3DCapture: installed (Transform=%d Idx=%d Prim=%d Line=%d Tri=%d End=%d skygrad=%d beam=%d refl=%d/%d shd=%d/%d cor=%d rad=%d/%d hud=%d)",

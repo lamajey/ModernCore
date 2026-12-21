@@ -44,6 +44,30 @@ int main()
 		puts("FAIL clipped destination copy reported success");
 		++failures;
 	}
+
+	// Regression: TryTrimCpuBufIfTransient must NEVER free m_cpuBuf while LockRect holds pBits (UAF guard).
+	{
+		D3DSURFACE_DESC sd{};
+		sd.Width = 64; sd.Height = 64;
+		sd.Format = D3DFMT_A8R8G8B8;
+		sd.Pool = D3DPOOL_SYSTEMMEM;
+		D11Surface9 surf(dev, nullptr, nullptr, nullptr, nullptr, nullptr, 0, sd, false);
+		D3DLOCKED_RECT lr{};
+		if (FAILED(surf.LockRect(&lr, nullptr, 0)) || !lr.pBits) {
+			puts("FAIL LockRect on sysmem surface");
+			++failures;
+		} else {
+			if (surf.TryTrimCpuBufIfTransient(true) || surf.CpuBuf().empty() || surf.CpuBuf().data() != lr.pBits) {
+				puts("FAIL TryTrimCpuBufIfTransient freed locked CPU buffer (UAF)");
+				++failures;
+			}
+			surf.UnlockRect();
+			if (!surf.TryTrimCpuBufIfTransient(true) || !surf.CpuBuf().empty()) {
+				puts("FAIL TryTrimCpuBufIfTransient did not trim after UnlockRect");
+				++failures;
+			}
+		}
+	}
 	dev->Release();
 	printf("surface_copy failures=%d\n",failures);
 	return failures != 0;

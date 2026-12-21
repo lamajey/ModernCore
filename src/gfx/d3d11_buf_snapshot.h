@@ -62,7 +62,8 @@ struct DynPrimSpan {
 	uint32_t tileMask   = 0xFFFFFFFFu;
 	uint32_t tagBaseIdx = UINT32_MAX;
 	uint16_t primType   = 4u; // D3DPT_TRIANGLELIST
-	uint16_t primCount  = 0u; // non-zero only for uncoalesced TRIANGLEFAN/general draws
+	uint16_t pad0       = 0u;
+	uint32_t primCount  = 0u; // non-zero only for uncoalesced TRIANGLEFAN/general draws
 };
 
 struct DynIdxSpan {

@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "log.h"
-#include "stall_progress.h"
 #include "config.h"
 #include "issue_reporter.h"
 #include "patch.h"
+#include "stall_progress.h"
 
 #include <atomic>
 #include <stdarg.h>
@@ -42,9 +42,9 @@ const char *EventName(LifecycleEvent ev)
 	case LifecycleEvent::AltTabOut:    return "AltTabOut";
 	case LifecycleEvent::AltTabIn:     return "AltTabIn";
 	case LifecycleEvent::Resize:       return "Resize";
+	case LifecycleEvent::TdrDetected:  return "TdrDetected";
 	case LifecycleEvent::TdrRecovered: return "TdrRecovered";
 	case LifecycleEvent::Degrade:      return "Degrade";
-	case LifecycleEvent::HookFault:    return "HookFault";
 	case LifecycleEvent::VaTrim:       return "VaTrim";
 	case LifecycleEvent::F8Readback:   return "F8Readback";
 	case LifecycleEvent::Shutdown:     return "Shutdown";
@@ -79,23 +79,6 @@ void WriteLine(const char *level, const char *fmt, va_list args)
 	ReleaseSRWLockExclusive(&g_logLock);
 }
 
-void AppendModForAddr(char *buf, size_t cap, uintptr_t addr)
-{
-	HMODULE hm = nullptr;
-	if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-	                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-	                        reinterpret_cast<LPCSTR>(addr), &hm) || !hm) {
-		_snprintf_s(buf, cap, _TRUNCATE, "0x%08X (?)", static_cast<unsigned>(addr));
-		return;
-	}
-	char mod[MAX_PATH] = {};
-	GetModuleFileNameA(hm, mod, MAX_PATH);
-	const char *base = strrchr(mod, '\\');
-	base = base ? base + 1 : mod;
-	_snprintf_s(buf, cap, _TRUNCATE, "0x%08X (%s+0x%X)",
-	            static_cast<unsigned>(addr), base,
-	            static_cast<unsigned>(addr - reinterpret_cast<uintptr_t>(hm)));
-}
 
 bool IsReadableMem(uintptr_t addr, size_t bytes)
 {
@@ -275,8 +258,12 @@ void RecordUnhandledCrash(EXCEPTION_POINTERS *ep)
 	if (buffer.written.exchange(true, std::memory_order_relaxed))
 		return;
 
-	HANDLE hf = CreateFileA(CrashLogPath(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-	                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	const wchar_t *logW = LogPathW();
+	HANDLE hf = (logW && logW[0] != L'\0')
+		? CreateFileW(logW, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+		              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)
+		: CreateFileA(CrashLogPath(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+		              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (hf != INVALID_HANDLE_VALUE) {
 		SetFilePointer(hf, 0, nullptr, FILE_END);
 		const CONTEXT &c = *ep->ContextRecord;
@@ -338,12 +325,18 @@ LONG WINAPI FallbackTopLevelFilter(EXCEPTION_POINTERS *ep)
 
 // Lightweight background Hang Watchdog: detects SimThread freeze/deadlock (>= 8s without Present)
 // and captures both SimThread + RenderThread stack traces automatically.
+struct HangWatchdogCtx {
+	HANDLE  stopEv    = nullptr;
+	HANDLE  simThread = nullptr;
+	HANDLE  renThread = nullptr;
+	HWND    hwnd      = nullptr;
+	HMODULE selfMod   = nullptr;
+};
+
 std::atomic<uint64_t> g_simBeatMs{ 0 };
-std::atomic<bool>     g_wdStop{ false };
-HANDLE                g_wdThread     = nullptr;
-HANDLE                g_wdSimThread  = nullptr;
-HANDLE                g_wdRenThread  = nullptr;
-HWND                  g_wdHwnd       = nullptr;
+SRWLOCK               g_wdLock    = SRWLOCK_INIT;
+HANDLE                g_wdThread  = nullptr;
+HANDLE                g_wdStopEv  = nullptr;
 
 bool CaptureThreadContextSafe(HANDLE hThread, CONTEXT &outCtx)
 {
@@ -357,26 +350,28 @@ bool CaptureThreadContextSafe(HANDLE hThread, CONTEXT &outCtx)
 	return ok;
 }
 
-DWORD WINAPI HangWatchdogProc(LPVOID)
+DWORD WINAPI HangWatchdogProc(LPVOID param)
 {
+	auto *ctx = static_cast<HangWatchdogCtx *>(param);
+	if (!ctx) return 0;
 	HangWatchdogWindow window;
 
-	while (!g_wdStop.load(std::memory_order_acquire)) {
-		Sleep(2000);
-		if (g_wdStop.load(std::memory_order_acquire))
+	for (;;) {
+		const DWORD wr = WaitForSingleObject(ctx->stopEv, 2000);
+		if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED)
 			break;
 
 		const uint64_t beat = g_simBeatMs.load(std::memory_order_acquire);
 		const uint64_t now = GetTickCount64();
-		const uint64_t stallMs = window.Observe(now, beat, g_wdHwnd && IsIconic(g_wdHwnd));
+		const uint64_t stallMs = window.Observe(now, beat, ctx->hwnd && IsIconic(ctx->hwnd));
 		if (!stallMs) continue;
-		const bool foreground = g_wdHwnd && GetForegroundWindow() == g_wdHwnd;
+		const bool foreground = ctx->hwnd && GetForegroundWindow() == ctx->hwnd;
 		const auto progress = g_stallProgress.Sample(static_cast<uint32_t>(now));
 
 		CONTEXT simCtx{};
 		CONTEXT renCtx{};
-		const bool gotSim = CaptureThreadContextSafe(g_wdSimThread, simCtx);
-		const bool gotRen = CaptureThreadContextSafe(g_wdRenThread, renCtx);
+		const bool gotSim = CaptureThreadContextSafe(ctx->simThread, simCtx);
+		const bool gotRen = CaptureThreadContextSafe(ctx->renThread, renCtx);
 
 		char simLoc[320] = "unknown";
 		char renLoc[320] = "unknown";
@@ -389,8 +384,12 @@ DWORD WINAPI HangWatchdogProc(LPVOID)
 		            static_cast<double>(stallMs) * 0.001, simLoc, renLoc);
 		LogWarn("%s", summary);
 
-		HANDLE hf = CreateFileA(CrashLogPath(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-		                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		const wchar_t *logW = LogPathW();
+		HANDLE hf = (logW && logW[0] != L'\0')
+			? CreateFileW(logW, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+			              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)
+			: CreateFileA(CrashLogPath(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+			              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (hf != INVALID_HANDLE_VALUE) {
 			SetFilePointer(hf, 0, nullptr, FILE_END);
 			char hdr[768];
@@ -419,10 +418,35 @@ DWORD WINAPI HangWatchdogProc(LPVOID)
 		}
 		IssueReportNotifyCrashImmediate(summary);
 	}
+	HMODULE selfMod = ctx->selfMod;
+	if (ctx->simThread) CloseHandle(ctx->simThread);
+	if (ctx->renThread) CloseHandle(ctx->renThread);
+	if (ctx->stopEv)    CloseHandle(ctx->stopEv);
+	delete ctx;
+	if (selfMod) FreeLibraryAndExitThread(selfMod, 0);
 	return 0;
 }
 
 } // namespace
+
+// Named here so other translation units can say which module owns an address (log.h).
+void AppendModForAddr(char *buf, size_t cap, uintptr_t addr)
+{
+	HMODULE hm = nullptr;
+	if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+	                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                        reinterpret_cast<LPCSTR>(addr), &hm) || !hm) {
+		_snprintf_s(buf, cap, _TRUNCATE, "0x%08X (?)", static_cast<unsigned>(addr));
+		return;
+	}
+	char mod[MAX_PATH] = {};
+	GetModuleFileNameA(hm, mod, MAX_PATH);
+	const char *base = strrchr(mod, '\\');
+	base = base ? base + 1 : mod;
+	_snprintf_s(buf, cap, _TRUNCATE, "0x%08X (%s+0x%X)",
+	            static_cast<unsigned>(addr), base,
+	            static_cast<unsigned>(addr - reinterpret_cast<uintptr_t>(hm)));
+}
 
 void LogInit()
 {
@@ -432,10 +456,20 @@ void LogInit()
 		return;
 	AcquireSRWLockExclusive(&g_logLock);
 	// Preserve previous session's log (including any appended crash trace) in %TEMP% before truncating.
-	if (GetFileAttributesA(LogPath()) != INVALID_FILE_ATTRIBUTES && PrevLogPath()[0] != '\0')
-		CopyFileA(LogPath(), PrevLogPath(), FALSE);
-	g_logFile = CreateFileA(LogPath(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-	                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	// Prefer UTF-16 W-API paths when initialized so Cyrillic/Unicode paths work on any Windows locale (#20).
+	const wchar_t *logW  = LogPathW();
+	const wchar_t *prevW = PrevLogPathW();
+	if (logW && logW[0] != L'\0') {
+		if (GetFileAttributesW(logW) != INVALID_FILE_ATTRIBUTES && prevW && prevW[0] != L'\0')
+			CopyFileW(logW, prevW, FALSE);
+		g_logFile = CreateFileW(logW, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+		                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	} else {
+		if (GetFileAttributesA(LogPath()) != INVALID_FILE_ATTRIBUTES && PrevLogPath()[0] != '\0')
+			CopyFileA(LogPath(), PrevLogPath(), FALSE);
+		g_logFile = CreateFileA(LogPath(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+		                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	}
 	if (g_logFile != INVALID_HANDLE_VALUE) {
 		static const char kBanner[] =
 			"========================================================================\r\n"
@@ -473,7 +507,9 @@ void LogDiagnosticProcessExit() noexcept
 
 void LogShutdown()
 {
-	AcquireSRWLockExclusive(&g_logLock);
+	// Non-blocking in case DLL_PROCESS_DETACH runs under loader lock while another thread held g_logLock.
+	if (!TryAcquireSRWLockExclusive(&g_logLock))
+		return;
 	if (g_logFile != INVALID_HANDLE_VALUE) {
 		CloseHandle(g_logFile);
 		g_logFile = INVALID_HANDLE_VALUE;
@@ -553,21 +589,46 @@ void SehProbeLeave() noexcept { if (g_sehProbeDepth > 0u) --g_sehProbeDepth; }
 
 void HangWatchdogStart(void *hwnd, void *renderThread)
 {
-	if (g_wdThread)
+	AcquireSRWLockExclusive(&g_wdLock);
+	if (g_wdThread) {
+		ReleaseSRWLockExclusive(&g_wdLock);
 		return;
-	g_stallProgress.Reset();
-	g_wdHwnd = static_cast<HWND>(hwnd);
+	}
+	HANDLE stopEvHost = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	HANDLE stopEvWorker = nullptr;
+	if (!stopEvHost || !DuplicateHandle(GetCurrentProcess(), stopEvHost, GetCurrentProcess(),
+	                                    &stopEvWorker, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+		if (stopEvHost) CloseHandle(stopEvHost);
+		ReleaseSRWLockExclusive(&g_wdLock);
+		return;
+	}
+	auto *ctx = new HangWatchdogCtx{};
+	ctx->stopEv = stopEvWorker;
+	ctx->hwnd   = static_cast<HWND>(hwnd);
 	DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
-	                &g_wdSimThread, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
+	                &ctx->simThread, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
 	if (renderThread) {
 		DuplicateHandle(GetCurrentProcess(), static_cast<HANDLE>(renderThread), GetCurrentProcess(),
-		                &g_wdRenThread, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
+		                &ctx->renThread, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
 	}
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+	                   reinterpret_cast<LPCWSTR>(&HangWatchdogProc), &ctx->selfMod);
+	g_stallProgress.Reset();
 	g_simBeatMs.store(GetTickCount64(), std::memory_order_release);
-	g_wdStop.store(false, std::memory_order_release);
-	g_wdThread = CreateThread(nullptr, 0, HangWatchdogProc, nullptr, 0, nullptr);
-	if (g_wdThread)
-		SetThreadPriority(g_wdThread, THREAD_PRIORITY_BELOW_NORMAL);
+	HANDLE th = CreateThread(nullptr, 0, HangWatchdogProc, ctx, 0, nullptr);
+	if (th) {
+		SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL);
+		g_wdThread = th;
+		g_wdStopEv = stopEvHost;
+	} else {
+		if (ctx->selfMod) FreeLibrary(ctx->selfMod);
+		if (ctx->simThread) CloseHandle(ctx->simThread);
+		if (ctx->renThread) CloseHandle(ctx->renThread);
+		if (ctx->stopEv) CloseHandle(ctx->stopEv);
+		delete ctx;
+		CloseHandle(stopEvHost);
+	}
+	ReleaseSRWLockExclusive(&g_wdLock);
 }
 
 void HangWatchdogBeat()
@@ -578,15 +639,21 @@ void HangWatchdogBeat()
 
 void HangWatchdogStop()
 {
-	g_wdStop.store(true, std::memory_order_release);
-	if (g_wdThread) {
-		WaitForSingleObject(g_wdThread, 2500);
-		CloseHandle(g_wdThread);
-		g_wdThread = nullptr;
+	HANDLE th = nullptr;
+	HANDLE ev = nullptr;
+	AcquireSRWLockExclusive(&g_wdLock);
+	th = g_wdThread; g_wdThread = nullptr;
+	ev = g_wdStopEv; g_wdStopEv = nullptr;
+	ReleaseSRWLockExclusive(&g_wdLock);
+
+	if (ev) {
+		SetEvent(ev);
+		CloseHandle(ev);
 	}
-	if (g_wdSimThread) { CloseHandle(g_wdSimThread); g_wdSimThread = nullptr; }
-	if (g_wdRenThread) { CloseHandle(g_wdRenThread); g_wdRenThread = nullptr; }
-	g_wdHwnd = nullptr;
+	if (th) {
+		WaitForSingleObject(th, 2500);
+		CloseHandle(th);
+	}
 	g_simBeatMs.store(0, std::memory_order_release);
 }
 

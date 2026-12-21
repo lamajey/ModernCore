@@ -9,7 +9,6 @@
 #include "../core/patch.h"
 #include "../core/rw_types.h"
 #include "../core/sentinel.h"
-#include "../retained/leaf_capture.h"
 
 #include <algorithm>
 #include <atomic>
@@ -71,10 +70,11 @@ IsEntityOccludedFn  g_origIsOccluded     = nullptr;
 EmptyShadowEntry    g_cache[kSets][kWays]{};
 bool                g_shadowInstalled    = false;
 bool                g_occlusionInstalled = false;
-bool                g_dnVertColInstalled = false;
-bool                g_dnVertColRetained  = true;
-bool                g_dnVertColExtMod    = false;
-uint8_t             g_dnHookJmp[5]{};
+bool                       g_dnVertColInstalled = false;
+bool                       g_dnVertColRetained  = true;
+bool                       g_dnVertColExtMod    = false;
+BuildingDnRetainedActiveFn g_dnRetainedActiveFn = nullptr;
+uint8_t                    g_dnHookJmp[5]{};
 
 inline int32_t Rel32(const void *from, const void *to)
 {
@@ -203,7 +203,7 @@ void UpdateAtomicVertCols(rw::RpAtomic *atomic, rw::CDNGeomExtension *ext, float
 	bool needLock = true;
 	if (!geom->repEntry && !atomic->repEntry && !g_dnVertColExtMod &&
 	    g_dnVertColRetained && g_cfg.retainedStatic && SentinelLevel() >= DegradeLevel::kL3CoupledRetained &&
-	    mc::retained::IsBuildingDnRetainedActive() && IsVanillaBuildingDnPipe(atomic->pipeline) &&
+	    (!g_dnRetainedActiveFn || g_dnRetainedActiveFn()) && IsVanillaBuildingDnPipe(atomic->pipeline) &&
 	    (geom->flags & 0x03000000u) == 0u && (geom->flags & rw::kRpGeomPrelit) != 0u && nVerts <= 65535 &&
 	    geom->mesh && geom->mesh->numMeshes > 0 && (geom->mesh->flags & rw::kRpMeshHeaderLinelist) == 0u) {
 		bool hasMatFx = false;
@@ -229,8 +229,18 @@ void UpdateAtomicVertCols(rw::RpAtomic *atomic, rw::CDNGeomExtension *ext, float
 	const uint16_t wDay   = static_cast<uint16_t>(256u - wNight);
 
 	if (!wNight || !wDay) {
-		const auto *src = wNight ? nightCols : dayCols;
-		if (src != dstCols) memcpy(dstCols, src, static_cast<size_t>(nVerts) * sizeof(rw::RwRGBA));
+		if (!wNight) {
+			if (dayCols != dstCols) memcpy(dstCols, dayCols, static_cast<size_t>(nVerts) * sizeof(rw::RwRGBA));
+		} else {
+			// Preserve dayCols.a (matches Retained GPU shaders: only RGB interpolates between day & night, #169).
+			for (int32_t i = 0; i < nVerts; ++i) {
+				const size_t off = static_cast<size_t>(i) * 4u;
+				dstCols[off + 0u] = nightCols[off + 0u];
+				dstCols[off + 1u] = nightCols[off + 1u];
+				dstCols[off + 2u] = nightCols[off + 2u];
+				dstCols[off + 3u] = dayCols[off + 3u];
+			}
+		}
 		if (needLock) unlock(geom);
 		return;
 	}
@@ -244,10 +254,12 @@ void UpdateAtomicVertCols(rw::RpAtomic *atomic, rw::CDNGeomExtension *ext, float
 	} bctx{ nightCols, dayCols, dstCols, wNight, wDay };
 	JobSystem::Instance().ParallelFor(static_cast<uint32_t>(nVerts), 4096u, [](uint32_t begin, uint32_t end, void *p) {
 		const auto &c = *static_cast<const DnBlendCtx *>(p);
-		const __m128i zero   = _mm_setzero_si128();
-		const __m128i vwN    = _mm_set1_epi16(static_cast<short>(c.wNight));
-		const __m128i vwD    = _mm_set1_epi16(static_cast<short>(c.wDay));
-		const __m128i vRound = _mm_set1_epi16(128);
+		const __m128i zero      = _mm_setzero_si128();
+		const __m128i vwN       = _mm_set1_epi16(static_cast<short>(c.wNight));
+		const __m128i vwD       = _mm_set1_epi16(static_cast<short>(c.wDay));
+		const __m128i vRound    = _mm_set1_epi16(128);
+		const __m128i vRgbMask  = _mm_set1_epi32(0x00FFFFFF);
+		const __m128i vAlphaMsk = _mm_set1_epi32(static_cast<int>(0xFF000000u));
 		uint32_t i = begin;
 		for (; i + 4u <= end; i += 4u) {
 			const size_t off = static_cast<size_t>(i) * 4u;
@@ -259,12 +271,15 @@ void UpdateAtomicVertCols(rw::RpAtomic *atomic, rw::CDNGeomExtension *ext, float
 			const __m128i nHi = _mm_unpackhi_epi8(dn16, zero);
 			const __m128i dHi = _mm_unpackhi_epi8(dd16, zero);
 			const __m128i rHi = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(nHi, vwN), _mm_mullo_epi16(dHi, vwD)), vRound), 8);
-			_mm_storeu_si128(reinterpret_cast<__m128i *>(c.dstCols + off), _mm_packus_epi16(rLo, rHi));
+			const __m128i blended = _mm_packus_epi16(rLo, rHi);
+			const __m128i out = _mm_or_si128(_mm_and_si128(blended, vRgbMask), _mm_and_si128(dd16, vAlphaMsk));
+			_mm_storeu_si128(reinterpret_cast<__m128i *>(c.dstCols + off), out);
 		}
 		for (; i < end; ++i) {
 			const size_t off = static_cast<size_t>(i) * 4u;
-			for (size_t ch = 0; ch < 4u; ++ch)
+			for (size_t ch = 0; ch < 3u; ++ch)
 				c.dstCols[off + ch] = static_cast<uint8_t>((c.nightCols[off + ch] * c.wNight + c.dayCols[off + ch] * c.wDay + 128u) >> 8u);
+			c.dstCols[off + 3u] = c.dayCols[off + 3u];
 		}
 	}, &bctx);
 
@@ -355,9 +370,10 @@ void RefreshBuildingDnExternalMod()
 	}
 }
 
-bool InstallBuildingDnVertColOpt(bool retainedGpuActive)
+bool InstallBuildingDnVertColOpt(bool retainedGpuActive, BuildingDnRetainedActiveFn retainedActiveFn)
 {
 	g_dnVertColRetained = retainedGpuActive;
+	g_dnRetainedActiveFn = retainedActiveFn;
 	if (g_dnVertColInstalled) return true;
 	if (!IsGta10US()) return false;
 
@@ -668,38 +684,49 @@ int HookIatRegOpenKeyEx(HMODULE hMod, RegOpenKeyExAFn hkA, RegOpenKeyExAFn *orig
 {
 	if (!hMod) return 0;
 	auto *base = reinterpret_cast<uint8_t *>(hMod);
-	const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-	if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return 0;
-	const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS32 *>(base + dos->e_lfanew);
-	if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
-	const auto &impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-	if (impDir.VirtualAddress == 0u || impDir.Size == 0u) return 0;
+	if (!IsReadableRange(base, sizeof(IMAGE_DOS_HEADER))) return 0;
 	int mask = 0;
-	const auto *imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + impDir.VirtualAddress);
-	for (; imp->Name != 0u; ++imp) {
-		if (!imp->OriginalFirstThunk || !imp->FirstThunk) continue;
-		const auto *origThunk = reinterpret_cast<const IMAGE_THUNK_DATA32 *>(base + imp->OriginalFirstThunk);
-		auto       *iatThunk  = reinterpret_cast<IMAGE_THUNK_DATA32 *>(base + imp->FirstThunk);
-		for (; origThunk->u1.AddressOfData != 0u; ++origThunk, ++iatThunk) {
-			if (IMAGE_SNAP_BY_ORDINAL32(origThunk->u1.Ordinal)) continue;
-			const auto *byName = reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(base + origThunk->u1.AddressOfData);
-			const char *fnName = reinterpret_cast<const char *>(byName->Name);
-			const bool isA = (hkA && origA && !(mask & 1) && strcmp(fnName, "RegOpenKeyExA") == 0);
-			const bool isW = (hkW && origW && !(mask & 2) && strcmp(fnName, "RegOpenKeyExW") == 0);
-			if (!isA && !isW) continue;
-			DWORD oldProt = 0;
-			if (!VirtualProtect(&iatThunk->u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) continue;
-			if (isA) {
-				*origA = reinterpret_cast<RegOpenKeyExAFn>(static_cast<uintptr_t>(iatThunk->u1.Function));
-				iatThunk->u1.Function = static_cast<DWORD>(reinterpret_cast<uintptr_t>(hkA));
-				mask |= 1;
-			} else {
-				*origW = reinterpret_cast<RegOpenKeyExWFn>(static_cast<uintptr_t>(iatThunk->u1.Function));
-				iatThunk->u1.Function = static_cast<DWORD>(reinterpret_cast<uintptr_t>(hkW));
-				mask |= 2;
+	__try {
+		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return 0;
+		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS32 *>(base + dos->e_lfanew);
+		if (!IsReadableRange(nt, sizeof(IMAGE_NT_HEADERS32)) || nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+		const auto &impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		if (impDir.VirtualAddress == 0u || impDir.Size == 0u) return 0;
+		const auto *imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + impDir.VirtualAddress);
+		for (; IsReadableRange(imp, sizeof(IMAGE_IMPORT_DESCRIPTOR)) && imp->Name != 0u; ++imp) {
+			if (!imp->OriginalFirstThunk || !imp->FirstThunk) continue;
+			const auto *origThunk = reinterpret_cast<const IMAGE_THUNK_DATA32 *>(base + imp->OriginalFirstThunk);
+			auto       *iatThunk  = reinterpret_cast<IMAGE_THUNK_DATA32 *>(base + imp->FirstThunk);
+			for (; IsReadableRange(origThunk, sizeof(IMAGE_THUNK_DATA32)) &&
+			       IsReadableRange(iatThunk, sizeof(IMAGE_THUNK_DATA32)) &&
+			       origThunk->u1.AddressOfData != 0u; ++origThunk, ++iatThunk) {
+				if (IMAGE_SNAP_BY_ORDINAL32(origThunk->u1.Ordinal)) continue;
+				const auto *byName = reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(base + origThunk->u1.AddressOfData);
+				if (!IsReadableRange(byName, 16u)) continue;
+				const char *fnName = reinterpret_cast<const char *>(byName->Name);
+				const bool isA = (hkA && origA && !(mask & 1) && strcmp(fnName, "RegOpenKeyExA") == 0);
+				const bool isW = (hkW && origW && !(mask & 2) && strcmp(fnName, "RegOpenKeyExW") == 0);
+				if (!isA && !isW) continue;
+				DWORD oldProt = 0;
+				if (!VirtualProtect(&iatThunk->u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) continue;
+				if (isA) {
+					InterlockedExchangePointer(reinterpret_cast<void *volatile *>(origA),
+					                           reinterpret_cast<void *>(static_cast<uintptr_t>(iatThunk->u1.Function)));
+					InterlockedExchange(reinterpret_cast<volatile LONG *>(&iatThunk->u1.Function),
+					                    static_cast<LONG>(reinterpret_cast<uintptr_t>(hkA)));
+					mask |= 1;
+				} else {
+					InterlockedExchangePointer(reinterpret_cast<void *volatile *>(origW),
+					                           reinterpret_cast<void *>(static_cast<uintptr_t>(iatThunk->u1.Function)));
+					InterlockedExchange(reinterpret_cast<volatile LONG *>(&iatThunk->u1.Function),
+					                    static_cast<LONG>(reinterpret_cast<uintptr_t>(hkW)));
+					mask |= 2;
+				}
+				VirtualProtect(&iatThunk->u1.Function, sizeof(DWORD), oldProt, &oldProt);
 			}
-			VirtualProtect(&iatThunk->u1.Function, sizeof(DWORD), oldProt, &oldProt);
 		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
 	return mask;
 }

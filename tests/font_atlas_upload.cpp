@@ -27,6 +27,7 @@ struct TestTexture {
 
 struct TestDevice {
 	TestTexture texture;
+	bool scissorDisabled = false;
 	void AddRef() {}
 	void Release() {}
 	HRESULT CreateTexture(UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, TestTexture **out, HANDLE *)
@@ -52,7 +53,10 @@ struct TestDevice {
 	void SetStreamSource(UINT, IDirect3DVertexBuffer9 *, UINT, UINT) {}
 	void SetIndices(IDirect3DIndexBuffer9 *) {}
 	void SetFVF(DWORD) {}
-	void SetRenderState(D3DRENDERSTATETYPE, DWORD) {}
+	void SetRenderState(D3DRENDERSTATETYPE rs, DWORD val)
+	{
+		if (rs == D3DRS_SCISSORTESTENABLE && val == FALSE) scissorDisabled = true;
+	}
 	void SetSamplerState(DWORD, D3DSAMPLERSTATETYPE, DWORD) {}
 	void SetTextureStageState(DWORD, D3DTEXTURESTAGESTATETYPE, DWORD) {}
 	void DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE, UINT, UINT, UINT, const void *, D3DFORMAT, const void *, UINT) {}
@@ -75,20 +79,11 @@ void LogInfo(const char *, ...) {}
 bool PatchExportJump5(HMODULE, const char *, void *, void **) { return false; }
 }
 
-namespace mc::retained {
-World2DAnchorCollector::World2DAnchorCollector() = default;
-World2DAnchorCollector &World2DAnchorCollector::Instance()
-{
-	static World2DAnchorCollector collector;
-	return collector;
-}
-void World2DAnchorCollector::RecordCalcScreenAnchor(float, float, float, float, float, float) {}
-}
-
 namespace {
 struct TestFont final : mc::gfx::ID3DXFontRaw {
 	HDC dc = CreateCompatibleDC(nullptr);
 	unsigned fallback = 0;
+	bool faultOnDrawW = false;
 	wchar_t lastText[8]{};
 	~TestFont() { if (dc) DeleteDC(dc); }
 	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **) override { return E_NOINTERFACE; }
@@ -109,6 +104,10 @@ struct TestFont final : mc::gfx::ID3DXFontRaw {
 	INT STDMETHODCALLTYPE DrawTextW(void *, LPCWSTR text, INT count, LPRECT, DWORD, D3DCOLOR) override
 	{
 		++fallback;
+		if (faultOnDrawW) {
+			volatile int *p = nullptr;
+			return *p;
+		}
 		wcsncpy_s(lastText, text, count >= 0 ? (std::min)(static_cast<size_t>(count), size_t{7}) : 7u);
 		return 0;
 	}
@@ -158,5 +157,29 @@ int main()
 	check(wcscmp(real.lastText, legacyWide) == 0, "An invalid UTF-8 tail keeps the entire line in the legacy code page");
 	sampFont.DrawTextA(nullptr, "\xD0\xB8", 2, &rect, DT_RTLREADING, 0);
 	check(wcscmp(real.lastText, L"\u0438") == 0, "A fully valid but ambiguous byte sequence prefers UTF-8");
+
+	// Multi-line text renders on fast-path without falling back to native ID3DXFont / TextShaping.dll.
+	{
+		const unsigned fbBefore = real.fallback;
+		RECT mrc{ 0, 0, 400, 200 };
+		const int h1 = font.DrawTextW(nullptr, L"Line1", -1, &mrc, DT_CALCRECT, 0xFFFFFFFFu);
+		RECT mrc2{ 0, 0, 400, 200 };
+		const int h2 = font.DrawTextW(nullptr, L"Line1\nLine2", -1, &mrc2, DT_CALCRECT, 0xFFFFFFFFu);
+		check(real.fallback == fbBefore && h1 > 0 && h2 == h1 * 2, "multiline text uses fast atlas path");
+		dev.scissorDisabled = false;
+		RECT drc{ 0, 0, 400, 200 };
+		font.DrawTextW(nullptr, L"Line1\nLine2", -1, &drc, DT_NOCLIP, 0xFFFFFFFFu);
+		check(!dev.scissorDisabled, "DrawCachedW must preserve caller D3DRS_SCISSORTESTENABLE");
+	}
+	// SEH containment prevents d3dx9_25.dll OOM NULL-deref crashes from taking down the game.
+	{
+		TestFont crashingReal;
+		crashingReal.faultOnDrawW = true;
+		mc::gfx::ProxyID3DXFont safeFont(&dev, &crashingReal);
+		RECT frc{ 0, 0, 100, 50 };
+		const int r1 = safeFont.DrawTextW(nullptr, L"Test", -1, &frc, DT_RTLREADING, 0xFFFFFFFFu);
+		const int r2 = safeFont.DrawTextW(nullptr, L"Test", -1, &frc, DT_RTLREADING, 0xFFFFFFFFu);
+		check(r1 > 0 && r2 > 0 && crashingReal.fallback == 1, "SEH catches native DrawTextW crash and latches suppression");
+	}
 	return failures != 0;
 }

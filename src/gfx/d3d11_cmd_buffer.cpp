@@ -4,6 +4,7 @@
 #include "../core/debug_diag.h"
 #include "../core/debug_session.h"
 #include "../core/log.h"
+#include "../core/util_inline.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -142,12 +143,7 @@ const char *MapDeclSemantic(BYTE usage)
 	}
 }
 
-uint32_t FloatBitsExec(float f)
-{
-	uint32_t u = 0;
-	memcpy(&u, &f, 4);
-	return u;
-}
+inline uint32_t FloatBitsExec(float f) { return FloatBits(f); }
 
 } // namespace
 
@@ -177,6 +173,37 @@ void FrameCmdBuffer::FreeTail()
 	m_tail->Trim(0);
 	free(m_tail);
 	m_tail = nullptr;
+}
+
+size_t FrameCmdBuffer::ReleaseIdleMemory(bool slotFree)
+{
+	const size_t tailReserved = m_tail ? m_tail->reserved : 0u;
+	const auto plan = mc::gfx::PlanSlotTrim(slotFree, m_arenaBytes, m_cmdBytes, m_arenaCap, m_cmdCap, tailReserved);
+	if (!plan.Any()) return 0u;
+
+	size_t released = 0u;
+	if (plan.freeTail) {
+		// The extra blocks exist only because the frame did not fit in one contiguous arena.
+		FreeTail();
+		m_tailStart = SIZE_MAX;
+		released += tailReserved;
+	}
+	if (plan.shrinkArena) {
+		if (auto *p = static_cast<uint8_t *>(realloc(m_arena, plan.arenaFloor))) {
+			m_arena = p;
+			released += m_arenaCap - plan.arenaFloor;
+			m_arenaCap = plan.arenaFloor;
+			m_arenaSmallStreak = 0u;
+		}
+	}
+	if (plan.shrinkCmd) {
+		if (auto *p = static_cast<uint8_t *>(realloc(m_cmdData, plan.cmdFloor))) {
+			m_cmdData = p;
+			released += m_cmdCap - plan.cmdFloor;
+			m_cmdCap = plan.cmdFloor;
+		}
+	}
+	return released;
 }
 
 uint8_t *FrameCmdBuffer::TailPtr(size_t off, size_t bytes) const
@@ -231,10 +258,10 @@ uint8_t *FrameCmdBuffer::AppendTail(size_t start, size_t bytes)
 FrameCmdBuffer::FrameCmdBuffer()
 {
 	// Emit and AllocArena use capacity to decide when to retry a failed allocation.
-	m_cmdCap   = 512u * 1024u;
+	m_cmdCap   = mc::gfx::kCmdDataFloorCap;
 	m_cmdData  = static_cast<uint8_t *>(malloc(m_cmdCap));
 	if (!m_cmdData) m_cmdCap = 0;
-	m_arenaCap = 4u * 1024u * 1024u;
+	m_arenaCap = mc::gfx::kCmdArenaFloorCap;
 	m_arena    = static_cast<uint8_t *>(malloc(m_arenaCap));
 	if (!m_arena) m_arenaCap = 0;
 	m_retained.reserve(1024);
@@ -287,7 +314,7 @@ void FrameCmdBuffer::Reset(uint32_t newSeq)
 	if (m_arenaCap > 16u * 1024u * 1024u && prevArena <= 8u * 1024u * 1024u) {
 		if (++m_arenaSmallStreak >= 120u) {
 			m_arenaSmallStreak = 0;
-			if (auto *p = static_cast<uint8_t *>(realloc(m_arena, 4u * 1024u * 1024u))) { m_arena = p; m_arenaCap = 4u * 1024u * 1024u; }
+			if (auto *p = static_cast<uint8_t *>(realloc(m_arena, mc::gfx::kCmdArenaFloorCap))) { m_arena = p; m_arenaCap = mc::gfx::kCmdArenaFloorCap; }
 		}
 	} else { m_arenaSmallStreak = 0; }
 }
@@ -303,7 +330,7 @@ void FrameCmdBuffer::ReleaseRetained()
 
 void FrameCmdBuffer::GrowCmd(size_t need)
 {
-	size_t cap = m_cmdCap ? m_cmdCap : (512u * 1024u);
+	size_t cap = m_cmdCap ? m_cmdCap : mc::gfx::kCmdDataFloorCap;
 	while (cap < need) {
 		if (cap > SIZE_MAX / 2u) { cap = need; break; }
 		cap *= 2u;
@@ -318,7 +345,7 @@ void FrameCmdBuffer::GrowArena(size_t need)
 {
 	// Hard ceiling 128 MB in 32-bit address space so a rogue spike can never exhaust process VA.
 	if (need > kMaxArenaCap) return;
-	size_t cap = m_arenaCap ? m_arenaCap : (4u * 1024u * 1024u);
+	size_t cap = m_arenaCap ? m_arenaCap : mc::gfx::kCmdArenaFloorCap;
 	while (cap < need && cap < kMaxArenaCap) cap *= 2u;
 	if (cap > kMaxArenaCap) cap = kMaxArenaCap;
 	auto *p = static_cast<uint8_t *>(realloc(m_arena, cap));
@@ -428,10 +455,16 @@ ID3D11BlendState *D3D11Executor::GetBlendState()
 	}
 
 	ID3D11BlendState *bs = nullptr;
-	m_dev->CreateBlendState(&d, &bs);
-	m_blendCache[key] = bs;
-	m_lastBsKey = key;
-	m_lastBsObj = bs;
+	if (SUCCEEDED(m_dev->CreateBlendState(&d, &bs)) && bs) {
+		if (m_blendCache.size() >= 1024u) {
+			for (auto &kv : m_blendCache) if (kv.second) kv.second->Release();
+			m_blendCache.clear();
+			m_boundBs = nullptr;
+		}
+		m_blendCache[key] = bs;
+		m_lastBsKey = key;
+		m_lastBsObj = bs;
+	}
 	return bs;
 }
 
@@ -497,10 +530,16 @@ ID3D11DepthStencilState *D3D11Executor::GetDepthStencilState()
 	}
 
 	ID3D11DepthStencilState *ds = nullptr;
-	m_dev->CreateDepthStencilState(&d, &ds);
-	m_dsCache[key] = ds;
-	m_lastDsKey = key;
-	m_lastDsObj = ds;
+	if (SUCCEEDED(m_dev->CreateDepthStencilState(&d, &ds)) && ds) {
+		if (m_dsCache.size() >= 1024u) {
+			for (auto &kv : m_dsCache) if (kv.second) kv.second->Release();
+			m_dsCache.clear();
+			m_boundDs = nullptr;
+		}
+		m_dsCache[key] = ds;
+		m_lastDsKey = key;
+		m_lastDsObj = ds;
+	}
 	return ds;
 }
 
@@ -540,8 +579,16 @@ ID3D11RasterizerState *D3D11Executor::GetRasterizerState(bool isRhw)
 	d.ScissorEnable         = scissorEn;
 	d.MultisampleEnable     = msaaEn ? TRUE : FALSE;
 	ID3D11RasterizerState *rs = nullptr;
-	m_dev->CreateRasterizerState(&d, &rs);
-	m_rastCache[key] = rs; m_lastRsKey = key; m_lastRsObj = rs;
+	if (SUCCEEDED(m_dev->CreateRasterizerState(&d, &rs)) && rs) {
+		if (m_rastCache.size() >= 1024u) {
+			for (auto &kv : m_rastCache) if (kv.second) kv.second->Release();
+			m_rastCache.clear();
+			m_boundRs = nullptr;
+		}
+		m_rastCache[key] = rs;
+		m_lastRsKey = key;
+		m_lastRsObj = rs;
+	}
 	return rs;
 }
 
@@ -684,7 +731,14 @@ ID3D11InputLayout *D3D11Executor::GetInputLayout(const D3DVERTEXELEMENT9 *elems,
 			         static_cast<unsigned long long>(vsHash));
 		}
 	}
-	if (il) m_ilCache.emplace(key, il);
+	if (il) {
+		if (m_ilCache.size() >= 1024u) {
+			for (auto &kv : m_ilCache) if (kv.second) kv.second->Release();
+			m_ilCache.clear();
+			m_boundIl = nullptr; m_cachedIl = nullptr;
+		}
+		m_ilCache.emplace(key, il);
+	}
 	return il;
 }
 
@@ -1162,8 +1216,6 @@ void D3D11Executor::RestorePodState(const PodExecState &in, bool skipConstF)
 	if (!skipConstF) { memcpy(m_vsConstF, in.vsConstF, sizeof(m_vsConstF)); memcpy(m_psConstF, in.psConstF, sizeof(m_psConstF)); }
 	m_vsConstB = in.vsConstB; m_psConstB = in.psConstB;
 	m_fvf      = in.fvf;
-	m_simFrustumDirty     = true;
-	m_liveFrustumDirty    = true;
 	m_vsFrame3dDirty  = true; m_cachedSimCamValid = false;
 	m_vsFrameRhwDirty = true;
 	m_vsTexContentDirty = true;

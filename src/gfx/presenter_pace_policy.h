@@ -112,7 +112,8 @@ struct GpuBoundNoReplayState {
 			}
 		} else {
 			const bool rtHeadroom = (rtFrameMs > 0.0f && rtFrameMs < simBudgetMs * 0.78f);
-			const bool gpuFast    = rtHeadroom && (lastGpuMs > 0.0f && lastGpuMs < simBudgetMs * 0.78f);
+			// When GPU timestamp is unavailable (<=0 on disjoint/driver stall), allow clean RT headroom to recover.
+			const bool gpuFast    = rtHeadroom && (lastGpuMs <= 0.0f || lastGpuMs < simBudgetMs * 0.78f);
 			const bool fpsUp      = (curFps >= static_cast<float>(effCfgSimHz) * 0.98f) &&
 			                        (rtFrameMs <= 0.0f || rtFrameMs < simBudgetMs * 0.88f);
 			if (gpuFast || fpsUp) {
@@ -122,6 +123,16 @@ struct GpuBoundNoReplayState {
 			}
 		}
 		return active;
+	}
+
+	// Never throttle GPU timestamp polling to 1/32 when GpuBoundNoReplay is active or lastGpuMs is near/over
+	// the Replay budget; otherwise HudEnabled=0 traps m_lastGpuMs stale and locks FPS at 60/80 until relog (#165/#155).
+	static bool ShouldSampleSimGpuTimer(bool hudActive, bool gpuBoundActive, float lastGpuMs,
+	                                    uint32_t effCfgSimHz, uint32_t &hiddenCounter) {
+		if (hudActive || gpuBoundActive) return true;
+		if (effCfgSimHz > 0u && lastGpuMs >= (1000.0f / static_cast<float>(effCfgSimHz)) * 0.78f)
+			return true;
+		return ((++hiddenCounter & (hiddenCounter < 256u ? 7u : 31u)) == 0u);
 	}
 };
 
@@ -152,7 +163,9 @@ struct GpuPaceDepthPolicy {
 			return (freq * 35LL) / 1000LL;
 
 		// A new Sim can interrupt Replay on the same outstanding fence. Both waits precede one Present.
-		const int64_t limitMs = (std::max)(8LL, static_cast<int64_t>(effGpu * 4.0f + 4.0f));
+		// int64_t is long long on MSVC and long on the LP64 hosts, so the literal needs the same type:
+		// without the cast this header cannot be included from a host test at all.
+		const int64_t limitMs = (std::max)(static_cast<int64_t>(8), static_cast<int64_t>(effGpu * 4.0f + 4.0f));
 		return (std::max)(0LL, (freq * limitMs) / 1000LL - waited);
 	}
 

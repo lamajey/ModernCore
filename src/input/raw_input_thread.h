@@ -16,12 +16,11 @@ public:
 
 	bool Start(HWND gameHwnd);
 	void Stop();
-	void SetD3DCursorChecker(CursorVisFn fn) { m_d3dCursorFn = fn; }
+	void SetGameHwnd(HWND gameHwnd) { m_gameHwnd.store(gameHwnd, std::memory_order_release); }
+	void SetD3DCursorChecker(CursorVisFn fn) { m_d3dCursorFn.store(fn, std::memory_order_release); }
 
 	// [SimThread] Drains 1-tick button latches for CPad::UpdateMouse.
 	void     DrainSimMouse(int32_t &dx, int32_t &dy, uint32_t &latchedButtons);
-	// [SimThread] Resets legacy render accumulator (kept for compatibility).
-	void     ResetRenderAccum();
 
 	// [Any thread] Lock-free tear-free read of monotonic cumulative raw mouse counts (never resets).
 	void     ReadTotalRaw(int32_t &outX, int32_t &outY) const;
@@ -30,13 +29,11 @@ public:
 	// [SimThread] Consumes the first pending LMB rising edge with its raw coordinates and timestamp.
 	bool     ConsumeClickWatermark(int32_t &outClickX, int32_t &outClickY, int64_t *outClickQpc = nullptr);
 
-	// [RenderThread] Non-destructively reads accumulated sub-tick mouse delta since last Sim camera snapshot.
-	void     ReadRenderDelta(int32_t &dx, int32_t &dy) const;
 	// [RenderThread] Queries live OS + D3D9 hardware cursor visibility (UI Cursor Gate).
 	bool     IsOsCursorVisible() const;
 	bool     IsAnyCursorVisible() const;
 	bool     IsGameFocused() const;
-	bool     IsRunning() const { return m_running != 0; }
+	bool     IsRunning() const { return m_running.load(std::memory_order_acquire); }
 	uint32_t TakePacketCount() { return static_cast<uint32_t>(InterlockedExchange(&m_packetCount, 0)); }
 
 	void     ObserveRawInputPacket(const RAWINPUT *ri);
@@ -50,15 +47,13 @@ private:
 	RawInputThread() = default;
 	~RawInputThread() { Stop(); }
 
-	HWND          m_gameHwnd     = nullptr;
-	CursorVisFn   m_d3dCursorFn  = nullptr;
-	volatile long m_running      = 0;
+	std::atomic<HWND>        m_gameHwnd{ nullptr };
+	std::atomic<CursorVisFn> m_d3dCursorFn{ nullptr };
+	std::atomic<bool>        m_running{ false }; // [Atomic: Sim->RawInput/Render] acquire pairs with m_gameHwnd/m_qpcFreq init
 
 	// Lock-free atomic accumulators written by dinput8's RawInput thread, read/drained by [SimThread]/[RenderThread].
 	volatile long   m_simDx        = 0;
 	volatile long   m_simDy        = 0;
-	volatile long   m_renderDx     = 0;
-	volatile long   m_renderDy     = 0;
 	volatile long   m_latchMask    = 0;
 	volatile long   m_packetCount  = 0;
 	std::atomic<uint32_t> m_rawSeq{ 0u };

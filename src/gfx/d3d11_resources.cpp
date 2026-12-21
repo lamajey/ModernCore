@@ -145,21 +145,36 @@ void DeferredReleaseQueue::Enqueue(IUnknown *obj, uint64_t retireFrame)
 
 void DeferredReleaseQueue::FlushUpTo(uint64_t completedFrame, size_t maxRelease)
 {
-	std::vector<IUnknown *> ready;
-	AcquireSRWLockExclusive(&m_lock);
-	ready.reserve((std::min)(m_entries.size(), maxRelease ? maxRelease : m_entries.size()));
-	size_t write = 0;
-	for (size_t i = 0; i < m_entries.size(); ++i) {
-		if (m_entries[i].retireFrame <= completedFrame && (maxRelease == 0 || ready.size() < maxRelease))
-			ready.push_back(m_entries[i].obj);
-		else
-			m_entries[write++] = m_entries[i];
+	size_t released = 0;
+	for (;;) {
+		IUnknown *ready[64];
+		size_t batchCount = 0;
+		const size_t limit = (maxRelease > 0u && maxRelease - released < _countof(ready))
+			? (maxRelease - released) : _countof(ready);
+		if (limit == 0u) break;
+		bool moreReady = false;
+		AcquireSRWLockExclusive(&m_lock);
+		size_t write = 0;
+		for (size_t i = 0; i < m_entries.size(); ++i) {
+			if (m_entries[i].retireFrame <= completedFrame) {
+				if (batchCount < limit) {
+					ready[batchCount++] = m_entries[i].obj;
+				} else {
+					moreReady = true;
+					m_entries[write++] = m_entries[i];
+				}
+			} else {
+				m_entries[write++] = m_entries[i];
+			}
+		}
+		m_entries.resize(write);
+		ReleaseSRWLockExclusive(&m_lock);
+		for (size_t i = 0; i < batchCount; ++i)
+			ready[i]->Release();
+		released += batchCount;
+		if (!moreReady || batchCount == 0u || (maxRelease > 0u && released >= maxRelease))
+			break;
 	}
-	m_entries.resize(write);
-	ReleaseSRWLockExclusive(&m_lock);
-
-	for (IUnknown *o : ready)
-		o->Release();
 }
 
 void DeferredReleaseQueue::FlushAll()
@@ -183,10 +198,10 @@ void DeferredReleaseQueue::FlushAll()
 D11Surface9::D11Surface9(ProxyD3D11Device9 *dev, IUnknown *ownerContainer, ID3D11Texture2D *tex,
                          ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, ID3D11ShaderResourceView *srv,
                          UINT subresource, const D3DSURFACE_DESC &desc, bool needsCpuConv,
-                         bool isMainBB, bool isMainDS)
+                         bool isMainBB, bool isMainDS, bool internalOwned)
 	: m_dev(dev), m_owner(ownerContainer), m_tex(tex), m_rtv(rtv), m_dsv(dsv), m_srv(srv),
 	  m_subresource(subresource), m_desc(desc), m_needsCpuConv(needsCpuConv),
-	  m_isMainBB(isMainBB), m_isMainDS(isMainDS)
+	  m_isMainBB(isMainBB), m_isMainDS(isMainDS), m_internalOwned(internalOwned)
 {
 	if (m_tex) {
 		m_tex->AddRef();
@@ -198,12 +213,14 @@ D11Surface9::D11Surface9(ProxyD3D11Device9 *dev, IUnknown *ownerContainer, ID3D1
 	if (m_srv) m_srv->AddRef();
 	if (m_dsv && m_srv && m_tex && m_dev)
 		m_roDsv = m_dev->CreateLevelDsv(m_tex, m_desc.Format, m_subresource, true);
-	if (!m_owner && !m_isMainBB && !m_isMainDS && m_dev)
+	if (!m_owner && !m_isMainBB && !m_isMainDS && !m_internalOwned && m_dev)
 		m_dev->AddRef();
 }
 
 D11Surface9::~D11Surface9()
 {
+	delete m_privData;
+	m_privData = nullptr;
 	if (m_dc) {
 		DeleteDC(m_dc);
 		m_dc = nullptr;
@@ -213,7 +230,8 @@ D11Surface9::~D11Surface9()
 		m_dcBmp = nullptr;
 	}
 	if (m_dev) {
-		if (m_pooledShadow && m_tex && !m_rtv && !m_dsv) {
+		if (m_shadowDeviceGen != 0u) m_dev->UnregisterLiveShadowSurf(this);
+		if (m_pooledShadow && m_tex && !m_rtv && !m_dsv && m_shadowDeviceGen == m_dev->DeviceGen()) {
 			m_dev->RecycleShadowTex(m_tex, m_srv, m_desc.Width, m_desc.Height, m_shadowFmt);
 			m_tex = nullptr;
 			m_srv = nullptr;
@@ -231,7 +249,7 @@ D11Surface9::~D11Surface9()
 		if (m_rtv) m_rtv->Release();
 		if (m_tex) m_tex->Release();
 	}
-	if (!m_owner && !m_isMainBB && !m_isMainDS && m_dev)
+	if (!m_owner && !m_isMainBB && !m_isMainDS && !m_internalOwned && m_dev)
 		m_dev->Release();
 }
 
@@ -342,10 +360,22 @@ void D11Surface9::MarkGpuWritten()
 
 void D11Surface9::RetireReadShadow()
 {
-	m_dev->RecycleShadowTex(m_tex, m_srv, m_desc.Width, m_desc.Height, m_shadowFmt);
+	if (m_dev) {
+		if (m_shadowDeviceGen != 0u) m_dev->UnregisterLiveShadowSurf(this);
+		if (m_shadowDeviceGen == m_dev->DeviceGen()) {
+			m_dev->RecycleShadowTex(m_tex, m_srv, m_desc.Width, m_desc.Height, m_shadowFmt);
+		} else {
+			m_dev->DeferRelease(m_srv);
+			m_dev->DeferRelease(m_tex);
+		}
+	} else {
+		if (m_srv) m_srv->Release();
+		if (m_tex) m_tex->Release();
+	}
 	m_tex = nullptr;
 	m_srv = nullptr;
 	m_pooledShadow = false;
+	m_shadowDeviceGen = 0u;
 	m_keepCpuBuf = true;
 }
 
@@ -355,7 +385,7 @@ void D11Surface9::AttachGpuShadowTex(ID3D11Texture2D *tex, ID3D11ShaderResourceV
 	if (tex) tex->AddRef();
 	if (srv) srv->AddRef();
 	if (m_dev) {
-		if (m_pooledShadow && m_tex && !m_rtv && !m_dsv) {
+		if (m_pooledShadow && m_tex && !m_rtv && !m_dsv && m_shadowDeviceGen == m_dev->DeviceGen()) {
 			m_dev->RecycleShadowTex(m_tex, m_srv, m_desc.Width, m_desc.Height, m_shadowFmt);
 		} else {
 			m_dev->DeferRelease(m_srv);
@@ -369,6 +399,17 @@ void D11Surface9::AttachGpuShadowTex(ID3D11Texture2D *tex, ID3D11ShaderResourceV
 	m_srv          = srv;
 	m_pooledShadow = pooled;
 	m_shadowFmt    = fmt;
+	if (m_dev) {
+		if (tex) {
+			m_shadowDeviceGen = m_dev->DeviceGen();
+			m_dev->RegisterLiveShadowSurf(this);
+		} else if (m_shadowDeviceGen != 0u) {
+			m_shadowDeviceGen = 0u;
+			m_dev->UnregisterLiveShadowSurf(this);
+		}
+	} else {
+		m_shadowDeviceGen = 0u;
+	}
 	if (HasInflightUploads() && m_dev) m_dev->DrainStaticTexUploads();
 	m_cpuBuf.clear();
 }
@@ -510,27 +551,37 @@ void ProxyD3D11Device9::RecyclePooledTex(const Tex2DPoolKey &key, ID3D11Texture2
 		return;
 	}
 	const uint64_t retire = m_frameId.load(std::memory_order_relaxed) + 5ull;
-	std::vector<Tex2DPoolEntry> evicted;
-	AcquireSRWLockExclusive(&m_texPoolLock);
-	while (!m_tex2dPool.empty() &&
-	       (m_tex2dPool.size() >= kTex2DPoolMaxEntries || m_texPoolBytes + est > kTex2DPoolMaxBytes)) {
-		// Evict oldest-retire entry (lowest retireFrame).
-		size_t best = 0;
-		for (size_t i = 1; i < m_tex2dPool.size(); ++i) {
-			if (m_tex2dPool[i].retireFrame < m_tex2dPool[best].retireFrame) best = i;
+	Tex2DPoolEntry evicted[16];
+	size_t evictCount = 0;
+	for (;;) {
+		evictCount = 0;
+		bool inserted = false;
+		AcquireSRWLockExclusive(&m_texPoolLock);
+		while (!m_tex2dPool.empty() && evictCount < _countof(evicted) &&
+		       (m_tex2dPool.size() >= kTex2DPoolMaxEntries || m_texPoolBytes + est > kTex2DPoolMaxBytes)) {
+			// Evict oldest-retire entry (lowest retireFrame).
+			size_t best = 0;
+			for (size_t i = 1; i < m_tex2dPool.size(); ++i) {
+				if (m_tex2dPool[i].retireFrame < m_tex2dPool[best].retireFrame) best = i;
+			}
+			evicted[evictCount++] = m_tex2dPool[best];
+			m_texPoolBytes = (m_texPoolBytes >= m_tex2dPool[best].estBytes) ? (m_texPoolBytes - m_tex2dPool[best].estBytes) : 0;
+			m_tex2dPool[best] = m_tex2dPool.back();
+			m_tex2dPool.pop_back();
 		}
-		evicted.push_back(m_tex2dPool[best]);
-		m_texPoolBytes = (m_texPoolBytes >= m_tex2dPool[best].estBytes) ? (m_texPoolBytes - m_tex2dPool[best].estBytes) : 0;
-		m_tex2dPool[best] = m_tex2dPool.back();
-		m_tex2dPool.pop_back();
-	}
-	m_tex2dPool.push_back({ key, tex, srv, srvMip0, retire, est });
-	m_texPoolBytes += est;
-	ReleaseSRWLockExclusive(&m_texPoolLock);
-	for (const auto &e : evicted) {
-		DeferRelease(e.srvMip0);
-		DeferRelease(e.srv);
-		DeferRelease(e.tex);
+		if (m_tex2dPool.empty() ||
+		    (m_tex2dPool.size() < kTex2DPoolMaxEntries && m_texPoolBytes + est <= kTex2DPoolMaxBytes)) {
+			m_tex2dPool.push_back({ key, tex, srv, srvMip0, retire, est });
+			m_texPoolBytes += est;
+			inserted = true;
+		}
+		ReleaseSRWLockExclusive(&m_texPoolLock);
+		for (size_t i = 0; i < evictCount; ++i) {
+			DeferRelease(evicted[i].srvMip0);
+			DeferRelease(evicted[i].srv);
+			DeferRelease(evicted[i].tex);
+		}
+		if (inserted) break;
 	}
 }
 
@@ -593,7 +644,8 @@ bool D11Surface9::EnsureCpuBuf(bool zeroInit)
 
 bool D11Surface9::TryTrimCpuBufIfTransient(bool forceDrop)
 {
-	if (!forceDrop && HasInflightUploads()) {
+	// Never free m_cpuBuf while LockRect has handed out pBits to a caller (prevents UAF on Amazing/mod readbacks).
+	if (IsLocked() || (!forceDrop && HasInflightUploads())) {
 		m_trimQueued = true;
 		return false;
 	}
@@ -671,6 +723,7 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 	pLockedRect->Pitch = m_cpuPitch;
 	if (!pRect) {
 		pLockedRect->pBits = m_cpuBuf.data();
+		m_locked.fetch_add(1u, std::memory_order_acq_rel);
 		return D3D_OK;
 	}
 	const uint32_t baseW = m_ownerTex ? m_ownerTex->Width() : m_desc.Width;
@@ -684,11 +737,18 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 		pLockedRect->pBits = m_cpuBuf.data() + static_cast<size_t>(pRect->top) * m_cpuPitch +
 		                     static_cast<size_t>(pRect->left) * fi.bytesPerPixel;
 	}
+	m_locked.fetch_add(1u, std::memory_order_acq_rel);
 	return D3D_OK;
 }
 
 HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 {
+	if (m_locked.load(std::memory_order_acquire) > 0u)
+		m_locked.fetch_sub(1u, std::memory_order_acq_rel);
+	// D3DPOOL_SYSTEMMEM read-shadows have no real D3D9 GPU backing: retire the pooled shadow instead of
+	// uploading CPU pixels back to GPU when a caller locks with Flags == 0 (e.g. Amazing 496x94 plates).
+	if (HasReadShadow() && !m_lockReadOnly)
+		RetireReadShadow();
 	if (m_lockReadOnly || !m_dev || !m_tex) {
 		m_lockReadOnly = false;
 		if (m_tex && (m_desc.Usage & D3DUSAGE_DYNAMIC) == 0 && !m_isMainBB && !m_keepCpuBuf) {
@@ -853,7 +913,7 @@ D11Texture9::D11Texture9(ProxyD3D11Device9 *dev, ID3D11Texture2D *tex, ID3D11Sha
 {
 	if (!s_vtbl) s_vtbl = *reinterpret_cast<const void * const *>(this);
 	UpdateValidMipCount();
-	if (m_dev) m_dev->AddRef();
+	if (m_dev) { m_dev->AddRef(); m_dev->RegisterLiveTexture(this); }
 	if (m_tex) m_tex->AddRef();
 	if (m_srv) m_srv->AddRef();
 	if (m_srvMip0) m_srvMip0->AddRef();
@@ -887,10 +947,13 @@ D11Texture9::D11Texture9(ProxyD3D11Device9 *dev, ID3D11Texture2D *tex, ID3D11Sha
 
 D11Texture9::~D11Texture9()
 {
+	delete m_privData;
+	m_privData = nullptr;
 	for (D11Surface9 *s : m_surfs)
 		delete s;
 	m_surfs.clear();
 	if (m_dev) {
+		m_dev->UnregisterLiveTexture(this);
 		m_dev->RecordRetainedEvictTex(m_uniqueId);
 		if (m_poolable && m_tex && m_srv) {
 			ProxyD3D11Device9::Tex2DPoolKey pk{ m_w, m_h, m_levels, m_dxgiTexFmt, m_dxgiSrvFmt,
@@ -976,17 +1039,92 @@ HRESULT STDMETHODCALLTYPE D11Texture9::UnlockRect(UINT Level)
 	return m_surfs[Level]->UnlockRect();
 }
 
+bool D11Texture9::RebuildForNewDevice(ID3D11Device *dev, ID3D11DeviceContext *ctx)
+{
+	const bool hadSrvMip0 = (m_srvMip0 != nullptr);
+	for (D11Surface9 *s : m_surfs)
+		if (s) s->ResetDeviceViews(nullptr, nullptr, nullptr, nullptr);
+	if (m_srvMip0) { m_srvMip0->Release(); m_srvMip0 = nullptr; }
+	if (m_srv)     { m_srv->Release();     m_srv     = nullptr; }
+	if (m_tex)     { m_tex->Release();     m_tex     = nullptr; }
+	m_poolable = false;
+	if (!dev) return false;
+	const bool isRT = (m_usage & D3DUSAGE_RENDERTARGET) != 0;
+	const FormatInfo fi = GetFormatInfo(m_fmt, isRT, m_w, m_h);
+	D3D11_TEXTURE2D_DESC td{};
+	td.Width      = (std::max)(1u, m_w);
+	td.Height     = (std::max)(1u, m_h);
+	td.MipLevels  = (std::max)(1u, m_levels);
+	td.ArraySize  = 1u;
+	td.Format     = fi.texFmt;
+	td.SampleDesc = { 1u, 0u };
+	td.Usage      = D3D11_USAGE_DEFAULT;
+	td.BindFlags  = D3D11_BIND_SHADER_RESOURCE;
+	if (m_isDepth || fi.isDepth) td.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
+	else if (isRT || m_canGenMips) td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+	if (m_canGenMips) td.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
+
+	ID3D11Texture2D *newTex = nullptr;
+	if (FAILED(dev->CreateTexture2D(&td, nullptr, &newTex)) || !newTex) {
+		td.MiscFlags &= ~D3D11_RESOURCE_MISC_GENERATE_MIPS;
+		if (!isRT && !m_isDepth && !fi.isDepth) td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		if (FAILED(dev->CreateTexture2D(&td, nullptr, &newTex)) || !newTex) return false;
+	}
+	D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+	sd.Format = fi.srvFmt; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = td.MipLevels;
+	ID3D11ShaderResourceView *newSrv = nullptr, *newSrvMip0 = nullptr;
+	if (FAILED(dev->CreateShaderResourceView(newTex, &sd, &newSrv)) || !newSrv) {
+		newTex->Release(); return false;
+	}
+	if (hadSrvMip0) {
+		sd.Texture2D.MipLevels = 1u;
+		dev->CreateShaderResourceView(newTex, &sd, &newSrvMip0);
+	}
+	if (ctx) {
+		std::vector<uint8_t> convTmp;
+		for (UINT lvl = 0; lvl < m_surfs.size(); ++lvl) {
+			D11Surface9 *s = m_surfs[lvl];
+			if (!s || s->CpuBuf().empty()) continue;
+			const UINT lw = s->Desc().Width, lh = s->Desc().Height;
+			if (fi.isBlockCompressed) {
+				ctx->UpdateSubresource(newTex, lvl, nullptr, s->CpuBuf().data(), static_cast<UINT>(s->CpuPitch()), 0u);
+			} else if (s->NeedsCpuConv()) {
+				convTmp.resize(static_cast<size_t>(lw) * lh * 4u);
+				ConvertToBgra8(m_fmt, s->CpuBuf().data(), s->CpuPitch(), convTmp.data(), static_cast<int>(lw * 4u), lw, lh);
+				ctx->UpdateSubresource(newTex, lvl, nullptr, convTmp.data(), lw * 4u, 0u);
+			} else {
+				ctx->UpdateSubresource(newTex, lvl, nullptr, s->CpuBuf().data(), static_cast<UINT>(s->CpuPitch()), 0u);
+			}
+		}
+		if (m_canGenMips && td.MipLevels > 1u && newSrv && !m_surfs.empty() && m_surfs[0] && !m_surfs[0]->CpuBuf().empty())
+			ctx->GenerateMips(newSrv);
+	}
+	for (UINT lvl = 0; lvl < m_surfs.size(); ++lvl) {
+		D11Surface9 *s = m_surfs[lvl];
+		if (!s) continue;
+		ID3D11RenderTargetView *rtv = (isRT && m_dev) ? m_dev->CreateLevelRtv(newTex, m_fmt, lvl) : nullptr;
+		ID3D11DepthStencilView *dsv = (m_isDepth && m_dev) ? m_dev->CreateLevelDsv(newTex, m_fmt, lvl, false) : nullptr;
+		s->ResetDeviceViews(newTex, rtv, dsv, newSrv);
+		if (rtv) rtv->Release();
+		if (dsv) dsv->Release();
+	}
+	m_tex = newTex; m_srv = newSrv; m_srvMip0 = newSrvMip0;
+	++m_contentRev;
+	return true;
+}
+
 // -----------------------------------------------------------------------------
 // D11CubeTexture9
 // -----------------------------------------------------------------------------
 
 D11CubeTexture9::D11CubeTexture9(ProxyD3D11Device9 *dev, ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv,
-                                 UINT edge, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool, bool needsCpuConv)
+                                 UINT edge, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool, bool needsCpuConv,
+                                 bool autoGenMips)
 	: m_dev(dev), m_tex(tex), m_srv(srv), m_edge(edge), m_levels(levels),
-	  m_usage(usage), m_fmt(fmt), m_pool(pool),
+	  m_usage(usage), m_fmt(fmt), m_pool(pool), m_autoGenMips(autoGenMips),
 	  m_uniqueId(g_nextTexUniqueId.fetch_add(1ull, std::memory_order_relaxed))
 {
-	if (m_dev) m_dev->AddRef();
+	if (m_dev) { m_dev->AddRef(); m_dev->RegisterLiveCube(this); }
 	if (m_tex) m_tex->AddRef();
 	if (m_srv) m_srv->AddRef();
 
@@ -1015,9 +1153,12 @@ D11CubeTexture9::D11CubeTexture9(ProxyD3D11Device9 *dev, ID3D11Texture2D *tex, I
 
 D11CubeTexture9::~D11CubeTexture9()
 {
+	delete m_privData;
+	m_privData = nullptr;
 	for (D11Surface9 *s : m_surfs) delete s;
 	m_surfs.clear();
 	if (m_dev) {
+		m_dev->UnregisterLiveCube(this);
 		m_dev->RecordRetainedEvictTex(m_uniqueId);
 		m_dev->DeferRelease(m_srv);
 		m_dev->DeferRelease(m_tex);
@@ -1046,6 +1187,44 @@ ULONG STDMETHODCALLTYPE D11CubeTexture9::Release()
 	if (del) delete this;
 	return r;
 }
+
+bool D11CubeTexture9::RebuildForNewDevice(ID3D11Device *dev)
+{
+	for (D11Surface9 *s : m_surfs)
+		if (s) s->ResetDeviceViews(nullptr, nullptr, nullptr, nullptr);
+	if (m_srv) { m_srv->Release(); m_srv = nullptr; }
+	if (m_tex) { m_tex->Release(); m_tex = nullptr; }
+	if (!dev) return false;
+	const bool isRT = (m_usage & D3DUSAGE_RENDERTARGET) != 0;
+	const FormatInfo fi = GetFormatInfo(m_fmt, isRT, m_edge, m_edge);
+	D3D11_TEXTURE2D_DESC td{};
+	td.Width      = (std::max)(1u, m_edge);
+	td.Height     = (std::max)(1u, m_edge);
+	td.MipLevels  = (std::max)(1u, m_levels);
+	td.ArraySize  = 6u;
+	td.Format     = fi.texFmt;
+	td.SampleDesc = { 1u, 0u };
+	td.Usage      = D3D11_USAGE_DEFAULT;
+	td.BindFlags  = D3D11_BIND_SHADER_RESOURCE | ((isRT || m_autoGenMips) ? D3D11_BIND_RENDER_TARGET : 0u);
+	td.MiscFlags  = D3D11_RESOURCE_MISC_TEXTURECUBE | (m_autoGenMips ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0u);
+	ID3D11Texture2D *newTex = nullptr;
+	if (FAILED(dev->CreateTexture2D(&td, nullptr, &newTex)) || !newTex) return false;
+	D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+	sd.Format = fi.srvFmt; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE; sd.TextureCube.MipLevels = td.MipLevels;
+	ID3D11ShaderResourceView *newSrv = nullptr;
+	if (FAILED(dev->CreateShaderResourceView(newTex, &sd, &newSrv)) || !newSrv) {
+		newTex->Release(); return false;
+	}
+	for (UINT i = 0; i < m_surfs.size(); ++i) {
+		D11Surface9 *s = m_surfs[i];
+		if (!s) continue;
+		ID3D11RenderTargetView *rtv = (isRT && m_dev) ? m_dev->CreateLevelRtv(newTex, m_fmt, i) : nullptr;
+		s->ResetDeviceViews(newTex, rtv, nullptr, newSrv);
+		if (rtv) rtv->Release();
+	}
+	m_tex = newTex; m_srv = newSrv;
+	return true;
+}
 void D11CubeTexture9::AddRefPrivate()  { m_refs.AddRefPrivate(); }
 void D11CubeTexture9::ReleasePrivate() { if (m_refs.ReleasePrivate()) delete this; }
 
@@ -1055,6 +1234,12 @@ HRESULT STDMETHODCALLTYPE D11CubeTexture9::GetDevice(IDirect3DDevice9 **pp)
 	*pp = m_dev;
 	if (m_dev) m_dev->AddRef();
 	return D3D_OK;
+}
+
+void D11CubeTexture9::GenerateMipSubLevels()
+{
+	if (m_dev && m_srv && m_autoGenMips)
+		m_dev->RecordGenerateMips(this, m_srv);
 }
 
 HRESULT STDMETHODCALLTYPE D11CubeTexture9::GetLevelDesc(UINT Level, D3DSURFACE_DESC *pDesc)

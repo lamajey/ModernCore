@@ -53,6 +53,7 @@ void LogInfo(const char *, ...) {}
 
 namespace mc::retained {
 bool HasLocalLivePose() { return false; }
+bool HasLocalLivePoseForFrame(uint32_t) { return false; }
 bool EvalLocalVehLiveDeltaForPoint(uint32_t, const float *, int64_t, float *) { return false; }
 bool EvalLocalPedLiveDeltaForPoint(uint32_t, uint32_t, const float *, int64_t, float *) { return false; }
 MotionTracker::MotionTracker() = default;
@@ -238,6 +239,50 @@ int main()
 		init(b, 0.0f);
 		check(draw(b.parent) == 1 && draw(b.icon) == 2,
 		      "crosshair, radar and upper right HUD preserve independent anchors");
+	}
+
+	// Evolve RP 2D nametag outline + fill regression: two overlapping +/-1px passes near two close peds
+	// must ALWAYS resolve to the exact same anchorId (both across separate draw calls and within one draw call).
+	{
+		r.m_matchedRects.clear();
+		r.m_prevClusters.clear();
+		r.m_currClusters.clear();
+		r.m_hasPrevFrame = false;
+		r.m_anchorCount = 2;
+		r.m_anchors[1].flags = kW2DKindCalcScreen;
+		r.m_anchors[1].screenPos[0] = 500.0f; r.m_anchors[1].screenPos[1] = 300.0f;
+		r.m_anchors[2].flags = kW2DKindCalcScreen;
+		r.m_anchors[2].screenPos[0] = 502.0f; r.m_anchors[2].screenPos[1] = 300.0f;
+		// Separate RHW draw calls: black outline shifted -1px (closer to ped 1) and white fill shifted +1px (closer to ped 2).
+		const uint16_t outlineAnc = draw({460, 540, 290, 306, 16}, true, false);
+		const uint16_t fillAnc    = draw({462, 542, 291, 307, 16}, true, false);
+		check(outlineAnc != 0u && outlineAnc == fillAnc,
+		      "Evolve 2D nametag outline and fill across draw calls must lock to the same anchor");
+		// Single batched draw call with 10 unrelated clusters between outline pass and fill pass (>8 window).
+		r.m_matchedRects.clear();
+		std::vector<float> vb;
+		auto pushQuad = [&](float x0, float y0, float x1, float y1) {
+			const float q[6][4] = {
+				{x0, y0, 0, 1}, {x1, y0, 0, 1}, {x0, y1, 0, 1},
+				{x1, y0, 0, 1}, {x1, y1, 0, 1}, {x0, y1, 0, 1},
+			};
+			for (const auto &v : q) vb.insert(vb.end(), v, v + 4);
+		};
+		pushQuad(460.0f, 290.0f, 540.0f, 306.0f); // outline pass
+		for (int k = 0; k < 12; ++k) {
+			const float ox = 80.0f + static_cast<float>(k) * 40.0f;
+			pushQuad(ox, 100.0f, ox + 12.0f, 112.0f);
+		}
+		pushQuad(462.0f, 291.0f, 542.0f, 307.0f); // fill pass >8 clusters later
+		uint32_t tagBase = 0u;
+		auto *dummyCtx = reinterpret_cast<ID3D11DeviceContext *>(&r);
+		r.TagNonIndexedDraw(dummyCtx, reinterpret_cast<const uint8_t *>(vb.data()),
+		                    static_cast<uint32_t>(vb.size() * sizeof(float)), 16u,
+		                    D3DPT_TRIANGLELIST, 28u, 0u, true, identity, 0, 0, 1920, 1080, false, {}, tagBase);
+		const size_t fillFirstVert = static_cast<size_t>(13 * 6);
+		check(r.m_scratchTags.size() > fillFirstVert &&
+		      r.m_scratchTags[0] != 0u && r.m_scratchTags[0] == r.m_scratchTags[fillFirstVert],
+		      "Evolve 2D nametag outline and fill inside one draw call (>8 clusters apart) must share one anchor");
 	}
 
 	{

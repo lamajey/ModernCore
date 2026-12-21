@@ -530,10 +530,13 @@ inline int LiveModelCount(const uint8_t *const *ptrs)
 	return 65535;
 }
 
+const uint8_t *const *g_colModelInfoPtrs = nullptr;
+bool                  g_colUnsignedId    = false;
+
 inline bool BoundSphereWorld(const uint8_t *ent, __m128 &outCenter, float &outRadius)
 {
-	const auto *const *ptrs = *reinterpret_cast<const uint8_t *const *const *>(0x5343FDu);
-	const int modelId = (*reinterpret_cast<const uint8_t *>(0x5343F7u) == 0xB7u)
+	const auto *const *ptrs = g_colModelInfoPtrs;
+	const int modelId = g_colUnsignedId
 		? static_cast<int>(*reinterpret_cast<const uint16_t *>(ent + 0x22))
 		: static_cast<int>(*reinterpret_cast<const int16_t *>(ent + 0x22));
 	if (!IsValidPtr(ptrs) || modelId < 0 || modelId == 0xFFFF || modelId >= LiveModelCount(ptrs))
@@ -623,9 +626,24 @@ void InstallColSse2()
 		memcpy(jmp + 1, &rel, 4);
 		return PatchBytes(addr, nullptr, jmp, 5);
 	};
+	static constexpr uint8_t kMiLoadOp[3] = { 0x8B, 0x0C, 0x85 };
+	bool hasValidModelInfo = false;
+	if (SafeMatch(0x5343FAu, kMiLoadOp, sizeof(kMiLoadOp)) &&
+	    IsReadableRange(reinterpret_cast<const void *>(0x5343F7u), 10u)) {
+		const uint8_t idOp = *reinterpret_cast<const uint8_t *>(0x5343F7u);
+		if (idOp == 0xBFu || idOp == 0xB7u) {
+			const uint8_t *const *ptrs = nullptr;
+			memcpy(&ptrs, reinterpret_cast<const void *>(0x5343FDu), sizeof(ptrs));
+			if (IsValidPtr(ptrs)) {
+				g_colModelInfoPtrs = ptrs;
+				g_colUnsignedId    = (idOp == 0xB7u);
+				hasValidModelInfo  = true;
+			}
+		}
+	}
 	if (patchJmp(kTestSphereBox, kExBox, sizeof(kExBox), reinterpret_cast<const void *>(&HkTestSphereBox))) ++boxDone;
-	if (patchJmp(kGetIsTouchingEnt, kExEnt, sizeof(kExEnt), reinterpret_cast<const void *>(&HkGetIsTouchingEnt))) ++boxDone;
-	if (patchJmp(kGetIsTouchingPt, kExPt, sizeof(kExPt), reinterpret_cast<const void *>(&HkGetIsTouchingPt))) ++boxDone;
+	if (hasValidModelInfo && patchJmp(kGetIsTouchingEnt, kExEnt, sizeof(kExEnt), reinterpret_cast<const void *>(&HkGetIsTouchingEnt))) ++boxDone;
+	if (hasValidModelInfo && patchJmp(kGetIsTouchingPt, kExPt, sizeof(kExPt), reinterpret_cast<const void *>(&HkGetIsTouchingPt))) ++boxDone;
 
 	int pairDone = 0;
 	if (IsReadableRange(reinterpret_cast<const void *>(kProcessSphereSphere), 0x4165A8u - kProcessSphereSphere)) {

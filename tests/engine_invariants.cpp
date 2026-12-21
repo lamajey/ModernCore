@@ -19,6 +19,8 @@
 #include "core/config.h"
 #include "gfx/d3d11_shaders.h"
 #include "gfx/world2d_reproj.h"
+#include "input/camera_1000hz.h"
+#include "sim/subtick_policy.h"
 
 namespace mc {
 
@@ -27,19 +29,7 @@ static uint32_t g_testMaxFps = 0u;
 uint32_t GetMaxFps() { return g_testMaxFps; }
 void SetMaxFps(uint32_t fps, bool) { g_testMaxFps = fps; }
 
-namespace gfx {
-// Pull in the real SelectFastFfpPs implementation check without dragging D3D11 shader compilation.
-// We test the exact same dispatch logic by linking against a clean local copy of SelectFastFfpPs?
-// Better: include the exact header contracts and verify D3D11 FfpShaders + SelectFastFfpPs!
-} // namespace gfx
 } // namespace mc
-
-// Bring in real SelectFastFfpPs by providing tiny stubs for LogInfo/LogWarn/ShaderCache?
-// Check: d3d11_shaders.cpp also embeds shaders. Instead, let's test the real inline math
-// in d3d11_shaders.h & config.h AND verify SelectFastFfpPs directly via real source extraction!
-// Even better: link SelectFastFfpPs directly? No, d3d11_shaders.cpp needs shader_cache.cpp.
-// So we test the exact real inline functions in config.h & d3d11_shaders.h here, AND verify
-// SelectFastFfpPs in gpu_regressions.cpp (or right here by compiling with d3d11_shaders.cpp)!
 
 namespace {
 
@@ -224,51 +214,108 @@ void TestCamRelRevZPrecision()
 
 void TestCbugAimCosineGainAndPacerRecovery()
 {
-	// Invariant: exact cosine transMouseGain during 4 <-> 53 aim transition (0..60 deg pitch)
-	double maxErr = 0.0;
-	for (int p = -600; p <= 600; ++p) {
-		const double pitchRad = (static_cast<double>(p) * 0.1) * (3.14159265358979323846 / 180.0);
-		const double cosP = cos(pitchRad);
-		Check(cosP > 0.49, "Cosine gain valid at pitch %.1f", p * 0.1);
-		const double rawYawDelta = 0.017453292519943295; // 1 deg
-		const double scaledDelta = rawYawDelta * cosP;
-		const double recovered = scaledDelta / cosP;
-		const double err = fabs(recovered - rawYawDelta);
-		if (err > maxErr) maxErr = err;
-	}
-	Check(maxErr < 1e-12, "Cosine gain precision err=%.3e", maxErr);
+	// Real production ComputeTransitionMouseGainPure (exact 4 <-> 53 C-bug aim transition cosine + lever-arm ratio).
+	mc::input::TransitionGainInput in{};
+	in.active       = false;
+	float pGain     = 0.0f;
+	Check(fabsf(mc::input::ComputeTransitionMouseGainPure(in, &pGain) - 1.0f) < 1e-6f && fabsf(pGain - 1.0f) < 1e-6f,
+	      "Inactive transition must return unity yaw/pitch gain");
 
-	// Invariant: Pacer hitch / Alt+Tab Focus 0->1 recovery must NEVER accumulate debt or lock FPS.
-	// Simulate 250ms hitch followed by 2000 normal 100Hz frames (10ms target).
-	const double targetUs = 10000.0;
-	double nextTickUs = 0.0;
-	double nowUs = 0.0;
-	uint32_t backlogSpikes = 0u;
-	for (int f = 0; f < 2000; ++f) {
-		if (f == 100 || f == 700) {
-			// 250ms Alt+Tab / texture streaming stall
-			nowUs += 250000.0;
-		} else {
-			nowUs += 10000.0;
-		}
-		// Proper pacer resync rule: if behind by > 2 ticks, snap forward instead of debt storm
-		if (nowUs > nextTickUs + targetUs * 2.0) {
-			nextTickUs = nowUs;
-		}
-		if (nowUs - nextTickUs > targetUs * 2.5) ++backlogSpikes;
-		nextTickUs += targetUs;
+	in.active       = true;
+	in.startMs      = 1000u;
+	in.durMs        = 200u;
+	in.stopMove     = 0.0f;
+	in.stopCatch    = 1.0f;
+	in.durTgtMs     = 200u;
+	in.stopMoveTgt  = 0.0f;
+	in.stopCatchTgt = 1.0f;
+	in.src0[0] = 0.0f; in.src0[1] = -3.0f;
+	in.tgt0[0] = 0.0f; in.tgt0[1] =  0.0f;
+	in.src1[0] = 0.0f; in.src1[1] = -3.0f;
+	in.tgt1[0] = 0.0f; in.tgt1[1] =  0.0f;
+	in.stepMs  = 0.0f;
+
+	// Monotonic exact cosine curve 0 -> 0.5 -> 1.0 over 0..200ms when lever arm is constant (1:1).
+	float prevGain = -1.0f;
+	for (uint32_t dt = 0u; dt <= 200u; dt += 10u) {
+		in.nowMs = in.startMs + dt;
+		const float g = mc::input::ComputeTransitionMouseGainPure(in, &pGain);
+		const float expected = 0.5f - 0.5f * cosf((static_cast<float>(dt) / 200.0f) * 3.14159265358979323846f);
+		Check(fabsf(g - expected) < 1e-5f && fabsf(pGain - expected) < 1e-5f,
+		      "Transition gain at dt=%u got %.5f/%.5f expected %.5f", dt, g, pGain, expected);
+		Check(g >= prevGain - 1e-6f, "Transition gain must be monotonic at dt=%u", dt);
+		prevGain = g;
 	}
-	Check(backlogSpikes == 0u, "Pacer debt storm after 250ms hitch (%u spikes)", backlogSpikes);
+	// Lever-arm shortening (mode 4 -> 53 closer over-the-shoulder source): lever clamped into [0.45, 1.80].
+	in.src0[1] = -4.0f; in.src1[1] = -1.5f; in.nowMs = in.startMs + 100u;
+	const float midLeverGain = mc::input::ComputeTransitionMouseGainPure(in, &pGain);
+	Check(midLeverGain > 0.20f && midLeverGain < 0.50f && fabsf(midLeverGain - pGain) < 1e-4f,
+	      "Collinear lever-arm gain at midpoint unexpected: %.5f / %.5f", midLeverGain, pGain);
+
+	// Real production ComputePacerWaitPlan (spinGuard 600/1400 us, minSleep 1000/2000 us) & hitch recovery.
+	constexpr int64_t kFreq = 10000000LL; // 10 MHz QPC
+	const auto fineShort = mc::sim::ComputePacerWaitPlan(9000LL, kFreq, true);   // 900 us <= 1000 us minSleep
+	Check(!fineShort.shouldSleep && fineShort.spinGuardQpc == 6000LL && fineShort.minSleepQpc == 10000LL,
+	      "FineWake 900us must spin-only (guard=%lld min=%lld)", fineShort.spinGuardQpc, fineShort.minSleepQpc);
+	const auto fineLong = mc::sim::ComputePacerWaitPlan(50000LL, kFreq, true);   // 5000 us -> sleep 4400 us
+	Check(fineLong.shouldSleep && fineLong.sleep100ns == 44000LL,
+	      "FineWake 5000us must sleep 4400us (got %lld)", fineLong.sleep100ns);
+	const auto coarseShort = mc::sim::ComputePacerWaitPlan(19000LL, kFreq, false); // 1900 us <= 2000 us minSleep
+	Check(!coarseShort.shouldSleep && coarseShort.spinGuardQpc == 14000LL && coarseShort.minSleepQpc == 20000LL,
+	      "CoarseWake 1900us must spin-only (guard=%lld min=%lld)", coarseShort.spinGuardQpc, coarseShort.minSleepQpc);
+	const auto coarseLong = mc::sim::ComputePacerWaitPlan(100000LL, kFreq, false); // 10000 us -> sleep 8600 us
+	Check(coarseLong.shouldSleep && coarseLong.sleep100ns == 86000LL,
+	      "CoarseWake 10000us must sleep 8600us (got %lld)", coarseLong.sleep100ns);
+
+	// Real production AdvanceSubtickAfterFullIdle + UpdateSubtickEmaDur: 250ms hitch must snap cleanly without debt storm.
+	const int64_t simInt = kFreq / 100LL; // 10 ms
+	const int64_t minSafe = simInt / 10LL;
+	int64_t ema = 0;
+	ema = mc::sim::UpdateSubtickEmaDur(ema, (kFreq * 250LL) / 1000LL, simInt, kFreq);
+	Check(ema <= (kFreq * 20LL) / 1000LL, "250ms spike must be clamped in subtick EMA (got %lld)", ema);
+	int64_t nextRender = 0, nextSim = 0;
+	uint8_t probe = 0;
+	const int64_t tHitchStart = kFreq * 10LL;
+	const int64_t tHitchEnd   = tHitchStart + (kFreq * 250LL) / 1000LL;
+	// Branch 1: heavy EMA after spike rebases cleanly to tHitchEnd (no backlog debt).
+	mc::sim::AdvanceSubtickAfterFullIdle(false, 100u, 100u, 100u, kFreq, tHitchStart, tHitchEnd,
+	                                     tHitchEnd - tHitchStart, simInt, simInt, simInt,
+	                                     minSafe, minSafe, ema, probe, nextRender, nextSim);
+	Check(nextRender == tHitchEnd && nextSim == tHitchEnd + minSafe,
+	      "Heavy-EMA hitch must rebase to tEnd without debt (nr=%lld ns=%lld)", nextRender, nextSim);
+	// Branch 2: normal EMA after 250ms Alt+Tab/streaming gap rebases cleanly to tStart + interval (no debt storm).
+	const int64_t tResume = tHitchEnd + (kFreq * 250LL) / 1000LL;
+	mc::sim::AdvanceSubtickAfterFullIdle(false, 100u, 100u, 100u, kFreq, tResume, tResume + minSafe,
+	                                     minSafe, simInt, simInt, simInt,
+	                                     minSafe, minSafe, minSafe, probe, nextRender, nextSim);
+	Check(nextRender == tResume + simInt && nextSim == tResume + simInt,
+	      "Post-hitch resume must snap forward to tStart+interval (nr=%lld ns=%lld)", nextRender, nextSim);
 }
 
 void TestWorld2DAnchorBounds()
 {
-	// Verify World2DAnchor layout contract (48 bytes) & behind-camera clipping rule
+	// Verify World2DAnchor layout contract (48 bytes) & real production ProjectWorldToScreen behind-camera rejection.
 	static_assert(sizeof(mc::gfx::World2DAnchor) == 48u, "World2DAnchor must stay 48 bytes");
-	mc::gfx::World2DAnchor a{};
-	a.worldPos[0] = 10.0f; a.worldPos[1] = 20.0f; a.worldPos[2] = 3.0f;
-	a.simDepthZ = -1.5f; // behind camera
-	Check(a.simDepthZ <= 0.0f, "Behind-camera anchor depth detected");
+	const float eye[3] = { 100.0f, 200.0f, 15.0f };
+	const float at[3]  = { 100.0f, 210.0f, 15.0f };
+	const float up[3]  = { 0.0f, 0.0f, 1.0f };
+	const D3DMATRIX V  = MakeLookAtLH(eye, at, up);
+	const D3DMATRIX P  = MakePerspLH(1.22173f, 16.0f / 9.0f, 0.30f, 1000.0f);
+
+	float sx = -1.0f, sy = -1.0f;
+	const float inFront[3] = { 100.0f, 220.0f, 15.0f };
+	Check(mc::gfx::ProjectWorldToScreen(inFront, V, P, 1920.0f, 1080.0f, sx, sy),
+	      "Point directly in front of camera must project");
+	Check(fabsf(sx - 960.0f) < 1.0f && fabsf(sy - 540.0f) < 1.0f,
+	      "On-axis point must project to screen center (got %.2f, %.2f)", sx, sy);
+
+	const float behind[3] = { 100.0f, 190.0f, 15.0f };
+	Check(!mc::gfx::ProjectWorldToScreen(behind, V, P, 1920.0f, 1080.0f, sx, sy),
+	      "Behind-camera world point must be rejected by ProjectWorldToScreen");
+
+	const float nearClip[3] = { 100.0f, 200.02f, 15.0f };
+	Check(!mc::gfx::ProjectWorldToScreen(nearClip, V, P, 1920.0f, 1080.0f, sx, sy),
+	      "Point with cw <= 0.05 must be rejected by ProjectWorldToScreen");
 }
 
 } // namespace

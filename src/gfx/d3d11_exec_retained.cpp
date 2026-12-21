@@ -5,6 +5,7 @@
 #include "../core/debug_diag.h"
 #include "../core/debug_session.h"
 #include "../core/log.h"
+#include "../core/sentinel.h"
 
 #include <algorithm>
 #include <atomic>
@@ -94,13 +95,6 @@ bool D3D11Executor::ExecuteRetainedOp(CmdOp op, const void *pay, const FrameCmdB
 		}
 		return true;
 	}
-	case CmdOp::SetPassthroughBounds: {
-		const auto &c = *static_cast<const CmdSetPassthroughBounds *>(pay);
-		m_passBoundFlags = c.valid;
-		if ((m_passBoundFlags & kPassBoundValid) != 0u)
-			memcpy(m_passBoundSphere, c.sphere, sizeof(m_passBoundSphere));
-		return true;
-	}
 	case CmdOp::RetainedBatch: {
 		if (skipOffscreen) return true;
 		const auto &c = *static_cast<const CmdRetainedBatch *>(pay);
@@ -162,7 +156,7 @@ bool D3D11Executor::ExecuteRetainedOp(CmdOp op, const void *pay, const FrameCmdB
 				}
 			}
 			const Im3DDrawSubmit *effDraws = imDraws;
-			std::vector<Im3DDrawSubmit> patchedImDraws;
+			m_patchedImDraws.clear();
 			if (!isReplay && m_smallOffEvCnt > 0u && imDraws) {
 				for (uint32_t di = 0; di < c.drawCount; ++di) {
 					if (!imDraws[di].srv) continue;
@@ -178,11 +172,11 @@ bool D3D11Executor::ExecuteRetainedOp(CmdOp op, const void *pay, const FrameCmdB
 					}
 					sRes->Release();
 					if (repSrv && repSrv != imDraws[di].srv) {
-						if (patchedImDraws.empty()) patchedImDraws.assign(imDraws, imDraws + c.drawCount);
-						patchedImDraws[di].srv = repSrv;
+						if (m_patchedImDraws.empty()) m_patchedImDraws.assign(imDraws, imDraws + c.drawCount);
+						m_patchedImDraws[di].srv = repSrv;
 					}
 				}
-				if (!patchedImDraws.empty()) effDraws = patchedImDraws.data();
+				if (!m_patchedImDraws.empty()) effDraws = m_patchedImDraws.data();
 			}
 			RetainedFrameEnv env = c.env;
 			m_retained.SetNextBatchRawEnv(c.env, liveViewOverride != nullptr);
@@ -208,14 +202,22 @@ bool D3D11Executor::ExecuteRetainedOp(CmdOp op, const void *pay, const FrameCmdB
 	}
 	case CmdOp::RetainedTrimPools: {
 		if (!isReplay) {
+			const uint32_t freeVa = pay ? static_cast<const CmdSetU32 *>(pay)->value : 0u;
+			const bool aggressive = (freeVa != 0u && freeVa < kLowVaCritThresholdMB);
 			// Upload scratch is not referenced by replay. Drop its high-water dimensions under VA pressure.
 			ReleaseTexUploadStaging();
+			std::vector<std::vector<uint8_t>>().swap(m_shadowCpuPool);
+			if (!m_cbRingCpuShadow && !m_prepSkipDraw) {
+				std::vector<uint8_t>().swap(m_cbRingCpu);
+				std::vector<uint8_t>().swap(m_upVbCpu);
+				std::vector<uint8_t>().swap(m_upIbCpu);
+			}
 			if (m_preserveReplayActive) {
-				if (m_retainedReady) m_retained.DeferTrimPools();
+				if (m_retainedReady) m_retained.DeferTrimPools(aggressive);
 			} else {
 				if (m_retainedReady) {
 					const uint32_t ep0 = m_retained.PoolEpoch();
-					m_retained.TrimPools();
+					m_retained.TrimPools(aggressive);
 					if (m_retained.PoolEpoch() != ep0) InvalidateReplayCl();
 				}
 				if (g_cfg.ambientOcclusion == 0u) m_hbao.ReleaseRuntimeTargets();
@@ -333,33 +335,6 @@ bool D3D11Executor::ExecuteRetainedOp(CmdOp op, const void *pay, const FrameCmdB
 	}
 }
 
-void D3D11Executor::FillRadarCb(float &outMode, float outCenter[4], float outTrig[4]) const
-{
-	if (m_radarMode != 0u && m_replayLiveView && fabsf(m_replayRadarDYaw) > 1e-4f) {
-		outMode      = 1.0f;
-		outCenter[0] = m_radarCx;
-		outCenter[1] = m_radarCy;
-		outCenter[2] = m_radarRx;
-		outCenter[3] = m_radarRy;
-		outTrig[0]   = cosf(m_replayRadarDYaw);
-		outTrig[1]   = sinf(m_replayRadarDYaw);
-		outTrig[2]   = 1.0f / m_radarRx;
-		outTrig[3]   = 1.0f / m_radarRy;
-	} else {
-		outMode = 0.0f;
-		outCenter[0] = outCenter[1] = outCenter[2] = outCenter[3] = 0.0f;
-		outTrig[0]   = 1.0f; outTrig[1] = 0.0f; outTrig[2] = 1.0f; outTrig[3] = 1.0f;
-	}
-}
-
-// Never Replay-cull passthrough draws using DFF morphTarget[0].boundingSphere / RwFrameGetLtm: custom CRMP/mod
-// buildings & weapons routinely have offset/uncalibrated DFF spheres that disagree with .col / D3DTS_WORLD and
-// trigger Sim-on/Replay-off strobing (GTA CRenderer already frustum-culls every entity on Sim via .col bounds).
-bool D3D11Executor::IsPassthroughDrawCulled(bool)
-{
-	return false;
-}
-
 void D3D11Executor::InitGpuProfiler()
 {
 	if (!m_dev || m_isVirtualGpu) return;
@@ -452,7 +427,7 @@ void D3D11Executor::BeginGpuProfFrame(bool isReplay)
 		rs.pollAge = 0;
 	}
 
-	if (!(UiIsDebugHud() || IsDebugSessionActive()) || (++m_gpuProfTick % 60u) != 0u) return;
+	if (!IsDebugSessionActive() || (++m_gpuProfTick % 60u) != 0u) return;
 	auto &ws = m_gpuProf[m_gpuProfWrite];
 	if (ws.issued || !ws.disjoint || !ws.ts[0]) return;
 	ws.captureId = g_debugCaptureId.load(std::memory_order_acquire);
@@ -465,7 +440,7 @@ void D3D11Executor::BeginGpuProfFrame(bool isReplay)
 
 bool D3D11Executor::WantsGpuProfNextSim() const
 {
-	return (UiIsDebugHud() || IsDebugSessionActive()) && (((m_gpuProfTick + 1u) % 60u) == 0u);
+	return IsDebugSessionActive() && (((m_gpuProfTick + 1u) % 60u) == 0u);
 }
 
 void D3D11Executor::SwitchGpuProfBucket(GpuProfBucket next)

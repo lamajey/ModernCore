@@ -139,6 +139,15 @@ int main()
 	g_prevWndProc = nullptr;
 	dev->Release();
 	DestroyWindow(hwnd);
+	if (!ShouldSuppressAmazingStartupDeactivation(true, true, false, false, 1u, false) ||
+	    !ShouldSuppressAmazingStartupDeactivation(true, true, false, true, 5u, false) ||
+	    !ShouldSuppressAmazingStartupDeactivation(true, true, false, false, 20u, true) ||
+	    ShouldSuppressAmazingStartupDeactivation(true, true, false, false, 2u, false) ||
+	    ShouldSuppressAmazingStartupDeactivation(true, true, false, false, 80u, true) ||
+	    ShouldSuppressAmazingStartupDeactivation(false, true, false, false, 1u, true)) {
+		puts("FAIL: ShouldSuppressAmazingStartupDeactivation policy mismatch");
+		++errors;
+	}
 	printf("Amazing startup focus: %d failures\n", errors);
 	return errors != 0;
 }

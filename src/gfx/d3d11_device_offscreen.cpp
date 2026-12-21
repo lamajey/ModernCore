@@ -6,6 +6,7 @@
 #include "../core/debug_diag.h"
 #include "../core/log.h"
 #include "../core/sentinel.h"
+#include "../core/util_inline.h"
 
 #include <algorithm>
 #include <shobjidl.h>
@@ -95,14 +96,18 @@ void ProxyD3D11Device9::AbortOffscreenIsoToMain()
 	m_savedMainCmd = nullptr;
 	FlushRetainedIfPending();
 	if (m_curCmd && m_curCmd->CmdBytes() > 0u && m_curSlot >= 0) {
-		SyncHeldDeviceRefs();
-		m_presenter.BeginSubmitSlotWithSync(
-			m_curSlot, m_mainColor ? m_mainColor->Rtv() : nullptr, &m_deferQueue,
-			m_frameId.load(std::memory_order_relaxed), false,
-			[](void *, ID3D11Device *, ID3D11DeviceContext *) {}, nullptr);
-		m_curCmd = &m_presenter.AcquireWriteSlot(m_curSlot);
-		m_replayBlocks.current |= ReplayBlockTrace::OffscreenConflict;
-		m_presenter.WaitSyncDone();
+		if (m_presenter.CanSubmitSync()) {
+			SyncHeldDeviceRefs();
+			m_presenter.BeginSubmitSlotWithSync(
+				m_curSlot, m_mainColor ? m_mainColor->Rtv() : nullptr, &m_deferQueue,
+				m_frameId.load(std::memory_order_relaxed), false,
+				[](void *, ID3D11Device *, ID3D11DeviceContext *) {}, nullptr);
+			m_curCmd = &m_presenter.AcquireWriteSlot(m_curSlot);
+			m_replayBlocks.current |= ReplayBlockTrace::OffscreenConflict;
+			m_presenter.WaitSyncDone();
+		} else {
+			m_replayBlocks.current |= ReplayBlockTrace::OffscreenConflict;
+		}
 	}
 	if (m_offscreenCmd.CmdBytes() > 0u)
 		m_presenter.ExecuteOffscreenCmdSync(m_offscreenCmd, m_mainColor ? m_mainColor->Rtv() : nullptr);
@@ -338,7 +343,8 @@ void ProxyD3D11Device9::ApplyWindowModeForPP(const D3DPRESENT_PARAMETERS &pp)
 	m_fullscreenEmulated = (!realWindowed) && !g_cfg.borderless &&
 	                       (!hasBorderlessFlag || g_cfg.exclusiveFullscreen) && !radmirBorderless;
 
-	const bool winFocused = !IsIconic(m_hwnd) && m_presenter.IsAppActive() && (GetForegroundWindow() == m_hwnd || m_frameId == 0u);
+	const bool winFocused = !IsIconic(m_hwnd) && m_presenter.IsAppActive() &&
+	                        (GetForegroundWindow() == m_hwnd || m_frameId.load(std::memory_order_relaxed) <= 1u);
 	if (m_fullscreenEmulated && !m_presenter.FseOwnsDisplayMode() && (baseW != monW || baseH != monH)) {
 		memcpy(m_dispDevice, devName, sizeof(m_dispDevice));
 		m_dispW = baseW;
@@ -432,7 +438,7 @@ void ProxyD3D11Device9::EnsureTaskbarTab(HWND hwnd, const char *reason, bool log
 	// or pump re-entrant STA messages inside GTA's main thread / WndProc (protects CEF & Radmir).
 	static std::atomic<bool> s_tabBusy{ false };
 	if (!s_tabBusy.exchange(true, std::memory_order_acq_rel)) {
-		HANDLE hTh = CreateThread(nullptr, 65536u, [](LPVOID p) -> DWORD {
+		auto tabWorker = [](LPVOID p) -> DWORD {
 			HWND target = reinterpret_cast<HWND>(p);
 			static const CLSID kClsidTaskbarList = { 0x56FDF344u, 0xFD6Du, 0x11D0u, { 0x95u, 0x8Au, 0x00u, 0x60u, 0x97u, 0xC9u, 0xA0u, 0x90u } };
 			static const IID   kIidTaskbarList   = { 0x56FDF342u, 0xFD6Du, 0x11D0u, { 0x95u, 0x8Au, 0x00u, 0x60u, 0x97u, 0xC9u, 0xA0u, 0x90u } };
@@ -458,9 +464,9 @@ void ProxyD3D11Device9::EnsureTaskbarTab(HWND hwnd, const char *reason, bool log
 			}
 			s_tabBusy.store(false, std::memory_order_release);
 			return 0;
-		}, reinterpret_cast<LPVOID>(hwnd), 0u, nullptr);
-		if (hTh) CloseHandle(hTh);
-		else     s_tabBusy.store(false, std::memory_order_release);
+		};
+		if (!SpawnPinnedThread(tabWorker, reinterpret_cast<LPVOID>(hwnd), 65536u))
+			s_tabBusy.store(false, std::memory_order_release);
 	}
 	if (logDiag) {
 		static uint32_t s_logCnt = 0u;
@@ -621,7 +627,7 @@ bool ProxyD3D11Device9::ReadbackBufferToCpu(ID3D11Buffer *buf, uint32_t size, co
 	const uint64_t writeFrm = pMainCmdWriteFrame ? *pMainCmdWriteFrame : curFrame;
 	const bool needFlush = isSim && !m_savedMainCmd && (writeFrm == curFrame) &&
 	                       m_curCmd && m_curCmd->CmdBytes() > 0u && m_curSlot >= 0;
-	if (needFlush) {
+	if (needFlush && m_presenter.CanSubmitSync()) {
 		const bool canPreserve = !m_mainColorDirtyThisFrame && !m_emittedRetainedThisFrame;
 		SyncHeldDeviceRefs();
 		m_presenter.BeginSubmitSlotWithSync(

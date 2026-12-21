@@ -27,7 +27,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"Строка внизу экрана: FPS, время кадра, тики мира (SIM) и педа (PED), CPU/GPU и память (VA). По умолчанию включена.",
 		"Bottom strip with FPS, frame time, world (SIM) and ped (PED) ticks, CPU/GPU and free VA memory. Enabled by default.",
 		"屏幕底部状态栏：显示 FPS、帧时间、世界 (SIM) 与角色 (PED) 频率、CPU/GPU 耗时及可用内存 (VA)。默认开启。",
-		"/mc hud", "/mc hud", "/mc hud",
 		0u, 1u, 1u
 	},
 	// 1: Max FPS
@@ -40,7 +39,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"Ограничение кадров рендера. 0 (∞) убирает лимит для минимальной задержки. Двигай полосу или кликни по числу справа и впиши своё.",
 		"Caps render FPS. 0 (∞) removes the limit for lowest latency. Drag the bar or click the box on the right to type a number.",
 		"限制渲染帧率。设为 0 (∞) 可解除上限获得最低延迟。拖动滑块或点击右侧数字框直接输入数值。",
-		"0 или 10-10000  |  /mc fps", "0 or 10-10000  |  /mc fps", "0 或 10-10000  |  /mc fps",
 		10u, 10000u, 10u
 	},
 	// 2: Sim Hz
@@ -53,7 +51,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"Частота логики и физики мира GTA:SA. 100 Гц по умолчанию, для PvP и каптов лучше 60-100 Гц (ниже 60 замедляет анимации других игроков). 0 ставит 1:1 с FPS.",
 		"GTA:SA world physics tickrate. 100 Hz default, 60-100 Hz is best for PvP (below 60 slows other players' animations). 0 locks 1:1 to FPS.",
 		"GTA:SA 世界逻辑与物理频率。默认 100 Hz，PvP 建议 60-100 Hz（低于 60 会让其他玩家动作变慢）。0 表示与 FPS 1:1 同步。",
-		"Дефолт: 100  |  0 или 20-1000  |  /mc tick", "Default: 100  |  0 or 20-1000  |  /mc tick", "默认: 100  |  0 或 20-1000  |  /mc tick",
 		20u, 1000u, 5u
 	},
 	// 3: PedTick
@@ -66,7 +63,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"Отдельная физика твоего персонажа и авто: бег, прыжки, +C и управление. 100 Гц держит чёткий отклик, даже если мир просел или стоит низкий Sim Hz. 0 отключает.",
 		"Separate physics rate for your character and car: running, jumping, +C and driving. 100 Hz keeps response crisp even at lower Sim Hz. 0 turns it off.",
 		"独立的本地角色与载具物理频率：奔跑、跳跃、+C 射击与驾驶手感。100 Hz 可在低 Sim Hz 下保持跟手。0 为关闭。",
-		"Дефолт: 100  |  0 или 20-1000  |  /mc pedtick", "Default: 100  |  0 or 20-1000  |  /mc pedtick", "默认: 100  |  0 或 20-1000  |  /mc pedtick",
 		20u, 1000u, 10u
 	},
 	// 4: CameraInterp / True-3D Reprojection
@@ -79,7 +75,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"Вращает камеру напрямую с RawInput мыши без задержки и плавно дорисовывает авто и педов на GPU между тиками Sim Hz. Если выключить, картинка пойдёт 1:1 с Sim Hz.",
 		"Rotates camera directly from RawInput with zero lag and interpolates cars and peds on GPU between Sim ticks. Turning off locks frames 1:1 to Sim Hz.",
 		"通过鼠标 RawInput 零延迟旋转视角，并在 Sim 帧之间由 GPU 平滑插值车辆与人物。关闭后画面将与 Sim Hz 1:1 锁定。",
-		"Лучше держать вкл  |  /mc cam", "Recommended: On  |  /mc cam", "建议开启  |  /mc cam",
 		0u, 1u, 1u
 	},
 	// 5: HBAO+ Ambient Occlusion
@@ -92,7 +87,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"Объёмные тени в углах зданий, под авто и у бордюров (как NVIDIA Inspector AO). Среднее почти не ест FPS, высокое даёт более глубокие тени.",
 		"Contact shadows in building corners, under cars and curbs (NVIDIA Inspector AO look). Medium is light on GPU, High adds deeper shading.",
 		"建筑墙角、车底与路缘的立体接触阴影（类 NVIDIA Inspector AO 效果）。中等几乎不掉帧，高画质阴影更深。",
-		"/mc ao <0|1|2>", "/mc ao <0|1|2>", "/mc ao <0|1|2>",
 		0u, 2u, 1u
 	},
 	// 6: Exclusive Fullscreen
@@ -105,7 +99,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"Полноэкранный режим DXGI в обход DWM Windows. Убирает лимит DWM и снижает задержку вывода кадра.",
 		"True DXGI fullscreen bypassing Windows DWM. Removes DWM ceiling and lowers display latency.",
 		"绕过 Windows DWM 合成器的原生 DXGI 独占全屏。可解除 DWM 帧率限制并降低显示延迟。",
-		"/mc fse", "/mc fse", "/mc fse",
 		0u, 1u, 1u
 	},
 	// 7: Language
@@ -118,7 +111,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"Сразу меняет язык этого меню, сообщений в чате и комментариев в ModernCore.ini.",
 		"Switches the language of this menu, chat messages and ModernCore.ini comments right away.",
 		"立即切换本菜单、聊天提示和 ModernCore.ini 的界面语言（支持俄语、英语和简体中文）。",
-		"/mc lang <ru|en|zh>", "/mc lang <ru|en|zh>", "/mc lang <ru|en|zh>",
 		0u, 2u, 1u
 	},
 	// 8: Menu Hotkey
@@ -131,7 +123,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"Кликни по кнопке справа и нажми любую клавишу на клавиатуре (по умолчанию F12). ESC отменяет выбор.",
 		"Click the button on the right and press any keyboard key to rebind (F12 by default). ESC cancels.",
 		"点击右侧按钮后按下任意键盘按键即可绑定（默认 F12）。按 ESC 取消。",
-		"", "", "",
 		0u, 0u, 0u
 	},
 	{
@@ -143,7 +134,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"Введи имя латиницей без / и пробелов. Enter применяет, Esc отменяет.",
 		"Enter an ASCII name without / or spaces. Enter applies it, Esc cancels.",
 		"输入不带 / 和空格的 ASCII 名称。按 Enter 应用，按 Esc 取消。",
-		"ChatCommand в ModernCore.ini", "ChatCommand in ModernCore.ini", "ModernCore.ini 中的 ChatCommand",
 		0u, 0u, 0u
 	},
 	// 9: Telemetry
@@ -156,7 +146,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"На сервер уходят исключительно логи производительности, FPS и краши, чтобы быстрее чинить баги. Никакие пароли, ники, IP и личные данные не собираются и не хранятся. Ручной /mc debug работает всегда.",
 		"Only performance metrics, FPS and crash logs are sent to fix bugs faster. No passwords, nicknames, tokens or personal data are ever collected or stored. Manual /mc debug always works.",
 		"仅发送性能、FPS 与崩溃日志以帮助更快修复问题。绝不收集或存储任何密码、昵称或个人隐私数据。手动 /mc debug 始终可用。",
-		"Telemetry в ModernCore.ini", "Telemetry in ModernCore.ini", "ModernCore.ini 中的 Telemetry",
 		0u, 1u, 1u
 	},
 	// 9: Reset defaults
@@ -169,7 +158,6 @@ static constexpr SettingDescriptor kSettings[kSettingCount] = {
 		"Вернёт стандартные значения ModernCore: HUD вкл, FPS без лимита, Sim 100, PedTick 100, 3D-репроекция вкл.",
 		"Restores ModernCore defaults: HUD on, unlimited FPS, Sim 100, PedTick 100, True-3D on.",
 		"恢复 ModernCore 默认参数：开启 HUD、不限 FPS、Sim 100、PedTick 100、开启 3D 重投影。",
-		"/mc reset", "/mc reset", "/mc reset",
 		0u, 0u, 0u
 	},
 };
@@ -299,7 +287,6 @@ void ComputeDrawerLayout(uint32_t sw, uint32_t sh, DrawerLayout &out, const floa
 	out.panelRect  = { panelX, 0.0f, panelW, fsh };
 	const float headerH = Sc(60.0f, s);
 	out.headerRect = { panelX, 0.0f, panelW, headerH };
-	out.footerRect = { panelX, fsh, panelW, 0.0f };
 
 	const float innerX = panelX + out.padX;
 	const float innerW = panelW - out.padX * 2.0f;
@@ -336,7 +323,7 @@ void ComputeDrawerLayout(uint32_t sw, uint32_t sh, DrawerLayout &out, const floa
 		float rowH = Sc(42.0f, s);
 		if (d.kind == ControlKind::SliderInt)   rowH = Sc(58.0f, s);
 		else if (d.kind == ControlKind::CommandName) rowH = Sc(52.0f, s);
-		else if (d.kind == ControlKind::Segment3 || d.kind == ControlKind::Segment2) rowH = Sc(42.0f, s);
+		else if (d.kind == ControlKind::Segment3) rowH = Sc(42.0f, s);
 		else if (d.kind == ControlKind::ActionReset) {
 			curY += Sc(12.0f, s);
 			rowH = Sc(38.0f, s);
@@ -381,10 +368,10 @@ void ComputeDrawerLayout(uint32_t sw, uint32_t sh, DrawerLayout &out, const floa
 				rl.trackRect    = { innerX, trackY, innerW, trackH };
 				rl.trackHitRect = { innerX - Sc(4.0f, s), curY + Sc(30.0f, s), innerW + Sc(8.0f, s), Sc(26.0f, s) };
 			}
-		} else if (d.kind == ControlKind::Segment3 || d.kind == ControlKind::Segment2) {
+		} else if (d.kind == ControlKind::Segment3) {
 			rl.labelY = curY + Sc(11.0f, s);
-			const int32_t segCount = (d.kind == ControlKind::Segment3) ? 3 : 2;
-			const float grpW = (segCount == 3) ? ctrlColW : Sc(136.0f, s);
+			constexpr int32_t segCount = 3;
+			const float grpW = ctrlColW;
 			const float grpH = Sc(28.0f, s);
 			rl.segGroupRect = {
 				innerX + innerW - grpW,
@@ -555,7 +542,6 @@ void ApplySettingToggle(int32_t row, bool persistNow)
 		break;
 	case SettingId::Telemetry:
 		g_cfg.telemetry = !g_cfg.telemetry;
-		g_cfg.autoHitchReport = g_cfg.telemetry;
 		LogInfo("OverlayMenu: Telemetry=%d", g_cfg.telemetry ? 1 : 0);
 		break;
 	default:
@@ -576,7 +562,6 @@ void ApplySettingSegment(int32_t row, int32_t segIdx, bool persistNow)
 		if (segIdx < 0) segIdx = 0;
 		if (segIdx > 2) segIdx = 2;
 		g_cfg.language = static_cast<uint8_t>(segIdx);
-		g_cfg.english  = (g_cfg.language == 1u);
 		LogInfo("OverlayMenu: Language=%s", (g_cfg.language == 2u) ? "ZH" : (g_cfg.language == 1u ? "EN" : "RU"));
 		if (persistNow) SaveConfig();
 	}

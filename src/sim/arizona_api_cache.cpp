@@ -6,6 +6,7 @@
 #include "../core/patch.h"
 #include "../core/sentinel.h"
 
+#include <atomic>
 #include <intrin.h>
 #include <stdint.h>
 #include <string.h>
@@ -23,77 +24,151 @@ using GetFileAttributesWFn = DWORD(WINAPI *)(LPCWSTR);
 using LdrDllNotifyFn               = VOID(CALLBACK *)(ULONG reason, const void *data, PVOID ctx);
 using LdrRegisterDllNotificationFn = LONG(NTAPI *)(ULONG flags, LdrDllNotifyFn fn, PVOID ctx, PVOID *cookie);
 
-constexpr DWORD kCacheTtlMs     = 500u;
-constexpr DWORD kStartupGraceMs = 8000u;
-
-constexpr int kModSlots  = 256;
-constexpr int kModMask   = kModSlots - 1;
-constexpr int kMaxModLen = 128;
-
-constexpr int kFileSlots  = 1024;
-constexpr int kFileMask   = kFileSlots - 1;
-constexpr int kMaxPathLen = 260;
-
-struct ModSlot {
-	uint32_t hash;
-	uint16_t len;
-	bool     used;
-	bool     confirmed;
-	LONG     epoch;
-	DWORD    time;
-	HMODULE  mod;
-	DWORD    lastErr;
-	char     name[kMaxModLen];
-};
-
-struct FileAttrSlot {
-	uint32_t hash;
-	uint16_t len;
-	bool     used;
-	bool     confirmed;
-	DWORD    time;
-	DWORD    attrs;
-	DWORD    lastErr;
-	char     path[kMaxPathLen];
-};
-
-struct ModSlotW {
-	uint32_t hash;
-	uint16_t len;
-	bool     used;
-	bool     confirmed;
-	LONG     epoch;
-	DWORD    time;
-	HMODULE  mod;
-	DWORD    lastErr;
-	wchar_t  name[kMaxModLen];
-};
-
-struct FileAttrSlotW {
-	uint32_t hash;
-	uint16_t len;
-	bool     used;
-	bool     confirmed;
-	DWORD    time;
-	DWORD    attrs;
-	DWORD    lastErr;
-	wchar_t  path[kMaxPathLen];
-};
+constexpr DWORD kCacheTtlMs = 500u;
+constexpr int   kModSlots   = 256;
+constexpr int   kMaxModLen  = 128;
+constexpr int   kFileSlots  = 1024;
+constexpr int   kMaxPathLen = 260;
 
 GetModuleHandleAFn   g_origGetModHandle  = nullptr;
 GetModuleHandleWFn   g_origGetModHandleW = nullptr;
 GetFileAttributesAFn g_origGetFileAttr   = nullptr;
 GetFileAttributesWFn g_origGetFileAttrW  = nullptr;
 DWORD                g_mainThreadId      = 0;
-DWORD                g_startTick         = 0;
 PVOID                g_ldrCookie         = nullptr;
-volatile LONG        g_dllEpoch          = 1;
+std::atomic<LONG>    g_dllEpoch{ 1 };
+bool                 g_ldrNotifyOk       = false;
 bool                 g_installed         = false;
 
-ModSlot       g_modSlots[kModSlots]{};
-ModSlotW      g_modSlotsW[kModSlots]{};
-FileAttrSlot  g_fileSlots[kFileSlots]{};
-FileAttrSlotW g_fileSlotsW[kFileSlots]{};
+template <typename CharT>
+inline uint32_t LowerChar(CharT ch)
+{
+	if constexpr (sizeof(CharT) == 1) {
+		unsigned char c = static_cast<unsigned char>(ch);
+		return (c >= 'A' && c <= 'Z') ? static_cast<uint32_t>(c | 0x20u) : static_cast<uint32_t>(c);
+	} else {
+		uint16_t c = static_cast<uint16_t>(ch);
+		return (c >= L'A' && c <= L'Z') ? static_cast<uint32_t>(c | 0x20u) : static_cast<uint32_t>(c);
+	}
+}
+
+template <typename CharT, int MaxLen>
+inline bool HashCi(const CharT *p, uint32_t &outHash, uint16_t &outLen)
+{
+	uint32_t h = 2166136261u;
+	for (uint16_t n = 0; n < static_cast<uint16_t>(MaxLen); ++n) {
+		const CharT raw = p[n];
+		if (raw == 0) {
+			if (n == 0u) return false;
+			outHash = h;
+			outLen  = n;
+			return true;
+		}
+		h = (h ^ LowerChar(raw)) * 16777619u;
+	}
+	return false;
+}
+
+template <typename CharT>
+inline bool EqualCi(const CharT *a, const CharT *b, uint16_t len)
+{
+	for (uint16_t i = 0; i < len; ++i) {
+		if (LowerChar(a[i]) != LowerChar(b[i]))
+			return false;
+	}
+	return true;
+}
+
+template <typename CharT, typename RetT, int Slots, int MaxLen, bool UseEpoch>
+struct WinApiTwoWayCache {
+	static constexpr int kMask = Slots - 1;
+	struct Slot {
+		uint32_t hash      = 0;
+		uint16_t len       = 0;
+		bool     used      = false;
+		bool     confirmed = false;
+		LONG     epoch     = 0;
+		DWORD    time      = 0;
+		RetT     value{};
+		DWORD    lastErr   = 0;
+		CharT    key[MaxLen]{};
+	};
+	Slot slots[Slots]{};
+
+	template <typename CallOrigFn, typename IsFailFn>
+	RetT Query(const CharT *key, CallOrigFn callOrig, IsFailFn isFail)
+	{
+		uint32_t hash = 0;
+		uint16_t len  = 0;
+		if (!HashCi<CharT, MaxLen>(key, hash, len))
+			return callOrig(key);
+
+		const DWORD now   = GetTickCount();
+		const LONG  epoch = UseEpoch ? g_dllEpoch.load(std::memory_order_acquire) : 0;
+		const int   idx0  = static_cast<int>(hash & kMask);
+		const int   idx1  = (idx0 + 1) & kMask;
+
+		Slot *match = nullptr;
+		if (slots[idx0].used && slots[idx0].hash == hash && slots[idx0].len == len &&
+		    EqualCi(slots[idx0].key, key, len)) {
+			match = &slots[idx0];
+		} else if (slots[idx1].used && slots[idx1].hash == hash && slots[idx1].len == len &&
+		           EqualCi(slots[idx1].key, key, len)) {
+			match = &slots[idx1];
+		}
+
+		const bool matchFresh = match && (!UseEpoch || match->epoch == epoch) && (now - match->time) < kCacheTtlMs;
+		if (matchFresh) {
+			if (match->confirmed) {
+				if (isFail(match->value))
+					__writefsdword(0x34u, match->lastErr);
+				return match->value;
+			}
+			const RetT  val = callOrig(key);
+			const DWORD err = isFail(val) ? __readfsdword(0x34u) : 0u;
+			if (val == match->value) {
+				match->confirmed = true;
+			} else {
+				match->value     = val;
+				match->lastErr   = err;
+				match->confirmed = false;
+			}
+			if constexpr (UseEpoch) match->epoch = g_dllEpoch.load(std::memory_order_acquire);
+			match->time = now;
+			return val;
+		}
+
+		const RetT  val = callOrig(key);
+		const DWORD err = isFail(val) ? __readfsdword(0x34u) : 0u;
+
+		Slot *dst = match;
+		if (!dst) {
+			auto stale = [&](const Slot &s) {
+				return !s.used || (UseEpoch && s.epoch != epoch) || (now - s.time) >= kCacheTtlMs;
+			};
+			if (stale(slots[idx0]))      dst = &slots[idx0];
+			else if (stale(slots[idx1])) dst = &slots[idx1];
+			else dst = (static_cast<int32_t>(slots[idx0].time - slots[idx1].time) <= 0) ? &slots[idx0] : &slots[idx1];
+		}
+
+		dst->hash      = hash;
+		dst->len       = len;
+		dst->used      = true;
+		dst->confirmed = false;
+		if constexpr (UseEpoch) dst->epoch = g_dllEpoch.load(std::memory_order_acquire);
+		dst->time      = now;
+		dst->value     = val;
+		dst->lastErr   = err;
+		memcpy(dst->key, key, static_cast<size_t>(len) * sizeof(CharT));
+		dst->key[len] = 0;
+		return val;
+	}
+};
+
+WinApiTwoWayCache<char,    HMODULE, kModSlots,  kMaxModLen,  true>  g_modCacheA;
+WinApiTwoWayCache<wchar_t, HMODULE, kModSlots,  kMaxModLen,  true>  g_modCacheW;
+WinApiTwoWayCache<char,    DWORD,   kFileSlots, kMaxPathLen, false> g_fileCacheA;
+WinApiTwoWayCache<wchar_t, DWORD,   kFileSlots, kMaxPathLen, false> g_fileCacheW;
 
 bool IsArizonaLauncherOnly()
 {
@@ -112,77 +187,9 @@ inline int32_t Rel32(const void *from, const void *to)
 	return static_cast<int32_t>(reinterpret_cast<intptr_t>(to) - (reinterpret_cast<intptr_t>(from) + 5));
 }
 
-template <int MaxLen>
-inline bool HashCi(const char *p, uint32_t &outHash, uint16_t &outLen)
-{
-	uint32_t h = 2166136261u;
-	uint16_t n = 0;
-	for (; n < static_cast<uint16_t>(MaxLen); ++n) {
-		unsigned char c = static_cast<unsigned char>(p[n]);
-		if (c == 0u) {
-			if (n == 0u)
-				return false;
-			outHash = h;
-			outLen  = n;
-			return true;
-		}
-		if (c >= 'A' && c <= 'Z')
-			c |= 0x20u;
-		h = (h ^ c) * 16777619u;
-	}
-	return false;
-}
-
-inline bool EqualCi(const char *a, const char *b, uint16_t len)
-{
-	for (uint16_t i = 0; i < len; ++i) {
-		unsigned char ca = static_cast<unsigned char>(a[i]);
-		unsigned char cb = static_cast<unsigned char>(b[i]);
-		if (ca >= 'A' && ca <= 'Z') ca |= 0x20u;
-		if (cb >= 'A' && cb <= 'Z') cb |= 0x20u;
-		if (ca != cb)
-			return false;
-	}
-	return true;
-}
-
-template <int MaxLen>
-inline bool HashCiW(const wchar_t *p, uint32_t &outHash, uint16_t &outLen)
-{
-	uint32_t h = 2166136261u;
-	uint16_t n = 0;
-	for (; n < static_cast<uint16_t>(MaxLen); ++n) {
-		wchar_t c = p[n];
-		if (c == 0) {
-			if (n == 0u)
-				return false;
-			outHash = h;
-			outLen  = n;
-			return true;
-		}
-		if (c >= L'A' && c <= L'Z')
-			c = static_cast<wchar_t>(c | 0x20u);
-		h = (h ^ static_cast<uint32_t>(static_cast<uint16_t>(c))) * 16777619u;
-	}
-	return false;
-}
-
-inline bool EqualCiW(const wchar_t *a, const wchar_t *b, uint16_t len)
-{
-	for (uint16_t i = 0; i < len; ++i) {
-		wchar_t ca = a[i];
-		wchar_t cb = b[i];
-		if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca | 0x20u);
-		if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb | 0x20u);
-		if (ca != cb)
-			return false;
-	}
-	return true;
-}
-
 VOID CALLBACK OnDllNotify(ULONG, const void *, PVOID)
 {
-	InterlockedIncrement(&g_dllEpoch);
+	g_dllEpoch.fetch_add(1, std::memory_order_release);
 }
 
 HMODULE WINAPI HkGetModuleHandleA(LPCSTR name)
@@ -191,145 +198,9 @@ HMODULE WINAPI HkGetModuleHandleA(LPCSTR name)
 		const auto *peb = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(__readfsdword(0x30u)));
 		return *reinterpret_cast<HMODULE const *>(peb + 8);
 	}
-	if (GetCurrentThreadId() != g_mainThreadId)
+	if (!g_ldrNotifyOk || GetCurrentThreadId() != g_mainThreadId)
 		return g_origGetModHandle(name);
-
-	const DWORD now = GetTickCount();
-	if ((now - g_startTick) < kStartupGraceMs)
-		return g_origGetModHandle(name);
-
-	uint32_t hash = 0;
-	uint16_t len  = 0;
-	if (!HashCi<kMaxModLen>(name, hash, len))
-		return g_origGetModHandle(name);
-
-	const LONG epoch = g_dllEpoch;
-	const int idx0 = static_cast<int>(hash & kModMask);
-	const int idx1 = (idx0 + 1) & kModMask;
-
-	ModSlot *match = nullptr;
-	if (g_modSlots[idx0].used && g_modSlots[idx0].hash == hash && g_modSlots[idx0].len == len &&
-	    EqualCi(g_modSlots[idx0].name, name, len)) {
-		match = &g_modSlots[idx0];
-	} else if (g_modSlots[idx1].used && g_modSlots[idx1].hash == hash && g_modSlots[idx1].len == len &&
-	           EqualCi(g_modSlots[idx1].name, name, len)) {
-		match = &g_modSlots[idx1];
-	}
-
-	if (match && match->epoch == epoch && (now - match->time) < kCacheTtlMs) {
-		if (match->confirmed) {
-			if (!match->mod)
-				__writefsdword(0x34u, match->lastErr);
-			return match->mod;
-		}
-		HMODULE mod = g_origGetModHandle(name);
-		const DWORD err = mod ? 0u : __readfsdword(0x34u);
-		if (mod == match->mod) {
-			match->confirmed = true;
-		} else {
-			match->mod       = mod;
-			match->lastErr   = err;
-			match->confirmed = false;
-		}
-		match->epoch = g_dllEpoch;
-		match->time  = now;
-		return mod;
-	}
-
-	HMODULE mod = g_origGetModHandle(name);
-	const DWORD err = mod ? 0u : __readfsdword(0x34u);
-
-	ModSlot *dst = match;
-	if (!dst) {
-		if (!g_modSlots[idx0].used || g_modSlots[idx0].epoch != epoch || (now - g_modSlots[idx0].time) >= kCacheTtlMs)
-			dst = &g_modSlots[idx0];
-		else if (!g_modSlots[idx1].used || g_modSlots[idx1].epoch != epoch || (now - g_modSlots[idx1].time) >= kCacheTtlMs)
-			dst = &g_modSlots[idx1];
-		else
-			dst = (static_cast<int32_t>(g_modSlots[idx0].time - g_modSlots[idx1].time) <= 0) ? &g_modSlots[idx0] : &g_modSlots[idx1];
-	}
-
-	dst->hash      = hash;
-	dst->len       = len;
-	dst->used      = true;
-	dst->confirmed = false;
-	dst->epoch     = g_dllEpoch;
-	dst->time      = now;
-	dst->mod       = mod;
-	dst->lastErr   = err;
-	memcpy(dst->name, name, len);
-	dst->name[len] = '\0';
-	return mod;
-}
-
-DWORD WINAPI HkGetFileAttributesA(LPCSTR path)
-{
-	if (!path || GetCurrentThreadId() != g_mainThreadId)
-		return g_origGetFileAttr(path);
-
-	const DWORD now = GetTickCount();
-	if ((now - g_startTick) < kStartupGraceMs)
-		return g_origGetFileAttr(path);
-
-	uint32_t hash = 0;
-	uint16_t len  = 0;
-	if (!HashCi<kMaxPathLen>(path, hash, len))
-		return g_origGetFileAttr(path);
-
-	const int idx0 = static_cast<int>(hash & kFileMask);
-	const int idx1 = (idx0 + 1) & kFileMask;
-
-	FileAttrSlot *match = nullptr;
-	if (g_fileSlots[idx0].used && g_fileSlots[idx0].hash == hash && g_fileSlots[idx0].len == len &&
-	    EqualCi(g_fileSlots[idx0].path, path, len)) {
-		match = &g_fileSlots[idx0];
-	} else if (g_fileSlots[idx1].used && g_fileSlots[idx1].hash == hash && g_fileSlots[idx1].len == len &&
-	           EqualCi(g_fileSlots[idx1].path, path, len)) {
-		match = &g_fileSlots[idx1];
-	}
-
-	if (match && (now - match->time) < kCacheTtlMs) {
-		if (match->confirmed) {
-			if (match->attrs == INVALID_FILE_ATTRIBUTES)
-				__writefsdword(0x34u, match->lastErr);
-			return match->attrs;
-		}
-		const DWORD attrs = g_origGetFileAttr(path);
-		const DWORD err   = (attrs == INVALID_FILE_ATTRIBUTES) ? __readfsdword(0x34u) : 0u;
-		if (attrs == match->attrs) {
-			match->confirmed = true;
-		} else {
-			match->attrs     = attrs;
-			match->lastErr   = err;
-			match->confirmed = false;
-		}
-		match->time = now;
-		return attrs;
-	}
-
-	const DWORD attrs = g_origGetFileAttr(path);
-	const DWORD err   = (attrs == INVALID_FILE_ATTRIBUTES) ? __readfsdword(0x34u) : 0u;
-
-	FileAttrSlot *dst = match;
-	if (!dst) {
-		if (!g_fileSlots[idx0].used || (now - g_fileSlots[idx0].time) >= kCacheTtlMs)
-			dst = &g_fileSlots[idx0];
-		else if (!g_fileSlots[idx1].used || (now - g_fileSlots[idx1].time) >= kCacheTtlMs)
-			dst = &g_fileSlots[idx1];
-		else
-			dst = (static_cast<int32_t>(g_fileSlots[idx0].time - g_fileSlots[idx1].time) <= 0) ? &g_fileSlots[idx0] : &g_fileSlots[idx1];
-	}
-
-	dst->hash      = hash;
-	dst->len       = len;
-	dst->used      = true;
-	dst->confirmed = false;
-	dst->time      = now;
-	dst->attrs     = attrs;
-	dst->lastErr   = err;
-	memcpy(dst->path, path, len);
-	dst->path[len] = '\0';
-	return attrs;
+	return g_modCacheA.Query(name, g_origGetModHandle, [](HMODULE h) { return h == nullptr; });
 }
 
 HMODULE WINAPI HkGetModuleHandleW(LPCWSTR name)
@@ -338,145 +209,23 @@ HMODULE WINAPI HkGetModuleHandleW(LPCWSTR name)
 		const auto *peb = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(__readfsdword(0x30u)));
 		return *reinterpret_cast<HMODULE const *>(peb + 8);
 	}
-	if (GetCurrentThreadId() != g_mainThreadId)
+	if (!g_ldrNotifyOk || GetCurrentThreadId() != g_mainThreadId)
 		return g_origGetModHandleW(name);
+	return g_modCacheW.Query(name, g_origGetModHandleW, [](HMODULE h) { return h == nullptr; });
+}
 
-	const DWORD now = GetTickCount();
-	if ((now - g_startTick) < kStartupGraceMs)
-		return g_origGetModHandleW(name);
-
-	uint32_t hash = 0;
-	uint16_t len  = 0;
-	if (!HashCiW<kMaxModLen>(name, hash, len))
-		return g_origGetModHandleW(name);
-
-	const LONG epoch = g_dllEpoch;
-	const int idx0 = static_cast<int>(hash & kModMask);
-	const int idx1 = (idx0 + 1) & kModMask;
-
-	ModSlotW *match = nullptr;
-	if (g_modSlotsW[idx0].used && g_modSlotsW[idx0].hash == hash && g_modSlotsW[idx0].len == len &&
-	    EqualCiW(g_modSlotsW[idx0].name, name, len)) {
-		match = &g_modSlotsW[idx0];
-	} else if (g_modSlotsW[idx1].used && g_modSlotsW[idx1].hash == hash && g_modSlotsW[idx1].len == len &&
-	           EqualCiW(g_modSlotsW[idx1].name, name, len)) {
-		match = &g_modSlotsW[idx1];
-	}
-
-	if (match && match->epoch == epoch && (now - match->time) < kCacheTtlMs) {
-		if (match->confirmed) {
-			if (!match->mod)
-				__writefsdword(0x34u, match->lastErr);
-			return match->mod;
-		}
-		HMODULE mod = g_origGetModHandleW(name);
-		const DWORD err = mod ? 0u : __readfsdword(0x34u);
-		if (mod == match->mod) {
-			match->confirmed = true;
-		} else {
-			match->mod       = mod;
-			match->lastErr   = err;
-			match->confirmed = false;
-		}
-		match->epoch = g_dllEpoch;
-		match->time  = now;
-		return mod;
-	}
-
-	HMODULE mod = g_origGetModHandleW(name);
-	const DWORD err = mod ? 0u : __readfsdword(0x34u);
-
-	ModSlotW *dst = match;
-	if (!dst) {
-		if (!g_modSlotsW[idx0].used || g_modSlotsW[idx0].epoch != epoch || (now - g_modSlotsW[idx0].time) >= kCacheTtlMs)
-			dst = &g_modSlotsW[idx0];
-		else if (!g_modSlotsW[idx1].used || g_modSlotsW[idx1].epoch != epoch || (now - g_modSlotsW[idx1].time) >= kCacheTtlMs)
-			dst = &g_modSlotsW[idx1];
-		else
-			dst = (static_cast<int32_t>(g_modSlotsW[idx0].time - g_modSlotsW[idx1].time) <= 0) ? &g_modSlotsW[idx0] : &g_modSlotsW[idx1];
-	}
-
-	dst->hash      = hash;
-	dst->len       = len;
-	dst->used      = true;
-	dst->confirmed = false;
-	dst->epoch     = g_dllEpoch;
-	dst->time      = now;
-	dst->mod       = mod;
-	dst->lastErr   = err;
-	memcpy(dst->name, name, static_cast<size_t>(len) * sizeof(wchar_t));
-	dst->name[len] = L'\0';
-	return mod;
+DWORD WINAPI HkGetFileAttributesA(LPCSTR path)
+{
+	if (!path || GetCurrentThreadId() != g_mainThreadId)
+		return g_origGetFileAttr(path);
+	return g_fileCacheA.Query(path, g_origGetFileAttr, [](DWORD a) { return a == INVALID_FILE_ATTRIBUTES; });
 }
 
 DWORD WINAPI HkGetFileAttributesW(LPCWSTR path)
 {
 	if (!path || GetCurrentThreadId() != g_mainThreadId)
 		return g_origGetFileAttrW(path);
-
-	const DWORD now = GetTickCount();
-	if ((now - g_startTick) < kStartupGraceMs)
-		return g_origGetFileAttrW(path);
-
-	uint32_t hash = 0;
-	uint16_t len  = 0;
-	if (!HashCiW<kMaxPathLen>(path, hash, len))
-		return g_origGetFileAttrW(path);
-
-	const int idx0 = static_cast<int>(hash & kFileMask);
-	const int idx1 = (idx0 + 1) & kFileMask;
-
-	FileAttrSlotW *match = nullptr;
-	if (g_fileSlotsW[idx0].used && g_fileSlotsW[idx0].hash == hash && g_fileSlotsW[idx0].len == len &&
-	    EqualCiW(g_fileSlotsW[idx0].path, path, len)) {
-		match = &g_fileSlotsW[idx0];
-	} else if (g_fileSlotsW[idx1].used && g_fileSlotsW[idx1].hash == hash && g_fileSlotsW[idx1].len == len &&
-	           EqualCiW(g_fileSlotsW[idx1].path, path, len)) {
-		match = &g_fileSlotsW[idx1];
-	}
-
-	if (match && (now - match->time) < kCacheTtlMs) {
-		if (match->confirmed) {
-			if (match->attrs == INVALID_FILE_ATTRIBUTES)
-				__writefsdword(0x34u, match->lastErr);
-			return match->attrs;
-		}
-		const DWORD attrs = g_origGetFileAttrW(path);
-		const DWORD err   = (attrs == INVALID_FILE_ATTRIBUTES) ? __readfsdword(0x34u) : 0u;
-		if (attrs == match->attrs) {
-			match->confirmed = true;
-		} else {
-			match->attrs     = attrs;
-			match->lastErr   = err;
-			match->confirmed = false;
-		}
-		match->time = now;
-		return attrs;
-	}
-
-	const DWORD attrs = g_origGetFileAttrW(path);
-	const DWORD err   = (attrs == INVALID_FILE_ATTRIBUTES) ? __readfsdword(0x34u) : 0u;
-
-	FileAttrSlotW *dst = match;
-	if (!dst) {
-		if (!g_fileSlotsW[idx0].used || (now - g_fileSlotsW[idx0].time) >= kCacheTtlMs)
-			dst = &g_fileSlotsW[idx0];
-		else if (!g_fileSlotsW[idx1].used || (now - g_fileSlotsW[idx1].time) >= kCacheTtlMs)
-			dst = &g_fileSlotsW[idx1];
-		else
-			dst = (static_cast<int32_t>(g_fileSlotsW[idx0].time - g_fileSlotsW[idx1].time) <= 0) ? &g_fileSlotsW[idx0] : &g_fileSlotsW[idx1];
-	}
-
-	dst->hash      = hash;
-	dst->len       = len;
-	dst->used      = true;
-	dst->confirmed = false;
-	dst->time      = now;
-	dst->attrs     = attrs;
-	dst->lastErr   = err;
-	memcpy(dst->path, path, static_cast<size_t>(len) * sizeof(wchar_t));
-	dst->path[len] = L'\0';
-	return attrs;
+	return g_fileCacheW.Query(path, g_origGetFileAttrW, [](DWORD a) { return a == INVALID_FILE_ATTRIBUTES; });
 }
 
 bool InstallHotpatch(uint8_t *fn, const void *hookFn, void **outOrig)
@@ -570,35 +319,30 @@ void InstallArizonaApiCaches()
 
 	g_installed    = true;
 	g_mainThreadId = GetCurrentThreadId();
-	g_startTick    = GetTickCount();
 
-	bool ldrOk = false;
 	if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
 		auto regFn = reinterpret_cast<LdrRegisterDllNotificationFn>(GetProcAddress(ntdll, "LdrRegisterDllNotification"));
 		if (regFn && regFn(0, &OnDllNotify, nullptr, &g_ldrCookie) == 0)
-			ldrOk = true;
+			g_ldrNotifyOk = true;
 	}
 
-	uint8_t *fnMod = ResolveKernelApi("GetModuleHandleA");
-	const bool modOk = fnMod && InstallHotpatch(fnMod, reinterpret_cast<const void *>(&HkGetModuleHandleA),
-	                                            reinterpret_cast<void **>(&g_origGetModHandle));
-	if (modOk) {
-		LogInfo("ArizonaApiCaches: GetModuleHandleA cached on main thread (ttl=%u ms, ldrNotify=%d)",
-		        static_cast<unsigned>(kCacheTtlMs), ldrOk ? 1 : 0);
-	} else {
-		g_origGetModHandle = nullptr;
-		LogInfo("ArizonaApiCaches: GetModuleHandleA prologue mismatch - skipped");
+	bool modOk = false, modWOk = false;
+	if (g_ldrNotifyOk) {
+		uint8_t *fnMod = ResolveKernelApi("GetModuleHandleA");
+		modOk = fnMod && InstallHotpatch(fnMod, reinterpret_cast<const void *>(&HkGetModuleHandleA),
+		                                 reinterpret_cast<void **>(&g_origGetModHandle));
+		if (!modOk) g_origGetModHandle = nullptr;
+
+		uint8_t *fnModW = ResolveKernelApi("GetModuleHandleW");
+		modWOk = fnModW && InstallHotpatch(fnModW, reinterpret_cast<const void *>(&HkGetModuleHandleW),
+		                                   reinterpret_cast<void **>(&g_origGetModHandleW));
+		if (!modWOk) g_origGetModHandleW = nullptr;
 	}
 
 	uint8_t *fnAttr = ResolveKernelApi("GetFileAttributesA");
 	const bool attrOk = fnAttr && InstallHotpatch(fnAttr, reinterpret_cast<const void *>(&HkGetFileAttributesA),
 	                                              reinterpret_cast<void **>(&g_origGetFileAttr));
 	if (!attrOk) g_origGetFileAttr = nullptr;
-
-	uint8_t *fnModW = ResolveKernelApi("GetModuleHandleW");
-	const bool modWOk = fnModW && InstallHotpatch(fnModW, reinterpret_cast<const void *>(&HkGetModuleHandleW),
-	                                              reinterpret_cast<void **>(&g_origGetModHandleW));
-	if (!modWOk) g_origGetModHandleW = nullptr;
 
 	uint8_t *fnAttrW = ResolveKernelApi("GetFileAttributesW");
 	const bool attrWOk = fnAttrW && InstallHotpatch(fnAttrW, reinterpret_cast<const void *>(&HkGetFileAttributesW),
@@ -608,7 +352,7 @@ void InstallArizonaApiCaches()
 	// Never globally inline-hook user32!GetKeyboardLayout (MSCTF.dll recursion) or user32!GetAsyncKeyState
 	// (bit 0x0001 read-and-clear edge starvation breaks CEF/inventory ESC close across callers in the same frame).
 	LogInfo("ArizonaApiCaches: ModA=%d ModW=%d AttrA=%d AttrW=%d (ldrNotify=%d)",
-	        modOk ? 1 : 0, modWOk ? 1 : 0, attrOk ? 1 : 0, attrWOk ? 1 : 0, ldrOk ? 1 : 0);
+	        modOk ? 1 : 0, modWOk ? 1 : 0, attrOk ? 1 : 0, attrWOk ? 1 : 0, g_ldrNotifyOk ? 1 : 0);
 }
 
 } // namespace mc::sim

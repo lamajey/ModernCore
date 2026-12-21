@@ -77,6 +77,75 @@ inline void InterpolateCameraTarget(int16_t mode, const float prev[3], const flo
 		out[i] = curr[i] + (prev[i] - curr[i]) * u;
 }
 
+// Pure next-tick GTA:SA CCamera::Process transition cosine weight (pitch) & projected horizontal lever-arm ratio (yaw).
+struct TransitionGainInput {
+	bool     active       = false;
+	uint32_t nowMs        = 0u;
+	uint32_t startMs      = 0u;
+	uint32_t durMs        = 0u;
+	float    stopMove     = 0.0f;
+	float    stopCatch    = 1.0f;
+	uint32_t durTgtMs     = 0u;
+	float    stopMoveTgt  = 0.0f;
+	float    stopCatchTgt = 1.0f;
+	float    src0[2]{};
+	float    tgt0[2]{};
+	float    src1[2]{};
+	float    tgt1[2]{};
+	float    stepMs       = 0.0f;
+};
+
+inline float ComputeTransitionMouseGainPure(const TransitionGainInput &in, float *outPitchGain = nullptr)
+{
+	constexpr float kPiF = 3.14159265358979323846f;
+	if (outPitchGain) *outPitchGain = 1.0f;
+	if (!in.active)
+		return 1.0f;
+	if (in.durMs == 0u || !isfinite(in.stopMove) || !isfinite(in.stopCatch) || in.stopCatch <= 1e-4f || in.nowMs < in.startMs) {
+		if (outPitchGain) *outPitchGain = 0.0f;
+		return 0.0f;
+	}
+	const float elapsedNext = static_cast<float>(in.nowMs - in.startMs) + (std::clamp)(in.stepMs, 0.0f, 55.0f);
+	if (elapsedNext >= static_cast<float>(in.durMs))
+		return 1.0f;
+	const float frac = elapsedNext / static_cast<float>(in.durMs);
+	if (frac <= in.stopMove) {
+		if (outPitchGain) *outPitchGain = 0.0f;
+		return 0.0f;
+	}
+	const float u = (std::clamp)((frac - in.stopMove) / in.stopCatch, 0.0f, 1.0f);
+	const float w = 0.5f - 0.5f * cosf(u * kPiF);
+
+	float wTgt = w;
+	if (in.durTgtMs > 0u && isfinite(in.stopMoveTgt) && isfinite(in.stopCatchTgt) && in.stopCatchTgt > 1e-4f) {
+		if (elapsedNext >= static_cast<float>(in.durTgtMs)) {
+			wTgt = 1.0f;
+		} else {
+			const float fracT = elapsedNext / static_cast<float>(in.durTgtMs);
+			wTgt = (fracT <= in.stopMoveTgt)
+				? 0.0f
+				: (0.5f - 0.5f * cosf((std::clamp)((fracT - in.stopMoveTgt) / in.stopCatchTgt, 0.0f, 1.0f) * kPiF));
+		}
+	}
+
+	float lever = 1.0f, leverP = 1.0f;
+	if (isfinite(in.src0[0]) && isfinite(in.src0[1]) && isfinite(in.tgt0[0]) && isfinite(in.tgt0[1]) &&
+	    isfinite(in.src1[0]) && isfinite(in.src1[1]) && isfinite(in.tgt1[0]) && isfinite(in.tgt1[1])) {
+		const float ax = in.src1[0] - in.tgt1[0], ay = in.src1[1] - in.tgt1[1];
+		const float nx = (in.src0[0] + w * (in.src1[0] - in.src0[0])) - (in.tgt0[0] + wTgt * (in.tgt1[0] - in.tgt0[0]));
+		const float ny = (in.src0[1] + w * (in.src1[1] - in.src0[1])) - (in.tgt0[1] + wTgt * (in.tgt1[1] - in.tgt0[1]));
+		const float dAct  = hypotf(ax, ay);
+		const float lNext = hypotf(nx, ny);
+		if (dAct > 0.25f && dAct < 50.0f && lNext > 0.25f && lNext < 50.0f) {
+			const float cosD = (std::clamp)((ax * nx + ay * ny) / (dAct * lNext), 0.25f, 1.0f);
+			lever  = (std::clamp)((dAct * cosD) / lNext, 0.45f, 1.80f);
+			leverP = (std::clamp)(dAct / lNext, 0.45f, 1.80f);
+		}
+	}
+	if (outPitchGain) *outPitchGain = w * leverP;
+	return w * lever;
+}
+
 // Exact double-precision camera world position from a D3D9 View matrix: camPos = -t * R^-1 (Cramer's rule).
 // Never assumes R is orthonormal (R^T == R^-1): even 1e-4 float32 drift in RwMatrixInvert (cLen=0.9999)
 // causes 0.50-0.72m position jumps at 3500m from origin when using -t * R^T!
@@ -182,10 +251,6 @@ public:
 	void    ReadRtLocalAim(float out[4]) const { memcpy(out, m_rtLocalAim, 16); }
 	bool    IsRtLocalAiming() const { return m_rtLocalAimActive; }
 	void    ResetRtLocalAim() const { m_rtLocalAim[0] = m_rtLocalAim[1] = m_rtLocalAim[2] = 0.0f; m_rtLocalAim[3] = 1.0f; m_rtLocalAimActive = false; }
-
-	// [SimThread] On-demand /mc debug camera+subtick trace capture -> ModernCore_camdebug.log.
-	bool ToggleDebugCapture(uint32_t durationSec = 8u);
-	void PollDebugCapture();
 
 private:
 	Camera1000Hz() = default;
@@ -328,6 +393,7 @@ private:
 	int8_t                m_rawParityYSign        = 0; // +1 normal, -1 negated Y (e.g. mousefix.asi)
 	bool                  m_camStillIgnored       = false;
 	bool                  m_lastSubWasPreRender   = false;
+	bool                  m_subSeededFromSim      = false;
 	uint32_t              m_subPrevTimeMs         = 0;
 	int64_t               m_preRenderGapEmaQpc    = 0;
 	int64_t               m_qpcFreq               = 10000000LL;

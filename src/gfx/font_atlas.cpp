@@ -6,9 +6,9 @@
 #include "../core/debug_session.h"
 #include "../core/log.h"
 #include "../core/patch.h"
-#include "../retained/world2d_anchors.h"
 
 #include <algorithm>
+#include <atomic>
 #include <d3d9.h>
 #include <intrin.h>
 #include <math.h>
@@ -103,6 +103,37 @@ struct TextVert {
 
 constexpr uint32_t kAtlasW = 1024u;
 constexpr uint32_t kAtlasH = 1024u;
+constexpr uint32_t kFontFallbackMinVaMb = 160u;
+
+bool IsFontFallbackVaSafe() noexcept
+{
+	MEMORYSTATUSEX ms{};
+	ms.dwLength = sizeof(ms);
+	if (!GlobalMemoryStatusEx(&ms)) return true;
+	return (ms.ullAvailVirtual >> 20u) >= kFontFallbackMinVaMb;
+}
+
+INT CallRealDrawTextASeh(ID3DXFontRaw *real, void *pSprite, LPCSTR str, INT cnt, LPRECT rc,
+                         DWORD fmt, D3DCOLOR col, int fallbackH, bool &faulted) noexcept
+{
+	__try {
+		return real->DrawTextA(pSprite, str, cnt, rc, fmt, col);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		faulted = true;
+		return fallbackH;
+	}
+}
+
+INT CallRealDrawTextWSeh(ID3DXFontRaw *real, void *pSprite, LPCWSTR str, INT cnt, LPRECT rc,
+                         DWORD fmt, D3DCOLOR col, int fallbackH, bool &faulted) noexcept
+{
+	__try {
+		return real->DrawTextW(pSprite, str, cnt, rc, fmt, col);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		faulted = true;
+		return fallbackH;
+	}
+}
 
 class ProxyID3DXFont final : public ID3DXFontRaw {
 public:
@@ -121,6 +152,7 @@ public:
 	{
 		ReleaseAtlas();
 		ReleaseDib();
+		if (m_fallbackFont) { DeleteObject(m_fallbackFont); m_fallbackFont = nullptr; }
 		if (m_real) m_real->Release();
 		if (m_dev)  m_dev->Release();
 	}
@@ -171,9 +203,9 @@ public:
 				DebugDumpLine("  SIM FONT DrawTextA spr=%d fmt=0x%X col=0x%08X path=REAL text=\"%.48s\"",
 				              pSprite ? 1 : 0, static_cast<unsigned>(Format), static_cast<unsigned>(Color), pString);
 			}
-			return m_real->DrawTextA(pSprite, pString, Count, pRect, Format, Color);
+			return SafeFallbackA(pSprite, pString, Count, pRect, Format, Color);
 		}
-		// Fast path for single-line text without RTL/ellipsis (DT_EXPANDTABS handled in DrawCachedW: only falls back if literal '\t' exists).
+		// Fast path for single/multi-line text without RTL/ellipsis (DT_EXPANDTABS falls back only on literal '\t').
 		if ((Format & (DT_RTLREADING | DT_END_ELLIPSIS | DT_PATH_ELLIPSIS)) != 0) {
 			Diag().fontReal.fetch_add(1u, std::memory_order_relaxed);
 			if (IsDebugSessionActive()) DebugSessionRecordFontFallback("flagsA", Format);
@@ -182,20 +214,20 @@ public:
 				              pSprite ? 1 : 0, static_cast<unsigned>(Format), static_cast<unsigned>(Color),
 				              pRect->left, pRect->top, pRect->right, pRect->bottom, pString);
 			}
-			return m_real->DrawTextA(pSprite, pString, Count, pRect, Format, Color);
+			return SafeFallbackA(pSprite, pString, Count, pRect, Format, Color);
 		}
 
-		const size_t maxLen = (Count < 0) ? 257u : static_cast<size_t>(Count);
+		const size_t maxLen = (Count < 0) ? 513u : static_cast<size_t>(Count);
 		const int srcLen = static_cast<int>(strnlen(pString, maxLen));
 		if (srcLen == 0) return 0;
-		if (srcLen < 0 || srcLen > 256) {
+		if (srcLen < 0 || srcLen > 512) {
 			Diag().fontReal.fetch_add(1u, std::memory_order_relaxed);
-			if (IsDebugSessionActive()) DebugSessionRecordFontFallback("len256A", 0u);
-			return m_real->DrawTextA(pSprite, pString, Count, pRect, Format, Color);
+			if (IsDebugSessionActive()) DebugSessionRecordFontFallback("len512A", 0u);
+			return SafeFallbackA(pSprite, pString, Count, pRect, Format, Color);
 		}
 
-		wchar_t wbuf[260];
-		const int wlen = MultiByteToWideChar(CP_ACP, 0, pString, srcLen, wbuf, 256);
+		wchar_t wbuf[516];
+		const int wlen = MultiByteToWideChar(CP_ACP, 0, pString, srcLen, wbuf, 512);
 		if (wlen <= 0)
 			return 0;
 		if (IsSimDumpActive()) {
@@ -216,15 +248,15 @@ public:
 				DebugDumpLine("  SIM FONT DrawTextW spr=%d fmt=0x%X col=0x%08X path=REAL",
 				              pSprite ? 1 : 0, static_cast<unsigned>(Format), static_cast<unsigned>(Color));
 			}
-			return m_real->DrawTextW(pSprite, pString, Count, pRect, Format, Color);
+			return SafeFallbackW(pSprite, pString, Count, pRect, Format, Color);
 		}
-		const size_t maxLen = (Count < 0) ? 257u : static_cast<size_t>(Count);
+		const size_t maxLen = (Count < 0) ? 513u : static_cast<size_t>(Count);
 		const int wlen = static_cast<int>(wcsnlen(pString, maxLen));
 		if (wlen == 0) return 0;
-		if (wlen < 0 || wlen > 256) {
+		if (wlen < 0 || wlen > 512) {
 			Diag().fontReal.fetch_add(1u, std::memory_order_relaxed);
-			if (IsDebugSessionActive()) DebugSessionRecordFontFallback("len256W", 0u);
-			return m_real->DrawTextW(pSprite, pString, Count, pRect, Format, Color);
+			if (IsDebugSessionActive()) DebugSessionRecordFontFallback("len512W", 0u);
+			return SafeFallbackW(pSprite, pString, Count, pRect, Format, Color);
 		}
 		if (IsSimDumpActive()) {
 			DebugDumpLine("  SIM FONT DrawTextW spr=%d fmt=0x%X col=0x%08X rc=(%ld,%ld,%ld,%ld) wlen=%d path=FAST",
@@ -235,6 +267,48 @@ public:
 	}
 
 private:
+	INT SafeFallbackA(void *pSprite, LPCSTR str, INT cnt, LPRECT rc, DWORD fmt, D3DCOLOR col)
+	{
+		if (!m_real || m_realFailed || !IsFontFallbackVaSafe())
+			return m_lineHeight;
+		bool faulted = false;
+		const INT res = CallRealDrawTextASeh(m_real, pSprite, str, cnt, rc, fmt, col, m_lineHeight, faulted);
+		if (faulted) {
+			m_realFailed = true;
+			LogInfo("FontAtlas: native ID3DXFont::DrawTextA faulted under low VA -> suppressing further native fallbacks");
+		}
+		return res;
+	}
+
+	INT SafeFallbackW(void *pSprite, LPCWSTR str, INT cnt, LPRECT rc, DWORD fmt, D3DCOLOR col)
+	{
+		if (!m_real || m_realFailed || !IsFontFallbackVaSafe())
+			return m_lineHeight;
+		bool faulted = false;
+		const INT res = CallRealDrawTextWSeh(m_real, pSprite, str, cnt, rc, fmt, col, m_lineHeight, faulted);
+		if (faulted) {
+			m_realFailed = true;
+			LogInfo("FontAtlas: native ID3DXFont::DrawTextW faulted under low VA -> suppressing further native fallbacks");
+		}
+		return res;
+	}
+
+	HFONT EnsureFallbackFont()
+	{
+		if (m_fallbackFont || m_fallbackTried) return m_fallbackFont;
+		m_fallbackTried = true;
+		const int h = (m_tm.tmHeight > 0) ? -static_cast<int>(m_tm.tmHeight - m_tm.tmInternalLeading) : -14;
+		const int w = (m_tm.tmWeight > 0) ? static_cast<int>(m_tm.tmWeight) : FW_NORMAL;
+		m_fallbackFont = CreateFontW(h, 0, 0, 0, w, m_tm.tmItalic ? TRUE : FALSE, FALSE, FALSE,
+		                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+		                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+		if (!m_fallbackFont) {
+			m_fallbackFont = CreateFontW(h, 0, 0, 0, w, m_tm.tmItalic ? TRUE : FALSE, FALSE, FALSE,
+			                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+			                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Arial");
+		}
+		return m_fallbackFont;
+	}
 	INT DrawSampTextA(void *sprite, LPCSTR text, INT count, LPRECT rect, DWORD format, D3DCOLOR color)
 	{
 		const int inputLength = count < 0 ? -1 : static_cast<int>(strnlen(text, static_cast<size_t>(count)));
@@ -314,7 +388,7 @@ private:
 			return true;
 		ReleaseDib();
 		m_memDc = CreateCompatibleDC(nullptr);
-		if (!m_memDc) return false;
+		if (!m_memDc) { Diag().fontGdiErr.fetch_add(1u, std::memory_order_relaxed); return false; }
 		BITMAPINFO bmi{};
 		bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
 		bmi.bmiHeader.biWidth       = w;
@@ -325,6 +399,7 @@ private:
 		void *bits = nullptr;
 		m_dib = CreateDIBSection(m_memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
 		if (!m_dib || !bits) {
+			Diag().fontGdiErr.fetch_add(1u, std::memory_order_relaxed);
 			ReleaseDib();
 			return false;
 		}
@@ -365,23 +440,40 @@ private:
 		HFONT hfont = static_cast<HFONT>(GetCurrentObject(realDc, OBJ_FONT));
 		if (!hfont) return nullptr;
 
-		const int needW = (std::max)(64, static_cast<int>(m_tm.tmMaxCharWidth) + 24);
-		const int needH = (std::max)(64, static_cast<int>(m_tm.tmHeight) + 16);
+		const int padX  = (std::max)(10, m_lineHeight / 3);
+		const int padY  = (std::max)(4,  m_lineHeight / 6);
+		const int needW = (std::max)(64, static_cast<int>(m_tm.tmMaxCharWidth) + padX * 2 + 8);
+		const int needH = (std::max)(64, static_cast<int>(m_tm.tmHeight) + padY * 2 + 8);
 		if (needW > 384 || needH > 256 || !EnsureDib(needW, needH)) return nullptr;
 
 		HGDIOBJ prevF = SelectObject(m_memDc, hfont);
-		if (!prevF || prevF == HGDI_ERROR) return nullptr;
+		if (!prevF || prevF == HGDI_ERROR) { Diag().fontGdiErr.fetch_add(1u, std::memory_order_relaxed); return nullptr; }
 		if (!m_oldFont) m_oldFont = prevF;
 
-		// Custom fonts (e.g. 'gtasa') may lack Unicode glyphs like '№' (U+2116); GDI ExtTextOutW lacks
-		// Uniscribe font-linking and would bake a .notdef box, so defer missing glyphs to m_real->DrawTextW.
+		// Rasterize missing Unicode glyphs (e.g. '№', '★', '•') via a cached GDI fallback font so they
+		// stay inside our atlas instead of triggering 16ms TextShaping.dll fallbacks every frame.
+		bool usedFallbackFont = false;
 		if (ch > 0x7Fu) {
 			WORD gIdx = 0u;
 			if (GetGlyphIndicesW(m_memDc, &ch, 1, &gIdx, GGI_MARK_NONEXISTING_GLYPHS) == 1u && gIdx == 0xFFFFu) {
-				GlyphInfo miss{};
-				miss.missing = true;
-				cacheAndReturn(miss);
-				return nullptr;
+				HFONT fb = EnsureFallbackFont();
+				bool fbHasGlyph = false;
+				if (fb) {
+					SelectObject(m_memDc, fb);
+					WORD fbIdx = 0u;
+					if (GetGlyphIndicesW(m_memDc, &ch, 1, &fbIdx, GGI_MARK_NONEXISTING_GLYPHS) == 1u && fbIdx != 0xFFFFu) {
+						fbHasGlyph = true;
+						usedFallbackFont = true;
+					} else {
+						SelectObject(m_memDc, hfont);
+					}
+				}
+				if (!fbHasGlyph) {
+					GlyphInfo miss{};
+					miss.missing = true;
+					cacheAndReturn(miss);
+					return nullptr;
+				}
 			}
 		}
 
@@ -401,10 +493,11 @@ private:
 
 		// Rasterize via GDI ExtTextOutW into DIBSection so ClearType/AA/Non-AA hinting and bold
 		// stem weight match vanilla d3dx9 ID3DXFont 1-to-1 (cached once per unique character).
-		const int padX = 10;
-		const int padY = 4;
 		memset(m_dibBits, 0, static_cast<size_t>(m_dibW) * static_cast<size_t>(m_dibH) * 4u);
-		if (!ExtTextOutW(m_memDc, padX, padY, 0, nullptr, &ch, 1, nullptr) || !GdiFlush()) return nullptr;
+		const BOOL drew = ExtTextOutW(m_memDc, padX, padY, 0, nullptr, &ch, 1, nullptr);
+		const BOOL flushed = drew && GdiFlush();
+		if (usedFallbackFont) SelectObject(m_memDc, hfont);
+		if (!flushed) { Diag().fontGdiErr.fetch_add(1u, std::memory_order_relaxed); return nullptr; }
 
 		int minX = m_dibW, minY = m_dibH, maxX = -1, maxY = -1;
 		for (int y = 0; y < m_dibH; ++y) {
@@ -465,18 +558,37 @@ private:
 
 	INT DrawCachedW(void *pSprite, const wchar_t *str, int len, LPRECT rc, DWORD fmt, D3DCOLOR col)
 	{
-		// Skip multi-line, tabbed, or real mnemonic-underline strings so layout matches D3DX identically.
-		// Handle escaped "&&" (-> literal '&') and non-underlined '&' (DT_HIDEPREFIX / '& ' / trailing '&') in fast-path!
+		// Handle single and multi-line ('\n'/'\r') text directly in our atlas; only tabs or real
+		// mnemonic underlines defer to native ID3DXFont.
 		const bool allowPrefix = (fmt & DT_NOPREFIX) == 0;
 		const bool hidePrefix  = (fmt & DT_HIDEPREFIX) != 0;
-		int totalW = 0, gCnt = 0;
-		const GlyphInfo *gPtrs[260];
+		constexpr int kMaxLines = 32;
+		struct LineSpan { int startIdx, count, width; };
+		LineSpan lines[kMaxLines];
+		int lineCnt = 0;
+		int maxLineW = 0;
+		int curLineStart = 0, curLineW = 0;
+		int gCnt = 0;
+		const GlyphInfo *gPtrs[516]{};
 		for (int i = 0; i < len; ++i) {
 			const wchar_t c = str[i];
-			if (c == L'\n' || c == L'\r' || c == L'\t') {
+			if (c == L'\t') {
 				Diag().fontReal.fetch_add(1u, std::memory_order_relaxed);
-				if (IsDebugSessionActive()) DebugSessionRecordFontFallback("multiline", 0u);
-				return m_real->DrawTextW(pSprite, str, len, rc, fmt, col);
+				if (IsDebugSessionActive()) DebugSessionRecordFontFallback("tab", 0u);
+				return SafeFallbackW(pSprite, str, len, rc, fmt, col);
+			}
+			if (c == L'\r') continue;
+			if (c == L'\n') {
+				if (lineCnt >= kMaxLines - 1) {
+					Diag().fontReal.fetch_add(1u, std::memory_order_relaxed);
+					if (IsDebugSessionActive()) DebugSessionRecordFontFallback("multiline", 0u);
+					return SafeFallbackW(pSprite, str, len, rc, fmt, col);
+				}
+				lines[lineCnt++] = { curLineStart, gCnt - curLineStart, curLineW };
+				if (curLineW > maxLineW) maxLineW = curLineW;
+				curLineStart = gCnt;
+				curLineW = 0;
+				continue;
 			}
 			wchar_t drawCh = c;
 			if (allowPrefix && c == L'&') {
@@ -487,53 +599,63 @@ private:
 				} else {
 					Diag().fontReal.fetch_add(1u, std::memory_order_relaxed);
 					if (IsDebugSessionActive()) DebugSessionRecordFontFallback("ampPrefix", 0u);
-					return m_real->DrawTextW(pSprite, str, len, rc, fmt, col);
+					return SafeFallbackW(pSprite, str, len, rc, fmt, col);
 				}
 			}
 			const GlyphInfo *g = GetOrRasterizeGlyph(drawCh);
 			if (!g) {
 				Diag().fontReal.fetch_add(1u, std::memory_order_relaxed);
 				if (IsDebugSessionActive()) DebugSessionRecordFontFallback("noGlyph", 0u);
-				return m_real->DrawTextW(pSprite, str, len, rc, fmt, col);
+				return SafeFallbackW(pSprite, str, len, rc, fmt, col);
 			}
 			gPtrs[gCnt++] = g;
-			totalW += g->advance;
+			curLineW += g->advance;
 		}
+		lines[lineCnt++] = { curLineStart, gCnt - curLineStart, curLineW };
+		if (curLineW > maxLineW) maxLineW = curLineW;
+		const int totalH = lineCnt * m_lineHeight;
 
-		// If DT_WORDBREAK is requested and the string actually overflows rc width, defer to real D3DX for wrapping.
-		if ((fmt & DT_WORDBREAK) != 0 && rc->right > rc->left && totalW > (rc->right - rc->left)) {
+		// If DT_WORDBREAK is requested and any line actually overflows rc width, defer to real D3DX for wrapping.
+		if ((fmt & DT_WORDBREAK) != 0 && rc->right > rc->left && maxLineW > (rc->right - rc->left)) {
 			Diag().fontReal.fetch_add(1u, std::memory_order_relaxed);
 			if (IsDebugSessionActive()) DebugSessionRecordFontFallback("wordbreak", 0u);
-			return m_real->DrawTextW(pSprite, str, len, rc, fmt, col);
+			return SafeFallbackW(pSprite, str, len, rc, fmt, col);
 		}
 
 		// DT_CALCRECT: return exact atlas advance width so colored SA-MP chat segments rendered
 		// via our ID3DXSprite::Draw path align pixel-for-pixel without ever touching TextShaping.dll.
 		if (fmt & DT_CALCRECT) {
-			rc->right  = rc->left + totalW;
-			rc->bottom = rc->top + m_lineHeight;
+			rc->right  = rc->left + maxLineW;
+			rc->bottom = rc->top + totalH;
 			Diag().fontFast.fetch_add(1u, std::memory_order_relaxed);
-			return m_lineHeight;
+			return totalH;
 		}
 
-		int penX = rc->left;
-		int penY = rc->top;
-		if (fmt & DT_CENTER)
-			penX = rc->left + ((rc->right - rc->left) - totalW) / 2;
-		else if (fmt & DT_RIGHT)
-			penX = rc->right - totalW;
-		if (fmt & DT_VCENTER)
-			penY = rc->top + ((rc->bottom - rc->top) - m_lineHeight) / 2;
-		else if (fmt & DT_BOTTOM)
-			penY = rc->bottom - m_lineHeight;
+		int baseY = rc->top;
+		if ((fmt & DT_VCENTER) && lineCnt == 1)
+			baseY = rc->top + ((rc->bottom - rc->top) - totalH) / 2;
+		else if ((fmt & DT_BOTTOM) && lineCnt == 1)
+			baseY = rc->bottom - totalH;
 
-		// If caller wants clipping against rc and the string actually overflows rc, defer to real D3DX.
+		auto lineStartX = [&](int w) -> int {
+			if (fmt & DT_CENTER) return rc->left + ((rc->right - rc->left) - w) / 2;
+			if (fmt & DT_RIGHT)  return rc->right - w;
+			return rc->left;
+		};
+
+		// If caller wants clipping against rc and the text actually overflows rc, defer to real D3DX.
 		if ((fmt & DT_NOCLIP) == 0) {
-			if ((rc->right > rc->left && (penX < rc->left || penX + totalW > rc->right)) ||
-			    (rc->bottom > rc->top && (penY < rc->top || penY + m_lineHeight > rc->bottom))) {
+			bool overflows = (rc->bottom > rc->top && (baseY < rc->top || baseY + totalH > rc->bottom));
+			if (!overflows && rc->right > rc->left) {
+				for (int li = 0; li < lineCnt; ++li) {
+					const int lx = lineStartX(lines[li].width);
+					if (lx < rc->left || lx + lines[li].width > rc->right) { overflows = true; break; }
+				}
+			}
+			if (overflows) {
 				Diag().fontReal.fetch_add(1u, std::memory_order_relaxed);
 				if (IsDebugSessionActive()) DebugSessionRecordFontFallback("clip", 0u);
-				return m_real->DrawTextW(pSprite, str, len, rc, fmt, col);
+				return SafeFallbackW(pSprite, str, len, rc, fmt, col);
 			}
 		}
 
@@ -541,44 +663,52 @@ private:
 		// transforms, alpha blending, and Z-order, completely bypassing Uniscribe / TextShaping.dll!
 		if (pSprite != nullptr) {
 			auto *spr = static_cast<ID3DXSpriteRaw *>(pSprite);
-			for (int i = 0; i < gCnt; ++i) {
-				const GlyphInfo *g = gPtrs[i];
-				if (g->hasPixels) {
-					const D3DXVec3 pos{
-						static_cast<float>(penX + g->bearingX),
-						static_cast<float>(penY + g->bearingY),
-						0.0f
-					};
-					spr->Draw(m_atlasTex, &g->srcRect, nullptr, &pos, col);
+			for (int li = 0; li < lineCnt; ++li) {
+				int penX = lineStartX(lines[li].width);
+				const int penY = baseY + li * m_lineHeight;
+				for (int k = 0; k < lines[li].count; ++k) {
+					const GlyphInfo *g = gPtrs[lines[li].startIdx + k];
+					if (g && g->hasPixels) {
+						const D3DXVec3 pos{
+							static_cast<float>(penX + g->bearingX),
+							static_cast<float>(penY + g->bearingY),
+							0.0f
+						};
+						spr->Draw(m_atlasTex, &g->srcRect, nullptr, &pos, col);
+					}
+					penX += g ? g->advance : 0;
 				}
-				penX += g->advance;
 			}
 			Diag().fontFast.fetch_add(1u, std::memory_order_relaxed);
-			return m_lineHeight;
+			return totalH;
 		}
 
 		m_verts.clear();
 		m_indices.clear();
-		for (int i = 0; i < gCnt; ++i) {
-			const GlyphInfo *g = gPtrs[i];
-			if (g->hasPixels) {
-				// D3D9 RHW pixel corners sit at -0.5 so VsFfpRHW (+0.5) lands on exact 1:1 texel centers.
-				const float x0 = static_cast<float>(penX + g->bearingX) - 0.5f;
-				const float y0 = static_cast<float>(penY + g->bearingY) - 0.5f;
-				const float x1 = x0 + static_cast<float>(g->w);
-				const float y1 = y0 + static_cast<float>(g->h);
-				const uint16_t base = static_cast<uint16_t>(m_verts.size());
-				m_verts.push_back({ x0, y0, 0.0f, 1.0f, col, g->u0, g->v0 });
-				m_verts.push_back({ x1, y0, 0.0f, 1.0f, col, g->u1, g->v0 });
-				m_verts.push_back({ x1, y1, 0.0f, 1.0f, col, g->u1, g->v1 });
-				m_verts.push_back({ x0, y1, 0.0f, 1.0f, col, g->u0, g->v1 });
-				m_indices.push_back(base + 0); m_indices.push_back(base + 1); m_indices.push_back(base + 2);
-				m_indices.push_back(base + 0); m_indices.push_back(base + 2); m_indices.push_back(base + 3);
+		for (int li = 0; li < lineCnt; ++li) {
+			int penX = lineStartX(lines[li].width);
+			const int penY = baseY + li * m_lineHeight;
+			for (int k = 0; k < lines[li].count; ++k) {
+				const GlyphInfo *g = gPtrs[lines[li].startIdx + k];
+				if (g && g->hasPixels) {
+					// D3D9 RHW pixel corners sit at -0.5 so VsFfpRHW (+0.5) lands on exact 1:1 texel centers.
+					const float x0 = static_cast<float>(penX + g->bearingX) - 0.5f;
+					const float y0 = static_cast<float>(penY + g->bearingY) - 0.5f;
+					const float x1 = x0 + static_cast<float>(g->w);
+					const float y1 = y0 + static_cast<float>(g->h);
+					const uint16_t base = static_cast<uint16_t>(m_verts.size());
+					m_verts.push_back({ x0, y0, 0.0f, 1.0f, col, g->u0, g->v0 });
+					m_verts.push_back({ x1, y0, 0.0f, 1.0f, col, g->u1, g->v0 });
+					m_verts.push_back({ x1, y1, 0.0f, 1.0f, col, g->u1, g->v1 });
+					m_verts.push_back({ x0, y1, 0.0f, 1.0f, col, g->u0, g->v1 });
+					m_indices.push_back(base + 0); m_indices.push_back(base + 1); m_indices.push_back(base + 2);
+					m_indices.push_back(base + 0); m_indices.push_back(base + 2); m_indices.push_back(base + 3);
+				}
+				penX += g ? g->advance : 0;
 			}
-			penX += g->advance;
 		}
 		if (m_verts.empty())
-			return m_lineHeight;
+			return totalH;
 		Diag().fontFast.fetch_add(1u, std::memory_order_relaxed);
 
 		// Preserve all D3D9 states touched by glyph quad batch (including VDecl, BlendOp, Stencil, Scissor, Samplers).
@@ -589,8 +719,8 @@ private:
 		IDirect3DVertexBuffer9      *oldVb0  = nullptr;
 		IDirect3DIndexBuffer9       *oldIb   = nullptr;
 		UINT oldVbOff0 = 0, oldVbStr0 = 0;
-		DWORD oldFvf = 0, oldAb = 0, oldSrc = 0, oldDst = 0, oldBop = 0, oldSepAb = 0, oldCwe = 0;
-		DWORD oldZe = 0, oldZw = 0, oldSt = 0, oldSc = 0, oldAt = 0, oldCull = 0, oldFog = 0, oldLight = 0;
+		DWORD oldFvf = 0, oldAb = 0, oldSrc = 0, oldDst = 0, oldBop = 0, oldSepAb = 0, oldSrcA = 0, oldDstA = 0, oldCwe = 0;
+		DWORD oldZe = 0, oldZw = 0, oldSt = 0, oldAt = 0, oldCull = 0, oldFog = 0, oldLight = 0;
 		DWORD oldMin = 0, oldMag = 0, oldMip = 0, oldAu = 0, oldAv = 0;
 		DWORD oldCop0 = 0, oldCa1 = 0, oldCa2 = 0, oldAop0 = 0, oldAa1 = 0, oldAa2 = 0, oldCop1 = 0, oldAop1 = 0;
 		DWORD oldTci0 = 0, oldTtf0 = 0;
@@ -606,11 +736,12 @@ private:
 		m_dev->GetRenderState(D3DRS_DESTBLEND, &oldDst);
 		m_dev->GetRenderState(D3DRS_BLENDOP, &oldBop);
 		m_dev->GetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, &oldSepAb);
+		m_dev->GetRenderState(D3DRS_SRCBLENDALPHA, &oldSrcA);
+		m_dev->GetRenderState(D3DRS_DESTBLENDALPHA, &oldDstA);
 		m_dev->GetRenderState(D3DRS_COLORWRITEENABLE, &oldCwe);
 		m_dev->GetRenderState(D3DRS_ZENABLE, &oldZe);
 		m_dev->GetRenderState(D3DRS_ZWRITEENABLE, &oldZw);
 		m_dev->GetRenderState(D3DRS_STENCILENABLE, &oldSt);
-		m_dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &oldSc);
 		m_dev->GetRenderState(D3DRS_ALPHATESTENABLE, &oldAt);
 		m_dev->GetRenderState(D3DRS_CULLMODE, &oldCull);
 		m_dev->GetRenderState(D3DRS_FOGENABLE, &oldFog);
@@ -653,12 +784,14 @@ private:
 		m_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
 		m_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
 		m_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
-		m_dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+		// Keep destination alpha intact on transparent offscreen RTs (SetObjectMaterialText) and inherit caller scissor.
+		m_dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
+		m_dev->SetRenderState(D3DRS_SRCBLENDALPHA, D3DBLEND_ONE);
+		m_dev->SetRenderState(D3DRS_DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
 		m_dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xFu);
 		m_dev->SetRenderState(D3DRS_ZENABLE, FALSE);
 		m_dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
 		m_dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-		m_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 		m_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
 		m_dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
 		m_dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
@@ -689,11 +822,12 @@ private:
 		m_dev->SetRenderState(D3DRS_FOGENABLE, oldFog);
 		m_dev->SetRenderState(D3DRS_CULLMODE, oldCull);
 		m_dev->SetRenderState(D3DRS_ALPHATESTENABLE, oldAt);
-		m_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, oldSc);
 		m_dev->SetRenderState(D3DRS_STENCILENABLE, oldSt);
 		m_dev->SetRenderState(D3DRS_ZWRITEENABLE, oldZw);
 		m_dev->SetRenderState(D3DRS_ZENABLE, oldZe);
 		m_dev->SetRenderState(D3DRS_COLORWRITEENABLE, oldCwe);
+		m_dev->SetRenderState(D3DRS_DESTBLENDALPHA, oldDstA);
+		m_dev->SetRenderState(D3DRS_SRCBLENDALPHA, oldSrcA);
 		m_dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, oldSepAb);
 		m_dev->SetRenderState(D3DRS_BLENDOP, oldBop);
 		m_dev->SetRenderState(D3DRS_DESTBLEND, oldDst);
@@ -717,13 +851,16 @@ private:
 		if (oldTex) oldTex->Release();
 		if (oldVs)  oldVs->Release();
 		if (oldPs)  oldPs->Release();
-		return m_lineHeight;
+		return totalH;
 	}
 
 	volatile LONG                           m_ref = 1;
 	IDirect3DDevice9                       *m_dev;
 	ID3DXFontRaw                           *m_real;
 	bool                                    m_sampFont;
+	bool                                    m_realFailed = false;
+	bool                                    m_fallbackTried = false;
+	HFONT                                   m_fallbackFont = nullptr;
 	TEXTMETRICW                             m_tm{};
 	int                                     m_lineHeight = 16;
 	IDirect3DTexture9                      *m_atlasTex   = nullptr;
@@ -948,6 +1085,7 @@ HRESULT WINAPI hkCreateFontIndirectW(IDirect3DDevice9 *dev, const D3DXFontDescW 
 struct D3DXProjVec3 { float x, y, z; };
 using D3DXVec3ProjectFn = D3DXProjVec3 *(WINAPI *)(D3DXProjVec3 *, const D3DXProjVec3 *, const D3DVIEWPORT9 *, const D3DMATRIX *, const D3DMATRIX *, const D3DMATRIX *);
 D3DXVec3ProjectFn g_origVec3Project[kMaxFontDllSlots] = {};
+std::atomic<FontAtlasScreenAnchorFn> g_screenAnchorFn{ nullptr };
 
 template <size_t Slot>
 D3DXProjVec3 *WINAPI hkVec3Project(D3DXProjVec3 *pOut, const D3DXProjVec3 *pV, const D3DVIEWPORT9 *pVp,
@@ -964,8 +1102,10 @@ D3DXProjVec3 *WINAPI hkVec3Project(D3DXProjVec3 *pOut, const D3DXProjVec3 *pV, c
 			wz = pV->x * pWorld->_13 + pV->y * pWorld->_23 + pV->z * pWorld->_33 + pWorld->_43;
 		}
 		const float clipW = (wx * pView->_13 + wy * pView->_23 + wz * pView->_33 + pView->_43) * pProj->_34;
-		if (isfinite(wx) && isfinite(wy) && isfinite(wz) && isfinite(clipW) && clipW > 0.35f)
-			mc::retained::World2DAnchorCollector::Instance().RecordCalcScreenAnchor(wx, wy, wz, ret->x, ret->y, clipW);
+		if (isfinite(wx) && isfinite(wy) && isfinite(wz) && isfinite(clipW) && clipW > 0.35f) {
+			if (auto fn = g_screenAnchorFn.load(std::memory_order_acquire))
+				fn(wx, wy, wz, ret->x, ret->y, clipW);
+		}
 	}
 	return ret;
 }
@@ -1021,6 +1161,11 @@ void HookD3DX9FontExports(HMODULE hD3DX)
 	                     reinterpret_cast<void **>(&g_origVec3Project[slot]))) {
 		LogInfo("World2DAnchors: hooked D3DXVec3Project (slot=%zu mod=%p)", slot, static_cast<void *>(hD3DX));
 	}
+}
+
+void SetFontAtlasScreenAnchorCallback(FontAtlasScreenAnchorFn fn)
+{
+	g_screenAnchorFn.store(fn, std::memory_order_release);
 }
 
 bool GetSampWorldFontSpec(SampWorldFontSpec &out)

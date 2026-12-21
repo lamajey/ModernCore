@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "d3d11_cmd_stream.h"
-#include "../retained/local_live_pose.h"
+#include "d3d_util.h"
+#include "../core/local_live_pose_iface.h"
 #include "../input/camera_1000hz.h"
 #include "../core/config.h"
 #include "../core/debug_session.h"
 #include "../core/log.h"
-#include "../core/render_debug.h"
 #include <algorithm>
 #include <math.h>
 #include <stddef.h>
@@ -20,13 +20,7 @@ bool IsOrthoProjCl(const D3DMATRIX &p)
 	return fabsf(p._34) < 0.5f && fabsf(p._44) > 0.5f;
 }
 
-void ColorToFloat4Cl(D3DCOLOR c, float out[4])
-{
-	out[0] = ((c >> 16) & 0xFFu) / 255.0f;
-	out[1] = ((c >>  8) & 0xFFu) / 255.0f;
-	out[2] = ((c >>  0) & 0xFFu) / 255.0f;
-	out[3] = ((c >> 24) & 0xFFu) / 255.0f;
-}
+inline void ColorToFloat4Cl(D3DCOLOR c, float out[4]) { ColorToFloat4(c, out); }
 
 ID3D11Buffer *CreateDynCbCl(ID3D11Device *dev, UINT bytes)
 {
@@ -793,10 +787,10 @@ bool D3D11Executor::TryExecuteReplayCl(const FrameCmdBuffer &buf, bool isReplay,
                                        float radarDYaw, bool &outDirectToBb)
 {
 	outDirectToBb = false;
-	if (!isReplay || !m_replayCl || dumping || mc::IsRenderDebugRecording())
+	if (!isReplay || !m_replayCl || dumping)
 		return false;
 	ID3D11RenderTargetView *wantRtv = m_replayClDirectBb ? overrideMainRtv : mainRtv;
-	const bool curLivePose = mc::retained::HasLocalLivePose();
+	const bool curLivePose = mc::retained::HasLocalLivePoseForFrame(buf.FrameSeq());
 	if (m_replayClSeq != buf.FrameSeq() || m_replayClRtv != wantRtv || !wantRtv || (m_replayClUsedMsaa2d && !m_msaa2dSrv) || (liveViewOverride != nullptr) != m_clRecordedWithLiveView || curLivePose != m_clRecordedWithLivePose || m_clHbaoQuality != g_cfg.ambientOcclusion) {
 		if (IsDebugSessionActive()) DebugSessionRecordClInvalidation(buf.FrameSeq(), (m_clHbaoQuality != g_cfg.ambientOcclusion) ? "hbao" : ((curLivePose != m_clRecordedWithLivePose) ? "livePose" : ((m_replayClSeq != buf.FrameSeq()) ? "seq" : ((m_replayClRtv != wantRtv) ? "rtv" : "liveView"))));
 		InvalidateReplayCl(); return false;
@@ -879,7 +873,7 @@ void D3D11Executor::BeginReplayClRecordCtx(const FrameCmdBuffer &buf, const Main
 	m_clHasTrans = false; m_clHasRadar = false; m_clCulledAnyPass = false;
 	m_clRadarRotated = (liveViewOverride != nullptr) && (fabsf(radarDYaw) > 1e-4f);
 	m_clUsesWorldText = false; m_clUsesHbao = false; m_clReprojCamCount = 0u; m_clWtLiveView = false; m_clHbaoQuality = g_cfg.ambientOcclusion;
-	m_clRecordedWithLiveView = (liveViewOverride != nullptr); m_clRecordedWithLivePose = mc::retained::HasLocalLivePose(); m_clRecordProjScale = m_replayProjScale;
+	m_clRecordedWithLiveView = (liveViewOverride != nullptr); m_clRecordedWithLivePose = mc::retained::HasLocalLivePoseForFrame(buf.FrameSeq()); m_clRecordProjScale = m_replayProjScale;
 	if (liveViewOverride) {
 		m_clGuardView = *liveViewOverride;
 		mc::input::ExtractViewCamPos(*liveViewOverride, m_clGuardCamPos);

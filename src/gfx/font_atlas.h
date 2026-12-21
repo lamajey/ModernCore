@@ -20,6 +20,10 @@ struct SampWorldFontSpec {
 // Tier-0 version-agnostic text cache: wraps ID3DXFont in d3dx9_25..43.dll with a GDI glyph atlas.
 void HookD3DX9FontExports(HMODULE hD3DX);
 
+// Optional callback injected from composition root (src/main.cpp) to record D3DXVec3Project world anchors.
+using FontAtlasScreenAnchorFn = void (*)(float wx, float wy, float wz, float sx, float sy, float clipW);
+void SetFontAtlasScreenAnchorCallback(FontAtlasScreenAnchorFn fn);
+
 // Thread-safe snapshot of SA-MP CFonts::m_pLittleFont (used by nametags & 3D labels, obeys /fontsize & sa-mp.cfg).
 bool GetSampWorldFontSpec(SampWorldFontSpec &out);
 

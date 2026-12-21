@@ -37,6 +37,11 @@ struct FseEntryResult {
 	}
 };
 
+inline bool IsSwapChainDeviceLoss(HRESULT hr)
+{
+	return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+}
+
 inline FseEntryResult EnterExclusive(auto &swapChain, IDXGIOutput *output, UINT count, UINT width, UINT height, UINT flags)
 {
 	// MODE_CHANGE_IN_PROGRESS passes SUCCEEDED but the transition is incomplete.
@@ -44,6 +49,36 @@ inline FseEntryResult EnterExclusive(auto &swapChain, IDXGIOutput *output, UINT 
 	const HRESULT mode = swapChain.SetFullscreenState(TRUE, output);
 	if (mode != S_OK) return {mode, S_FALSE};
 	return {mode, swapChain.ResizeBuffers(count, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, flags)};
+}
+
+struct FseExitResult {
+	HRESULT mode;
+	HRESULT resize;
+	UINT    flags;
+
+	bool Succeeded() const { return mode == S_OK && SUCCEEDED(resize); }
+	bool ModeInProgress() const { return mode == DXGI_STATUS_MODE_CHANGE_IN_PROGRESS; }
+	bool DeviceLost() const { return IsSwapChainDeviceLoss(mode) || IsSwapChainDeviceLoss(resize); }
+	HRESULT LossHr() const { return IsSwapChainDeviceLoss(mode) ? mode : resize; }
+	bool NeedsRecreate() const { return !DeviceLost() && !ModeInProgress() && !Succeeded(); }
+};
+
+template <typename ResolveSizeFn>
+inline FseExitResult ExitExclusive(auto &swapChain, bool callSetFullscreen, UINT count, UINT &width, UINT &height,
+                                   UINT curFlags, UINT desiredFlags, ResolveSizeFn &&resolveSize)
+{
+	HRESULT mode = S_OK;
+	if (callSetFullscreen) {
+		mode = swapChain.SetFullscreenState(FALSE, nullptr);
+		if (mode != S_OK)
+			return {mode, S_FALSE, curFlags};
+		resolveSize(width, height);
+	}
+	const HRESULT hr1 = swapChain.ResizeBuffers(count, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, desiredFlags);
+	if (SUCCEEDED(hr1) || IsSwapChainDeviceLoss(hr1) || desiredFlags == curFlags)
+		return {mode, hr1, SUCCEEDED(hr1) ? desiredFlags : curFlags};
+	const HRESULT hr2 = swapChain.ResizeBuffers(count, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, curFlags);
+	return {mode, hr2, curFlags};
 }
 
 } // namespace mc::gfx

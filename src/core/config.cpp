@@ -24,6 +24,11 @@ char g_prevLogPath[MAX_PATH] = {};
 char g_statePath[MAX_PATH]   = {};
 char g_crashPath[MAX_PATH]   = {};
 char g_pendingPath[MAX_PATH] = {};
+wchar_t g_dirW[MAX_PATH]       = {};
+wchar_t g_modPathW[MAX_PATH]   = {};
+wchar_t g_iniPathW[MAX_PATH]   = {};
+wchar_t g_logPathW[MAX_PATH]   = {};
+wchar_t g_prevLogPathW[MAX_PATH] = {};
 std::atomic<uint32_t> g_maxFpsAtomic{ 0u };
 
 uint32_t DetectDefaultSimHz()
@@ -34,12 +39,19 @@ uint32_t DetectDefaultSimHz()
 
 void WriteIniUtf8(bool onlyIfMissing)
 {
-	if (g_iniPath[0] == '\0')
+	const bool useW = (g_iniPathW[0] != L'\0');
+	if (!useW && g_iniPath[0] == '\0')
 		return;
-	if (onlyIfMissing && GetFileAttributesA(g_iniPath) != INVALID_FILE_ATTRIBUTES)
-		return;
-	HANDLE hf = CreateFileA(g_iniPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-	                        onlyIfMissing ? CREATE_NEW : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (onlyIfMissing) {
+		const DWORD attr = useW ? GetFileAttributesW(g_iniPathW) : GetFileAttributesA(g_iniPath);
+		if (attr != INVALID_FILE_ATTRIBUTES)
+			return;
+	}
+	HANDLE hf = useW
+		? CreateFileW(g_iniPathW, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+		              onlyIfMissing ? CREATE_NEW : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)
+		: CreateFileA(g_iniPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+		              onlyIfMissing ? CREATE_NEW : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (hf == INVALID_HANDLE_VALUE)
 		return;
 
@@ -73,9 +85,6 @@ void WriteIniUtf8(bool onlyIfMissing)
 			"\r\n"
 			"; GPU-accelerated D3DX texture copies (market signs / dynamic text) without CPU stalls\r\n"
 			"D3dxGpuCopy=%u\r\n"
-			"\r\n"
-			"; Coalesce 4000-8000 Hz mouse polling storms so they do not choke the game loop\r\n"
-			"MouseMoveThrottle=%u\r\n"
 			"\r\n"
 			"; GPU Retained Mega-Draw for buildings, map geometry and static props\r\n"
 			"RetainedStatic=%u\r\n"
@@ -160,7 +169,6 @@ void WriteIniUtf8(bool onlyIfMissing)
 			"\r\n"
 			"; Language: 0 = Russian (default), 1 = English, 2 = Chinese\r\n"
 			"Language=%u\r\n"
-			"English=%u\r\n"
 			"ConfigVersion=22\r\n",
 			g_cfg.enabled ? 1u : 0u,
 			g_cfg.allowTearing ? 1u : 0u,
@@ -169,7 +177,6 @@ void WriteIniUtf8(bool onlyIfMissing)
 			g_cfg.exclusiveFullscreen ? 1u : 0u,
 			g_cfg.fontAtlas ? 1u : 0u,
 			g_cfg.d3dxGpuCopy ? 1u : 0u,
-			g_cfg.mouseMoveThrottle ? 1u : 0u,
 			g_cfg.retainedStatic ? 1u : 0u,
 			g_cfg.retainedDynamic ? 1u : 0u,
 			g_cfg.retainedIm3D ? 1u : 0u,
@@ -195,8 +202,7 @@ void WriteIniUtf8(bool onlyIfMissing)
 			g_cfg.logEnabled ? 1u : 0u,
 			g_cfg.startupDiagnostics ? 1u : 0u,
 			g_cfg.telemetry ? 1u : 0u,
-			static_cast<unsigned>(g_cfg.language),
-			g_cfg.english ? 1u : 0u);
+			static_cast<unsigned>(g_cfg.language));
 	} else {
 		n = _snprintf_s(
 			buf, sizeof(buf), _TRUNCATE,
@@ -224,9 +230,6 @@ void WriteIniUtf8(bool onlyIfMissing)
 			"\r\n"
 			"; Копирование текстур D3DX (текст на лавках и объектах) силами видеокарты без фризов\r\n"
 			"D3dxGpuCopy=%u\r\n"
-			"\r\n"
-			"; Сглаживание шторма мышек на 4000-8000 Гц, чтобы они не вешали поток игры\r\n"
-			"MouseMoveThrottle=%u\r\n"
 			"\r\n"
 			"; GPU-рендер карты, зданий и статичных объектов (лавок ЦР, пропов) через единые буферы\r\n"
 			"RetainedStatic=%u\r\n"
@@ -311,7 +314,6 @@ void WriteIniUtf8(bool onlyIfMissing)
 			"\r\n"
 			"; Язык интерфейса: 0 = Русский (по умолчанию), 1 = English, 2 = 中文\r\n"
 			"Language=%u\r\n"
-			"English=%u\r\n"
 			"ConfigVersion=22\r\n",
 			g_cfg.enabled ? 1u : 0u,
 			g_cfg.allowTearing ? 1u : 0u,
@@ -320,7 +322,6 @@ void WriteIniUtf8(bool onlyIfMissing)
 			g_cfg.exclusiveFullscreen ? 1u : 0u,
 			g_cfg.fontAtlas ? 1u : 0u,
 			g_cfg.d3dxGpuCopy ? 1u : 0u,
-			g_cfg.mouseMoveThrottle ? 1u : 0u,
 			g_cfg.retainedStatic ? 1u : 0u,
 			g_cfg.retainedDynamic ? 1u : 0u,
 			g_cfg.retainedIm3D ? 1u : 0u,
@@ -346,8 +347,7 @@ void WriteIniUtf8(bool onlyIfMissing)
 			g_cfg.logEnabled ? 1u : 0u,
 			g_cfg.startupDiagnostics ? 1u : 0u,
 			g_cfg.telemetry ? 1u : 0u,
-			static_cast<unsigned>(g_cfg.language),
-			g_cfg.english ? 1u : 0u);
+			static_cast<unsigned>(g_cfg.language));
 	}
 	if (n > 0 && g_cfg.autoDumpFrame > 0u && static_cast<size_t>(n) + 32u < sizeof(buf)) {
 		const int extra = _snprintf_s(buf + n, sizeof(buf) - static_cast<size_t>(n), _TRUNCATE,
@@ -364,8 +364,11 @@ void WriteIniUtf8(bool onlyIfMissing)
 
 bool IniNeedsRewrite(bool wantEnglish)
 {
-	HANDLE hf = CreateFileA(g_iniPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-	                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	HANDLE hf = (g_iniPathW[0] != L'\0')
+		? CreateFileW(g_iniPathW, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+		              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)
+		: CreateFileA(g_iniPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+		              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (hf == INVALID_HANDLE_VALUE)
 		return false;
 	char head[640]{};
@@ -385,6 +388,16 @@ bool IniNeedsRewrite(bool wantEnglish)
 
 void InitPaths(void *hModule)
 {
+	// Resolve via UTF-16 W-API first so Cyrillic/Unicode game folders work on any Windows locale (#20).
+	g_modPathW[0] = L'\0';
+	g_dirW[0]     = L'\0';
+	if (GetModuleFileNameW(static_cast<HMODULE>(hModule), g_modPathW, MAX_PATH) > 0u) {
+		wcscpy_s(g_dirW, MAX_PATH, g_modPathW);
+		if (wchar_t *wslash = wcsrchr(g_dirW, L'\\'))
+			*wslash = L'\0';
+		_snwprintf_s(g_iniPathW, _countof(g_iniPathW), _TRUNCATE, L"%s\\ModernCore.ini", g_dirW);
+		_snwprintf_s(g_logPathW, _countof(g_logPathW), _TRUNCATE, L"%s\\ModernCore.log", g_dirW);
+	}
 	GetModuleFileNameA(static_cast<HMODULE>(hModule), g_modPath, MAX_PATH);
 	strcpy_s(g_dir, sizeof(g_dir), g_modPath);
 	if (char *slash = strrchr(g_dir, '\\'))
@@ -397,9 +410,23 @@ void InitPaths(void *hModule)
 	// Keep transient state, previous-session log snapshot, and crash marker strictly in %TEMP%
 	// (keyed by game folder hash so multiple GTA installs never collide, and game folder stays clean).
 	uint32_t dirHash = 2166136261u;
-	for (const char *p = g_dir; *p; ++p) {
-		dirHash ^= static_cast<uint8_t>(tolower(static_cast<unsigned char>(*p)));
-		dirHash *= 16777619u;
+	if (g_dirW[0] != L'\0') {
+		for (const wchar_t *p = g_dirW; *p; ++p) {
+			const wchar_t ch = (*p >= L'A' && *p <= L'Z') ? static_cast<wchar_t>(*p + 32) : *p;
+			dirHash ^= static_cast<uint32_t>(ch);
+			dirHash *= 16777619u;
+		}
+	} else {
+		for (const char *p = g_dir; *p; ++p) {
+			dirHash ^= static_cast<uint8_t>(tolower(static_cast<unsigned char>(*p)));
+			dirHash *= 16777619u;
+		}
+	}
+	wchar_t tmpDirW[MAX_PATH] = {};
+	if (GetTempPathW(MAX_PATH, tmpDirW) > 0u) {
+		_snwprintf_s(g_prevLogPathW, _countof(g_prevLogPathW), _TRUNCATE, L"%sModernCore_%08X_prev.log", tmpDirW, dirHash);
+	} else if (g_dirW[0] != L'\0') {
+		_snwprintf_s(g_prevLogPathW, _countof(g_prevLogPathW), _TRUNCATE, L"%s\\ModernCore_prev.log", g_dirW);
 	}
 	char tmpDir[MAX_PATH] = {};
 	if (GetTempPathA(sizeof(tmpDir), tmpDir) > 0) {
@@ -415,7 +442,13 @@ void InitPaths(void *hModule)
 
 static void CleanLegacyDiagnostics()
 {
-	if (g_dir[0] != '\0') {
+	if (g_dirW[0] != L'\0') {
+		wchar_t oldFileW[MAX_PATH] = {};
+		_snwprintf_s(oldFileW, _countof(oldFileW), _TRUNCATE, L"%s\\ModernCore.state", g_dirW);
+		DeleteFileW(oldFileW);
+		_snwprintf_s(oldFileW, _countof(oldFileW), _TRUNCATE, L"%s\\ModernCore_prev.log", g_dirW);
+		if (_wcsicmp(oldFileW, g_prevLogPathW) != 0) DeleteFileW(oldFileW);
+	} else if (g_dir[0] != '\0') {
 		char oldFile[MAX_PATH] = {};
 		_snprintf_s(oldFile, sizeof(oldFile), _TRUNCATE, "%s\\ModernCore.state", g_dir);
 		if (_stricmp(oldFile, g_statePath) != 0) DeleteFileA(oldFile);
@@ -432,6 +465,10 @@ const char *PrevLogPath()      { return g_prevLogPath; }
 const char *StatePath()        { return g_statePath; }
 const char *CrashLogPath()     { return g_crashPath; }
 const char *PendingCrashPath() { return g_pendingPath; }
+const wchar_t *PluginDirW()    { return g_dirW; }
+const wchar_t *IniPathW()      { return g_iniPathW; }
+const wchar_t *LogPathW()      { return g_logPathW; }
+const wchar_t *PrevLogPathW()  { return g_prevLogPathW; }
 
 bool ParseRate(const char *text, unsigned long minimum, unsigned long maximum, unsigned long &out)
 {
@@ -448,91 +485,110 @@ bool ParseRate(const char *text, unsigned long minimum, unsigned long maximum, u
 
 void LoadConfig()
 {
-	auto getBool = [](const char *k, int def) {
-		return GetPrivateProfileIntA("ModernCore", k, def, g_iniPath) != 0;
+	const bool useW = (g_iniPathW[0] != L'\0');
+	auto readIniInt = [&](const wchar_t *kW, const char *kA, int def) -> int {
+		return useW
+			? static_cast<int>(GetPrivateProfileIntW(L"ModernCore", kW, def, g_iniPathW))
+			: static_cast<int>(GetPrivateProfileIntA("ModernCore", kA, def, g_iniPath));
 	};
-	g_cfg.enabled = getBool("Enabled", 1);
+	auto readIniStr = [&](const wchar_t *kW, const char *kA, const wchar_t *defW, const char *defA,
+	                      char *out, size_t outCap) -> DWORD {
+		if (!out || outCap == 0u) return 0u;
+		out[0] = '\0';
+		if (useW) {
+			wchar_t wbuf[64]{};
+			const DWORD n = GetPrivateProfileStringW(L"ModernCore", kW, defW, wbuf, static_cast<DWORD>(_countof(wbuf)), g_iniPathW);
+			size_t j = 0u;
+			for (DWORD i = 0u; i < n && j + 1u < outCap; ++i)
+				out[j++] = (wbuf[i] < 0x80u) ? static_cast<char>(wbuf[i]) : '?';
+			out[j] = '\0';
+			return static_cast<DWORD>(j);
+		}
+		return GetPrivateProfileStringA("ModernCore", kA, defA, out, static_cast<DWORD>(outCap), g_iniPath);
+	};
+	auto getBool = [&](const wchar_t *kW, const char *kA, int def) {
+		return readIniInt(kW, kA, def) != 0;
+	};
+	g_cfg.enabled = getBool(L"Enabled", "Enabled", 1);
 	if (!g_cfg.enabled) return;
 
 	CleanLegacyDiagnostics();
 	const uint32_t defaultSimHz = DetectDefaultSimHz();
 	g_cfg.simHz = defaultSimHz;
 	WriteIniUtf8(true);
-	g_cfg.allowTearing      = getBool("AllowTearing", 1);
-	g_cfg.asyncPresent      = getBool("AsyncPresent", 1);
-	g_cfg.borderless        = getBool("Borderless", 0);
-	g_cfg.exclusiveFullscreen = getBool("ExclusiveFullscreen", 0);
-	g_cfg.fontAtlas         = getBool("FontAtlas", 1);
-	g_cfg.d3dxGpuCopy       = getBool("D3dxGpuCopy", 1);
-	g_cfg.mouseMoveThrottle = getBool("MouseMoveThrottle", 1);
-	g_cfg.retainedStatic    = getBool("RetainedStatic", 1);
-	g_cfg.retainedDynamic   = getBool("RetainedDynamic", 1);
-	g_cfg.retainedIm3D      = getBool("RetainedIm3D", 1);
-	g_cfg.hiZCulling        = getBool("HiZCulling", 1);
-	g_cfg.ambientOcclusion  = static_cast<uint32_t>(GetPrivateProfileIntA("ModernCore", "AmbientOcclusion", 0, g_iniPath));
+	g_cfg.allowTearing      = getBool(L"AllowTearing", "AllowTearing", 1);
+	g_cfg.asyncPresent      = getBool(L"AsyncPresent", "AsyncPresent", 1);
+	g_cfg.borderless        = getBool(L"Borderless", "Borderless", 0);
+	g_cfg.exclusiveFullscreen = getBool(L"ExclusiveFullscreen", "ExclusiveFullscreen", 0);
+	g_cfg.fontAtlas         = getBool(L"FontAtlas", "FontAtlas", 1);
+	g_cfg.d3dxGpuCopy       = getBool(L"D3dxGpuCopy", "D3dxGpuCopy", 1);
+	g_cfg.retainedStatic    = getBool(L"RetainedStatic", "RetainedStatic", 1);
+	g_cfg.retainedDynamic   = getBool(L"RetainedDynamic", "RetainedDynamic", 1);
+	g_cfg.retainedIm3D      = getBool(L"RetainedIm3D", "RetainedIm3D", 1);
+	g_cfg.hiZCulling        = getBool(L"HiZCulling", "HiZCulling", 1);
+	g_cfg.ambientOcclusion  = static_cast<uint32_t>(readIniInt(L"AmbientOcclusion", "AmbientOcclusion", 0));
 	if (g_cfg.ambientOcclusion > 2u) g_cfg.ambientOcclusion = 2u;
-	g_cfg.shaderFog         = getBool("ShaderFog", 1);
-	g_cfg.decoupledTick     = getBool("DecoupledTick", 1);
-	g_cfg.rawInput1000Hz    = getBool("RawInput1000Hz", 1);
-	g_cfg.cameraInterp      = getBool("CameraInterp", 1);
-	g_cfg.worldTextGpu      = getBool("WorldTextGpu", 1);
-	g_cfg.refPoolFix        = getBool("RefPoolFix", 1);
-	g_cfg.staticShadowCache = getBool("StaticShadowCache", 1);
-	g_cfg.occlusionOff      = getBool("OcclusionOff", 1);
-	g_cfg.mathSse2          = getBool("MathSse2", 1);
-	g_cfg.arizonaCpuOpt     = getBool("ArizonaCpuOpt", 1);
-	g_cfg.hudEnabled        = getBool("HudEnabled", 1);
+	g_cfg.shaderFog         = getBool(L"ShaderFog", "ShaderFog", 1);
+	g_cfg.decoupledTick     = getBool(L"DecoupledTick", "DecoupledTick", 1);
+	g_cfg.rawInput1000Hz    = getBool(L"RawInput1000Hz", "RawInput1000Hz", 1);
+	g_cfg.cameraInterp      = getBool(L"CameraInterp", "CameraInterp", 1);
+	g_cfg.worldTextGpu      = getBool(L"WorldTextGpu", "WorldTextGpu", 1);
+	g_cfg.refPoolFix        = getBool(L"RefPoolFix", "RefPoolFix", 1);
+	g_cfg.staticShadowCache = getBool(L"StaticShadowCache", "StaticShadowCache", 1);
+	g_cfg.occlusionOff      = getBool(L"OcclusionOff", "OcclusionOff", 1);
+	g_cfg.mathSse2          = getBool(L"MathSse2", "MathSse2", 1);
+	g_cfg.arizonaCpuOpt     = getBool(L"ArizonaCpuOpt", "ArizonaCpuOpt", 1);
+	g_cfg.hudEnabled        = getBool(L"HudEnabled", "HudEnabled", 1);
 	{
 		char keyBuf[32]{};
-		GetPrivateProfileStringA("ModernCore", "HudToggleKey", "F12", keyBuf, sizeof(keyBuf), g_iniPath);
+		readIniStr(L"HudToggleKey", "HudToggleKey", L"F12", "F12", keyBuf, sizeof(keyBuf));
 		g_cfg.hudToggleVk = ParseKeyNameToVk(keyBuf);
 		FormatVkName(g_cfg.hudToggleVk, g_cfg.hudToggleKeyName, sizeof(g_cfg.hudToggleKeyName));
 	}
 	char chatCommand[sizeof(g_cfg.chatCommandName) + 1u]{};
-	GetPrivateProfileStringA("ModernCore", "ChatCommand", "mc", chatCommand, sizeof(chatCommand), g_iniPath);
+	readIniStr(L"ChatCommand", "ChatCommand", L"mc", "mc", chatCommand, sizeof(chatCommand));
 	strcpy_s(g_cfg.chatCommandName, IsValidSampCommandName(chatCommand) ? chatCommand : "mc");
-	auto readRate = [](const char *name, uint32_t minimum, uint32_t maximum, uint32_t fallback,
-	                   uint32_t missing = UINT32_MAX) -> uint32_t {
+	auto readRate = [&](const wchar_t *nameW, const char *nameA, uint32_t minimum, uint32_t maximum, uint32_t fallback,
+	                    uint32_t missing = UINT32_MAX) -> uint32_t {
 		char text[32]{};
 		unsigned long value = 0;
-		const DWORD n = GetPrivateProfileStringA("ModernCore", name, "", text, sizeof(text), g_iniPath);
+		const DWORD n = readIniStr(nameW, nameA, L"", "", text, sizeof(text));
 		if (!n && missing != UINT32_MAX) return missing;
 		return n < sizeof(text) - 1 && ParseRate(text, minimum, maximum, value) ? value : fallback;
 	};
-	g_cfg.maxFps = readRate("MaxFps", 10, 10000, 0);
-	g_cfg.simHz = readRate("SimHz", 20, 1000, defaultSimHz);
-	const uint32_t legacyTick = readRate("CbugTicks", 20, 1000, 100);
-	g_cfg.pedTickHz = readRate("PedTick", 20, 1000, 100, legacyTick ? legacyTick : 100u);
+	g_cfg.maxFps = readRate(L"MaxFps", "MaxFps", 10, 10000, 0);
+	g_cfg.simHz = readRate(L"SimHz", "SimHz", 20, 1000, defaultSimHz);
+	const uint32_t legacyTick = readRate(L"CbugTicks", "CbugTicks", 20, 1000, 100);
+	g_cfg.pedTickHz = readRate(L"PedTick", "PedTick", 20, 1000, 100, legacyTick ? legacyTick : 100u);
 	{
 		char sfBuf[32]{};
-		GetPrivateProfileStringA("ModernCore", "ServerFps", "0", sfBuf, sizeof(sfBuf), g_iniPath);
+		readIniStr(L"ServerFps", "ServerFps", L"0", "0", sfBuf, sizeof(sfBuf));
 		long sfVal = strtol(sfBuf, nullptr, 10);
 		if (sfVal < -1L) sfVal = -1L;
 		if (sfVal > 10000L) sfVal = 10000L;
 		g_cfg.serverFps = static_cast<int32_t>(sfVal);
 	}
-	g_cfg.autoDumpFrame     = static_cast<uint32_t>(GetPrivateProfileIntA("ModernCore", "AutoDumpFrame", 0, g_iniPath));
-	g_cfg.logEnabled        = getBool("LogEnabled", 1);
+	g_cfg.autoDumpFrame     = static_cast<uint32_t>(readIniInt(L"AutoDumpFrame", "AutoDumpFrame", 0));
+	g_cfg.logEnabled        = getBool(L"LogEnabled", "LogEnabled", 1);
 	// GetPrivateProfileInt accepts numeric prefixes such as "1oops" as enabled.
 	char startup[16]{}, legacy[16]{}, reporting[16]{};
-	GetPrivateProfileStringA("ModernCore", "StartupDiagnostics", "0", startup, sizeof(startup), g_iniPath);
+	readIniStr(L"StartupDiagnostics", "StartupDiagnostics", L"0", "0", startup, sizeof(startup));
 	g_cfg.startupDiagnostics = strcmp(startup, "1") == 0;
-	GetPrivateProfileStringA("ModernCore", "AutoHitchReport", "1", legacy, sizeof(legacy), g_iniPath);
-	GetPrivateProfileStringA("ModernCore", "Telemetry", legacy, reporting, sizeof(reporting), g_iniPath);
+	readIniStr(L"AutoHitchReport", "AutoHitchReport", L"1", "1", legacy, sizeof(legacy));
+	wchar_t legacyW[16]{};
+	for (size_t i = 0u; i < sizeof(legacy) && legacy[i]; ++i) legacyW[i] = static_cast<wchar_t>(legacy[i]);
+	readIniStr(L"Telemetry", "Telemetry", legacyW, legacy, reporting, sizeof(reporting));
 	g_cfg.telemetry = strcmp(reporting, "1") == 0;
-	g_cfg.autoHitchReport   = g_cfg.telemetry;
-	g_cfg.english           = getBool("English", 0);
 	{
-		const int langVal = GetPrivateProfileIntA("ModernCore", "Language", -1, g_iniPath);
+		const int langVal = readIniInt(L"Language", "Language", -1);
 		if (langVal >= 0 && langVal <= 2) {
 			g_cfg.language = static_cast<uint8_t>(langVal);
-			g_cfg.english  = (g_cfg.language == 1u);
 		} else {
-			g_cfg.language = g_cfg.english ? 1u : 0u;
+			g_cfg.language = getBool(L"English", "English", 0) ? 1u : 0u;
 		}
 	}
 
-	const uint32_t cfgVer   = static_cast<uint32_t>(GetPrivateProfileIntA("ModernCore", "ConfigVersion", 1, g_iniPath));
+	const uint32_t cfgVer   = static_cast<uint32_t>(readIniInt(L"ConfigVersion", "ConfigVersion", 1));
 	bool migrated = false;
 	if (cfgVer < 3u) {
 		if (g_cfg.simHz == 0u)
@@ -548,12 +604,6 @@ void LoadConfig()
 		g_cfg.retainedStatic  = true;
 		g_cfg.retainedDynamic = true;
 		g_cfg.retainedIm3D    = true;
-		migrated = true;
-	}
-	if (cfgVer < 8u) {
-		// Upgrade default 100 Hz users on >100 Hz monitors to native monitor refresh rate.
-		if (g_cfg.simHz == 100u && defaultSimHz > 100u)
-			g_cfg.simHz = defaultSimHz;
 		migrated = true;
 	}
 	if (cfgVer < 9u) {
@@ -613,7 +663,6 @@ void ResetConfigDefaults()
 {
 	Config defaults{};
 	defaults.simHz = DetectDefaultSimHz();
-	defaults.autoHitchReport = g_cfg.telemetry;
 	ApplyConfigDefaults(g_cfg, defaults);
 	g_maxFpsAtomic.store(g_cfg.maxFps, std::memory_order_relaxed);
 	SaveConfig();

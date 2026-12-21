@@ -1,6 +1,5 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "d3d11_state_block.h"
-#include "../core/gta_addrs.h"
 #include "../core/sentinel.h"
 
 #include <intrin.h>
@@ -185,11 +184,9 @@ void D11StateBlock9::ReleaseRefs()
 
 void ProxyD3D11Device9::FlushRwDirtyStatesIfPending()
 {
-	if (!SentinelEnv().isGta10US || m_recordingSb || m_inRwFlush || __readfsdword(0x24u) != m_simThreadId) return;
-	if ((*reinterpret_cast<const uint32_t *>(gta::kRwD3D9DirtyRsCount) |
-	     *reinterpret_cast<const uint32_t *>(gta::kRwD3D9DirtyTssCount)) == 0u) return;
+	if (!m_flushRwStateFn || m_recordingSb || m_inRwFlush || __readfsdword(0x24u) != m_simThreadId) return;
 	m_inRwFlush = true;
-	reinterpret_cast<void(__cdecl *)()>(gta::kRwD3D9RenderStateFlush)();
+	m_flushRwStateFn();
 	m_inRwFlush = false;
 }
 

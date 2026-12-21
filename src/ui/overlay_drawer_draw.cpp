@@ -243,10 +243,30 @@ void NativeUiRenderer::DrawFloatingTooltip(UINT sw, UINT sh, const DrawerLayout 
 	const float padY  = floorf(14.0f * s);
 	const float textW = tipW - padX * 2.0f;
 
-	std::vector<std::string> titleLines, bodyLines, warnLines;
-	WrapTextLines(2, title, textW, titleLines);
-	WrapTextLines(1, commandBody, textW, bodyLines);
-	if (showPedWarn) WrapTextLines(1, warnBuf, textW, warnLines);
+	const char *effCmd = (chatCommandName && chatCommandName[0]) ? chatCommandName : "mc";
+	const bool tipCacheHit = (m_tipCache.row == row && m_tipCache.lang == lang &&
+	                          m_tipCache.showWarn == showPedWarn &&
+	                          (!showPedWarn || (m_tipCache.pedHz == g_cfg.pedTickHz && m_tipCache.worldHz == worldHz)) &&
+	                          fabsf(m_tipCache.textW - textW) < 0.5f &&
+	                          fabsf(m_tipCache.fontScale - m_fontScale) < 1e-3f &&
+	                          strcmp(m_tipCache.cmdName, effCmd) == 0);
+	if (!tipCacheHit) {
+		m_tipCache.row       = row;
+		m_tipCache.lang      = lang;
+		m_tipCache.showWarn  = showPedWarn;
+		m_tipCache.pedHz     = g_cfg.pedTickHz;
+		m_tipCache.worldHz   = worldHz;
+		m_tipCache.textW     = textW;
+		m_tipCache.fontScale = m_fontScale;
+		strcpy_s(m_tipCache.cmdName, effCmd);
+		WrapTextLines(2, title, textW, m_tipCache.titleLines);
+		WrapTextLines(1, commandBody, textW, m_tipCache.bodyLines);
+		m_tipCache.warnLines.clear();
+		if (showPedWarn) WrapTextLines(1, warnBuf, textW, m_tipCache.warnLines);
+	}
+	const auto &titleLines = m_tipCache.titleLines;
+	const auto &bodyLines  = m_tipCache.bodyLines;
+	const auto &warnLines  = m_tipCache.warnLines;
 
 	const float titleStep = floorf(LineH(2) * 1.15f);
 	const float bodyStep  = floorf(LineH(1) * 1.26f);
@@ -481,7 +501,7 @@ void NativeUiRenderer::RenderDrawer(UINT sw, UINT sh, const TelemetrySnapshot &t
 			const float tickOver = floorf(3.0f * scale);
 			PushRect(tickX - 1.0f, tr.y - tickOver, 2.0f, tr.h + tickOver * 2.0f,
 			         ScaleAlpha(lit ? kColTextPrimary : kColPillActiveBg, alpha));
-		} else if (d.kind == ControlKind::Segment3 || d.kind == ControlKind::Segment2) {
+		} else if (d.kind == ControlKind::Segment3) {
 			PushText(2, rl.labelX + slideX, CenteredTextY(2, rl.rowRect.y, rl.rowRect.h),
 			         label, ScaleAlpha(kColTextPrimary, alpha));
 			DrawInfoIcon(infoR, st.hoverInfoRow == i, infoWarn, alpha);
@@ -491,7 +511,7 @@ void NativeUiRenderer::RenderDrawer(UINT sw, UINT sh, const TelemetrySnapshot &t
 			PushRect(gr.x, gr.y, gr.w, gr.h, ScaleAlpha(kColControlBg, alpha));
 			PushFlatBorder(*this, gr.x, gr.y, gr.w, gr.h, ScaleAlpha(rowHov ? kColControlEdgeHi : kColControlEdge, alpha));
 
-			const int32_t cnt = (d.kind == ControlKind::Segment3) ? 3 : 2;
+			constexpr int32_t cnt = 3;
 			const int32_t cur = GetSettingSegmentIndex(i);
 			for (int32_t k = 0; k < cnt; ++k) {
 				UiRect sr = rl.segRect[k];
@@ -539,7 +559,7 @@ void NativeUiRenderer::RenderDrawer(UINT sw, UINT sh, const TelemetrySnapshot &t
 			               ScaleAlpha(listening ? kColAccent : (rowHov ? kColControlEdgeHi : kColControlEdge), alpha));
 			const char *kTxt = listening
 				? PickLang(lang, "Нажми...", "Press key...", "请按键...")
-				: g_cfg.hudToggleKeyName;
+				: st.hudToggleKeyName;
 			const int kFont = listening ? 1 : 0;
 			const float kw = MeasureText(kFont, kTxt);
 			PushText(kFont, floorf(kr.x + (kr.w - kw) * 0.5f), CenteredTextY(kFont, kr.y, kr.h),

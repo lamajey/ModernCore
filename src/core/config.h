@@ -14,7 +14,6 @@ struct Config {
 	bool     exclusiveFullscreen  = false; // True Exclusive Fullscreen (SetFullscreenState(TRUE); /mc fse)
 	bool     fontAtlas            = true;
 	bool     d3dxGpuCopy          = true;
-	bool     mouseMoveThrottle    = true;
 	bool     retainedStatic       = true;
 	bool     retainedDynamic      = true;
 	bool     retainedIm3D         = true;
@@ -42,8 +41,6 @@ struct Config {
 	bool     logEnabled           = true;
 	bool     startupDiagnostics   = false;
 	bool     telemetry            = true;  // Anonymous crashes, FPS & 3-min background diagnostics (0 = completely off)
-	bool     autoHitchReport      = true;
-	bool     english              = false; // legacy mirror of language == 1
 	uint8_t  language             = 0u;    // 0 = Russian (default), 1 = English, 2 = Chinese
 };
 
@@ -58,6 +55,10 @@ const char *PrevLogPath();
 const char *StatePath();
 const char *CrashLogPath();
 const char *PendingCrashPath();
+const wchar_t *PluginDirW();
+const wchar_t *IniPathW();
+const wchar_t *LogPathW();
+const wchar_t *PrevLogPathW();
 
 void LoadConfig();
 void SaveConfig();

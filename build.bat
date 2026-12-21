@@ -47,6 +47,7 @@ if /I "%~1"=="offline" (
 set "OBJ_DIR=%OUT_DIR%\obj"
 set "OUT_ASI=%OUT_DIR%\ModernCore.asi"
 if not exist "%OBJ_DIR%" mkdir "%OBJ_DIR%"
+if exist "%OBJ_DIR%\*.obj" del /q "%OBJ_DIR%\*.obj"
 
 if /I "%~1"=="nv13" (
 	powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen_nv13_shaders.ps1 -OutDir "%OUT_DIR%" || exit /b 1

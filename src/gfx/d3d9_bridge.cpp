@@ -73,6 +73,7 @@ D3DXFilterTexFn    g_origD3DXFilterTex[kMaxD3dxSurfSlots] = {};
 size_t             g_hookedSurfCount = 0;
 std::atomic<HMODULE> g_pinnedD3D9       { nullptr };
 volatile LONG        g_d3d9HookStarted  = 0;
+std::atomic<HANDLE>  g_d3d9HookDoneEv   { nullptr };
 std::atomic<bool>    g_d3d9Hooked       { false };
 std::atomic<bool>    g_d3d9Incompatible { false };
 std::atomic<bool>    g_loggedNonSysSkip { false };
@@ -80,7 +81,7 @@ std::atomic<bool>    g_loggedRedirect   { false };
 PVOID                g_ldrNotifyCookie  = nullptr;
 
 constexpr uint32_t kD3dxQueueCap = 16u;
-HMODULE               g_d3dxQueue[kD3dxQueueCap] = {};
+std::atomic<HMODULE>  g_d3dxQueue[kD3dxQueueCap]{};
 std::atomic<uint32_t> g_d3dxQueueTail{0};
 uint32_t              g_d3dxQueueHead = 0;
 
@@ -533,16 +534,23 @@ LRESULT CALLBACK hkGameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 			const LONG exSt = static_cast<LONG>(info.dwExStyle);
 			if ((exSt & WS_EX_APPWINDOW) == 0 || (exSt & WS_EX_TOOLWINDOW) != 0) SetWindowLongA(hwnd, GWL_EXSTYLE, (exSt & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW);
 			// The first Present can complete between WM_ACTIVATEAPP and this message (#170).
-			const bool startingAmazing = SentinelEnv().hasAmazing && device->IsFullscreenEmulated() &&
-			                             !device->IsExclusiveFullscreenActive() &&
-			                             (lParam == kBeforeFirstPresent || device->CurrentFrameId() == 1u);
+			HWND fgWnd = GetForegroundWindow();
+			DWORD fgPid = 0u;
+			if (fgWnd) GetWindowThreadProcessId(fgWnd, &fgPid);
+			const bool sameProcFg = (fgWnd != nullptr && fgWnd != hwnd && fgPid == GetCurrentProcessId() &&
+			                         IsWindowVisible(fgWnd) != FALSE);
+			const bool startingAmazing = ShouldSuppressAmazingStartupDeactivation(
+				SentinelEnv().hasAmazing, device->IsFullscreenEmulated(), device->IsExclusiveFullscreenActive(),
+				lParam == kBeforeFirstPresent, device->CurrentFrameId(), sameProcFg);
+			if (startingAmazing)
+				return 0;
 			// Windows restores a window that is minimized while a mode change is still being applied.
 			const bool minimizeFirst = ShouldMinimizeBeforeDisplayRelease(device->NeedsDisplayRelease(), device->IsExclusiveFullscreenActive());
 			if (!minimizeFirst) device->OnFullscreenDeactivated();
 			// Recheck after leaving exclusive mode. A failed style query is not a borderless window.
 			const bool valid = GetWindowInfo(hwnd, &info) != FALSE;
 			if (valid && (info.dwExStyle & WS_EX_TOPMOST) != 0) SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-			if (valid && !startingAmazing && focus.ShouldExecuteDeferredMinimize(seq, IsWindowVisible(hwnd) != FALSE) &&
+			if (valid && focus.ShouldExecuteDeferredMinimize(seq, IsWindowVisible(hwnd) != FALSE) &&
 			    (info.dwStyle & WS_CAPTION) == 0 && !IsIconic(hwnd)) {
 				ShowWindow(hwnd, SW_MINIMIZE);
 				device->EnsureTaskbarTab(hwnd, "DeferMin", true);
@@ -608,13 +616,8 @@ LRESULT CALLBACK hkGameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 		}
 	}
 
-	if (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE && mc::IsGta10US()) {
-		static const uint8_t kRadmirBadJmp[5] = { 0xE9, 0x1D, 0x00, 0x00, 0x00 };
-		uint8_t curBytes[5] = {};
-		// Radmir clientside.dll patches 0x00747FAA->JMP 0x00747FCC (skips 2 SetTimer args -> ESP+8 -> EIP=6) before subclassing WndProc.
-		if (mc::SafeReadBytes(reinterpret_cast<const void *>(0x00747FAAu), curBytes, 5) && memcmp(curBytes, kRadmirBadJmp, 5) == 0)
-			return unicode ? DefWindowProcW(hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
-	}
+	if (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE && mc::HasRadmirBadActivatePatch())
+		return unicode ? DefWindowProcW(hwnd, msg, wParam, lParam) : DefWindowProcA(hwnd, msg, wParam, lParam);
 
 	if (device && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST && msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL)
 		lParam = device->ScaleClientMouseLParam(hwnd, lParam);
@@ -868,12 +871,12 @@ void EnqueueD3DX9Module(HMODULE hm)
 	const uint32_t tail = g_d3dxQueueTail.load(std::memory_order_acquire);
 	const uint32_t count = tail < kD3dxQueueCap ? tail : kD3dxQueueCap;
 	for (uint32_t i = 0; i < count; ++i) {
-		if (g_d3dxQueue[i] == hm)
+		if (g_d3dxQueue[i].load(std::memory_order_acquire) == hm)
 			return;
 	}
 	const uint32_t idx = g_d3dxQueueTail.fetch_add(1, std::memory_order_acq_rel);
 	if (idx < kD3dxQueueCap)
-		g_d3dxQueue[idx] = hm;
+		g_d3dxQueue[idx].store(hm, std::memory_order_release);
 }
 
 void FlushPendingD3DX9Hooks()
@@ -888,9 +891,11 @@ void FlushPendingD3DX9Hooks()
 	const uint32_t tail = g_d3dxQueueTail.load(std::memory_order_acquire);
 	const uint32_t limit = tail < kD3dxQueueCap ? tail : kD3dxQueueCap;
 	while (g_d3dxQueueHead < limit) {
-		HMODULE hm = g_d3dxQueue[g_d3dxQueueHead++];
-		if (hm)
-			OnD3DX9ModuleLoaded(hm);
+		HMODULE hm = g_d3dxQueue[g_d3dxQueueHead].load(std::memory_order_acquire);
+		if (!hm)
+			break; // Producer incremented tail but has not yet published hm; retry next flush.
+		++g_d3dxQueueHead;
+		OnD3DX9ModuleLoaded(hm);
 	}
 }
 
@@ -936,15 +941,33 @@ void TryHookD3D9(HMODULE mod, bool allowLog)
 			LogInfo("D3D9Bridge: ignoring non-system d3d9.dll (routing game to system d3d9.dll)");
 		return;
 	}
-	if (InterlockedCompareExchange(&g_d3d9HookStarted, 1, 0) != 0) {
-		if (allowLog) {
-			for (int i = 0; i < 500 && !g_d3d9Hooked.load(std::memory_order_acquire) &&
-			                !g_d3d9Incompatible.load(std::memory_order_acquire); ++i) {
-				Sleep(1);
+	HANDLE ev = g_d3d9HookDoneEv.load(std::memory_order_acquire);
+	if (!ev && allowLog) {
+		HANDLE fresh = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (fresh) {
+			HANDLE expected = nullptr;
+			if (!g_d3d9HookDoneEv.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+				CloseHandle(fresh);
+				ev = expected;
+			} else {
+				ev = fresh;
 			}
+		}
+	}
+	if (InterlockedCompareExchange(&g_d3d9HookStarted, 1, 0) != 0) {
+		if (allowLog && !g_d3d9Hooked.load(std::memory_order_acquire) &&
+		    !g_d3d9Incompatible.load(std::memory_order_acquire)) {
+			HANDLE waitEv = g_d3d9HookDoneEv.load(std::memory_order_acquire);
+			if (waitEv) WaitForSingleObject(waitEv, 500u);
 		}
 		return;
 	}
+	struct HookDoneSignal {
+		~HookDoneSignal() {
+			if (HANDLE doneEv = g_d3d9HookDoneEv.load(std::memory_order_acquire))
+				SetEvent(doneEv);
+		}
+	} signalGuard;
 
 	HMODULE pinned = nullptr;
 	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, path, &pinned) || pinned != mod) {
@@ -978,8 +1001,13 @@ HMODULE LoadSystemD3D9(LoadLibraryAFn loaderFn)
 	return loaderFn ? loaderFn(sysD3d9) : LoadLibraryA(sysD3d9);
 }
 
-DWORD WINAPI PreloadSystemD3D9Proc(LPVOID)
+static std::atomic<bool> g_needSystemD3D9Preload{ false };
+static std::atomic<bool> g_preloadD3D9Dispatched{ false };
+
+void MaybePreloadSystemD3D9OutsideLoaderLock()
 {
+	if (!g_needSystemD3D9Preload.load(std::memory_order_relaxed)) return;
+	if (g_preloadD3D9Dispatched.exchange(true, std::memory_order_acq_rel)) return;
 	if (!g_d3d9Hooked.load(std::memory_order_acquire) && !g_d3d9Incompatible.load(std::memory_order_acquire)) {
 		HMODULE hmSys = FindLoadedSystemModule(L"d3d9.dll");
 		const bool preloaded = (hmSys == nullptr);
@@ -989,11 +1017,11 @@ DWORD WINAPI PreloadSystemD3D9Proc(LPVOID)
 			TryHookD3D9(hmSys, true);
 		}
 	}
-	return 0;
 }
 
 HMODULE WINAPI hkIatLoadLibraryA(LPCSTR path)
 {
+	MaybePreloadSystemD3D9OutsideLoaderLock();
 	if (path && !g_d3d9Incompatible.load(std::memory_order_acquire) && IsD3D9PathA(path)) {
 		if (HMODULE hmSys = LoadSystemD3D9(g_origIatLoadLibraryA)) {
 			if (!g_loggedRedirect.exchange(true, std::memory_order_acq_rel))
@@ -1012,6 +1040,7 @@ HMODULE WINAPI hkIatLoadLibraryA(LPCSTR path)
 
 FARPROC WINAPI hkIatGetProcAddress(HMODULE mod, LPCSTR proc)
 {
+	MaybePreloadSystemD3D9OutsideLoaderLock();
 	if (!g_d3d9Incompatible.load(std::memory_order_acquire) && proc &&
 	    (reinterpret_cast<uintptr_t>(proc) >> 16) != 0 && strcmp(proc, "Direct3DCreate9") == 0) {
 		if (IsSystemModulePath(mod)) {
@@ -1122,8 +1151,8 @@ bool InstallD3D9Bridge()
 	if (HMODULE existingSys = FindLoadedSystemModule(L"d3d9.dll")) {
 		TryHookD3D9(existingSys, true);
 	} else if (HasLocalD3D9Dll() || GetModuleHandleA("d3d9.dll") != nullptr) {
-		HANDLE th = CreateThread(nullptr, 0, &PreloadSystemD3D9Proc, nullptr, 0, nullptr);
-		if (th) CloseHandle(th);
+		// Defer system d3d9.dll preload to first IAT LoadLibraryA/GetProcAddress call (never CreateThread in DllMain).
+		g_needSystemD3D9Preload.store(true, std::memory_order_release);
 	}
 	LogInfo("D3D9Bridge armed (iat=%d/%d ldr=%d d3d9=%d)",
 	        g_origIatLoadLibraryA ? 1 : 0, g_origIatGetProcAddr ? 1 : 0,
@@ -1182,6 +1211,42 @@ bool IsExternalCaptureD3D9Detour(void *fn)
 		else break;
 	}
 	return false;
+}
+
+void *ResolveExternalPluginDetour(void *fn)
+{
+	if (!fn) return nullptr;
+	HMODULE selfMod = nullptr;
+	GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                   reinterpret_cast<LPCSTR>(&ResolveExternalPluginDetour), &selfMod);
+	HMODULE d3d9Sys = FindLoadedSystemModule(L"d3d9.dll");
+	HMODULE d3d9Any = GetModuleHandleA("d3d9.dll");
+	HMODULE capMods[sizeof(kCaptureDllsW) / sizeof(kCaptureDllsW[0])]{};
+	size_t nCap = 0;
+	for (const wchar_t *name : kCaptureDllsW) {
+		if (HMODULE hm = GetModuleHandleW(name)) capMods[nCap++] = hm;
+	}
+	uintptr_t cur = reinterpret_cast<uintptr_t>(fn);
+	for (int hop = 0; hop < 6 && cur; ++hop) {
+		HMODULE hm = nullptr;
+		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                       reinterpret_cast<LPCSTR>(cur), &hm) && hm) {
+			bool isCap = false;
+			for (size_t i = 0; i < nCap; ++i)
+				if (hm == capMods[i]) { isCap = true; break; }
+			if (isCap) return nullptr;
+			if (hm != selfMod && hm != d3d9Sys && hm != d3d9Any)
+				return reinterpret_cast<void *>(cur);
+		}
+		if (!IsReadableRange(reinterpret_cast<const void *>(cur), 6)) break;
+		const auto *p = reinterpret_cast<const uint8_t *>(cur);
+		if (p[0] == 0xEB) cur = static_cast<uintptr_t>(static_cast<intptr_t>(cur + 2) + static_cast<int8_t>(p[1]));
+		else if (p[0] == 0xE9) { int32_t rel = 0; memcpy(&rel, p + 1, 4); cur = static_cast<uintptr_t>(static_cast<intptr_t>(cur + 5) + rel); }
+		else if (p[0] == 0xFF && p[1] == 0x25) { uintptr_t ptr = 0; memcpy(&ptr, p + 2, 4); if (!IsReadableRange(reinterpret_cast<const void *>(ptr), 4)) break; memcpy(&cur, reinterpret_cast<const void *>(ptr), 4); }
+		else if (p[0] == 0x68 && p[5] == 0xC3) memcpy(&cur, p + 1, 4);
+		else break;
+	}
+	return nullptr;
 }
 
 bool InvokeD3D9ResetDetourSafe(void *detourFn, void *dev, void *pPP, HRESULT &outHr)

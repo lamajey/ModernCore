@@ -149,10 +149,11 @@ float4 ComputeGtao(float2 svPos, int numSlices, int numSteps) {
 	float zD = useLin0 ? gLinZ.SampleLevel(gPt, linUv + dy, 0).r : LoadViewZ(cUv + dy);
 
 	// Guard screen borders so clamped samples (zD == zC at y=H-1) never snap reconstructed normals into camera-facing walls.
-	bool validL = (fPx.x >= 1.0);
-	bool validR = (fPx.x < fullSize.x - 1.5);
-	bool validU = (fPx.y >= 1.0);
-	bool validD = (fPx.y < fullSize.y - 1.5);
+	const bool halfMsaa = (isHalfRes > 0.5 && isMsaa);
+	bool validL = halfMsaa ? (floor(svPos.x) >= 1.0) : (fPx.x >= 1.0);
+	bool validR = halfMsaa ? (floor(svPos.x) < aoSize.x - 1.5) : (fPx.x < fullSize.x - 1.5);
+	bool validU = halfMsaa ? (floor(svPos.y) >= 1.0) : (fPx.y >= 1.0);
+	bool validD = halfMsaa ? (floor(svPos.y) < aoSize.y - 1.5) : (fPx.y < fullSize.y - 1.5);
 	bool useR = validR && (!validL || abs(zR - zC) < abs(zC - zL));
 	bool useD = validD && (!validU || abs(zD - zC) < abs(zC - zU));
 	float3 dX = useR ? (ViewPosAt(cUv + dx, zR) - pC) : (pC - ViewPosAt(cUv - dx, zL));

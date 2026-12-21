@@ -3,7 +3,22 @@
 // windowed, Arizona -window, Radmir clientside.dll, crashes.asi, and after Alt+Tab deactivation):
 //   1. SwapchainGammaState identity/active/gen/upload transitions (real src/gfx/d3d11_gamma.h)
 //   2. End-to-end WARP D3D11 R16G16B16A16_UNORM LUT upload + real VsBlit/PsBlitGamma pixel readback
-//   3. ProxyD3D11Device9::SetGammaRamp / deactivation / window-mode contract check
+//   3. Behavioral ProxyD3D11Device9::SetGammaRamp -> OnWindowDeactivated -> ResetInternal persistence
+#pragma comment(lib, "build/obj/moderncore_test.lib")
+#pragma comment(lib, "delayimp.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "kernel32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxguid.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "winhttp.lib")
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -11,55 +26,19 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <d3d11.h>
-#include <d3dcompiler.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <string>
 #include <vector>
 
-#pragma comment(lib, "d3d11.lib")
-#pragma comment(lib, "d3dcompiler.lib")
-#pragma comment(lib, "dxguid.lib")
-
 #include "core/config.h"
-#include "core/debug_diag.h"
-#include "core/log.h"
+#include "gfx/d3d11_device9.h"
 #include "gfx/d3d11_gamma.h"
 #include "gfx/d3d11_shaders.h"
-#include "gfx/shader_cache.h"
-
-namespace mc {
-
-Config g_cfg{};
-const char *PluginDir() { return ""; }
-void LogInfo(const char *, ...) {}
-void LogWarn(const char *fmt, ...)
-{
-	va_list ap; va_start(ap, fmt);
-	fprintf(stderr, "  [LogWarn] "); vfprintf(stderr, fmt, ap); fprintf(stderr, "\n");
-	va_end(ap);
-}
-void LogError(const char *fmt, ...)
-{
-	va_list ap; va_start(ap, fmt);
-	fprintf(stderr, "  [LogError] "); vfprintf(stderr, fmt, ap); fprintf(stderr, "\n");
-	va_end(ap);
-}
-DiagCounters &Diag() { static DiagCounters d{}; return d; }
-
-namespace gfx {
-bool ShaderCacheLookup(const char *, size_t, const char *, const char *, std::vector<uint8_t> &) { return false; }
-void ShaderCacheStore(const char *, size_t, const char *, const char *, const std::vector<uint8_t> &) {}
-void ShaderCacheFlush() {}
-} // namespace gfx
-} // namespace mc
-
-#include "../src/gfx/d3d11_shaders.cpp"
 
 namespace {
 
@@ -99,6 +78,12 @@ void TestSwapchainGammaState()
 
 	const D3DGAMMARAMP ident = MakeIdentityGammaRamp();
 	Check(IsIdentityGammaRamp(ident), "MakeIdentityGammaRamp must classify as identity");
+
+	// Classic GTA:SA / crashes.asi default identity ramp uses (i << 8) [0..65280] and must keep DirectBb=true (#160).
+	D3DGAMMARAMP hiByteIdent{};
+	for (uint32_t i = 0u; i < 256u; ++i)
+		hiByteIdent.red[i] = hiByteIdent.green[i] = hiByteIdent.blue[i] = static_cast<WORD>(i << 8u);
+	Check(IsIdentityGammaRamp(hiByteIdent), "Classic D3D9 (i << 8) identity ramp must classify as identity");
 
 	st.SetRamp(ident);
 	Check(!st.IsActive(), "Identity ramp must keep IsActive()==false (zero-copy DirectBB)");
@@ -244,32 +229,167 @@ void TestWarpGpuLut16Blit()
 	dev->Release();
 }
 
-void TestDeviceGammaContract()
-{
-	auto readAll = [](const char *path) -> std::string {
-		std::ifstream f(path, std::ios::binary);
-		if (!f) return {};
-		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-	};
-	const std::string coreSrc = readAll("src/gfx/d3d11_device_core.cpp");
-	const std::string offSrc  = readAll("src/gfx/d3d11_device_offscreen.cpp");
-	Check(!coreSrc.empty() && !offSrc.empty(), "Failed to read d3d11_device_core.cpp / d3d11_device_offscreen.cpp");
+struct StubSwapChain final : IDXGISwapChain {
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **) override { return E_NOINTERFACE; }
+	ULONG   STDMETHODCALLTYPE AddRef() override { return 2; }
+	ULONG   STDMETHODCALLTYPE Release() override { return 1; }
+	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void *) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown *) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT *, void *) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetParent(REFIID, void **) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void **) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE Present(UINT, UINT) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetBuffer(UINT, REFIID, void **) override { return DXGI_ERROR_INVALID_CALL; }
+	HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL, IDXGIOutput *) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL *fs, IDXGIOutput **out) override { if (fs) *fs = FALSE; if (out) *out = nullptr; return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC *) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT, UINT, UINT, DXGI_FORMAT, UINT) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput **) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS *) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT *) override { return E_NOTIMPL; }
+};
 
-	// Regression guard: SetGammaRamp must never discard brightness in windowed/borderless modes
-	// (Arizona -window, Radmir clientside.dll, crashes.asi, Alt+Enter), and deactivation/window-mode
-	// transitions must never reset swapchain-local gamma to identity.
-	const size_t setGammaPos = coreSrc.find("ProxyD3D11Device9::SetGammaRamp(");
-	Check(setGammaPos != std::string::npos, "ProxyD3D11Device9::SetGammaRamp not found");
-	if (setGammaPos != std::string::npos) {
-		const size_t nextFn = coreSrc.find("\nvoid ProxyD3D11Device9::", setGammaPos + 1u);
-		const std::string body = coreSrc.substr(setGammaPos, nextFn - setGammaPos);
-		Check(body.find("Windowed") == std::string::npos && body.find("m_extWindowed") == std::string::npos &&
-		      body.find("m_userWindowed") == std::string::npos,
-		      "SetGammaRamp must not reject windowed/borderless launchers (Issue #16)");
+using Pres = mc::gfx::D3D11Presenter;
+using Dev9 = mc::gfx::ProxyD3D11Device9;
+
+struct PresTag {
+	friend bool WirePresenter(PresTag, Pres &, ID3D11Device *, ID3D11DeviceContext *, HWND, IDXGISwapChain *, UINT, UINT);
+	friend void DetachStubSwapChain(PresTag, Pres &);
+	friend bool CapturePresenterRamp(PresTag, Pres &, D3DGAMMARAMP &);
+};
+
+template<auto Dev, auto Ctx, auto ExecMem, auto Hwnd, auto Tid, auto Swap, auto SwapW, auto SwapH,
+         auto EvWake, auto EvSync, auto EvPaused, auto EvResume, auto Stop, auto QLock,
+         auto SyncFn, auto SyncUser, auto SlotEvents, auto SlotFree, auto Thread, auto GammaState>
+struct PresAccess {
+	static DWORD WINAPI SyncThread(void *user)
+	{
+		auto &p = *static_cast<Pres *>(user);
+		for (;;) {
+			if (WaitForSingleObject(p.*EvWake, INFINITE) != WAIT_OBJECT_0) return 1;
+			if ((p.*Stop).load(std::memory_order_acquire)) return 0;
+			AcquireSRWLockExclusive(&(p.*QLock));
+			const auto fn = p.*SyncFn;
+			void *ctx = p.*SyncUser;
+			p.*SyncFn = nullptr;
+			p.*SyncUser = nullptr;
+			ReleaseSRWLockExclusive(&(p.*QLock));
+			if (fn) fn(ctx, p.*Dev, p.*Ctx);
+			SetEvent(p.*EvSync);
+		}
 	}
-	Check(coreSrc.find("ResetGammaRampToIdentity") == std::string::npos &&
-	      offSrc.find("ResetGammaRampToIdentity") == std::string::npos,
-	      "Swapchain-local gamma must not be clobbered to identity on Reset/Deactivate/WindowMode (Issue #16)");
+	friend bool WirePresenter(PresTag, Pres &p, ID3D11Device *dev, ID3D11DeviceContext *ctx, HWND hwnd,
+	                          IDXGISwapChain *sc, UINT w, UINT h)
+	{
+		dev->AddRef(); ctx->AddRef();
+		p.*Dev = dev; p.*Ctx = ctx;
+		p.*Hwnd = hwnd; p.*Tid = GetCurrentThreadId();
+		p.*Swap = sc; p.*SwapW = w; p.*SwapH = h;
+		if (!(p.*ExecMem).Init(dev, ctx) || !(p.*SlotEvents).Init()) return false;
+		for (auto &s : p.*SlotFree) s.store(true);
+		p.*EvWake   = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		p.*EvSync   = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		p.*EvPaused = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		p.*EvResume = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!(p.*EvWake) || !(p.*EvSync) || !(p.*EvPaused) || !(p.*EvResume)) return false;
+		p.*Thread = CreateThread(nullptr, 0, SyncThread, &p, 0, nullptr);
+		return (p.*Thread) != nullptr;
+	}
+	friend void DetachStubSwapChain(PresTag, Pres &p) { p.*Swap = nullptr; }
+	friend bool CapturePresenterRamp(PresTag, Pres &p, D3DGAMMARAMP &out)
+	{
+		auto &gs = p.*GammaState;
+		AcquireSRWLockShared(&gs.lock);
+		const bool ok = gs.hasRamp;
+		out = gs.ramp;
+		ReleaseSRWLockShared(&gs.lock);
+		return ok;
+	}
+};
+
+template struct PresAccess<
+	&Pres::m_dev, &Pres::m_ctx, &Pres::m_exec, &Pres::m_hwnd, &Pres::m_hwndThreadId,
+	&Pres::m_swapChain, &Pres::m_swapW, &Pres::m_swapH,
+	&Pres::m_evWake, &Pres::m_evSyncDone, &Pres::m_evMainPaused, &Pres::m_evMainResume,
+	&Pres::m_stop, &Pres::m_queueLock, &Pres::m_syncFn, &Pres::m_syncUser,
+	&Pres::m_slotEvents, &Pres::m_slotFree, &Pres::m_thread, &Pres::m_gammaState>;
+
+struct DevTag {
+	friend Pres &GetPres(DevTag, Dev9 &);
+};
+template<auto PresMem>
+struct DevAccess {
+	friend Pres &GetPres(DevTag, Dev9 &d) { return d.*PresMem; }
+};
+template struct DevAccess<&Dev9::m_presenter>;
+
+void TestProxyDeviceGammaPersistence()
+{
+	ID3D11Device *dev = nullptr;
+	ID3D11DeviceContext *ctx = nullptr;
+	D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+	const HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+	                                     D3D11_SDK_VERSION, &dev, &fl, &ctx);
+	Check(SUCCEEDED(hr) && dev && ctx, "WARP D3D11CreateDevice for ProxyD3D11Device9 gamma test failed");
+	if (!dev || !ctx) return;
+
+	mc::g_cfg.borderless = true;
+	mc::g_cfg.exclusiveFullscreen = false;
+	HWND hwnd = CreateWindowExA(0, "STATIC", "mc_gamma_test", WS_POPUP, 0, 0, 320, 240,
+	                            nullptr, nullptr, nullptr, nullptr);
+	Check(hwnd != nullptr, "Hidden HWND for ProxyD3D11Device9 gamma test failed");
+	if (hwnd) {
+		D3DPRESENT_PARAMETERS pp{};
+		pp.BackBufferWidth = 320u;
+		pp.BackBufferHeight = 240u;
+		pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+		pp.BackBufferCount = 1u;
+		pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+		pp.hDeviceWindow = hwnd;
+		pp.Windowed = TRUE;
+		pp.EnableAutoDepthStencil = TRUE;
+		pp.AutoDepthStencilFormat = D3DFMT_D24S8;
+
+		StubSwapChain chain{};
+		auto *proxy = new Dev9(nullptr, hwnd, pp, 0u, D3DDEVTYPE_HAL, 0u);
+		auto &pres = GetPres(DevTag{}, *proxy);
+		Check(WirePresenter(PresTag{}, pres, dev, ctx, hwnd, &chain, 320u, 240u),
+		      "WirePresenter for ProxyD3D11Device9 gamma test failed");
+
+		const D3DGAMMARAMP custom = MakePowRamp(0.60f, 0.85f, 1.40f);
+		proxy->SetGammaRamp(0u, 0u, &custom);
+
+		D3DGAMMARAMP got{}, presRamp{};
+		proxy->GetGammaRamp(0u, &got);
+		Check(memcmp(&got, &custom, sizeof(custom)) == 0,
+		      "SetGammaRamp in Windowed+Borderless mode must store custom ramp (Issue #16)");
+		Check(pres.IsGammaActive() && CapturePresenterRamp(PresTag{}, pres, presRamp) &&
+		      memcmp(&presRamp, &custom, sizeof(custom)) == 0,
+		      "SetGammaRamp in Windowed+Borderless mode must activate presenter SwapchainGammaState");
+
+		// Alt+Tab deactivation must NEVER reset swapchain-local gamma to identity.
+		proxy->OnWindowDeactivated();
+		Check(pres.IsGammaActive() && CapturePresenterRamp(PresTag{}, pres, presRamp) &&
+		      memcmp(&presRamp, &custom, sizeof(custom)) == 0,
+		      "OnWindowDeactivated must preserve SwapchainGammaState (Issue #16)");
+
+		// Device ResetInternal in Windowed+Borderless mode must preserve custom ramp on both proxy and presenter.
+		const HRESULT rhr = proxy->ResetInternal(&pp);
+		Check(SUCCEEDED(rhr), "ProxyD3D11Device9::ResetInternal must succeed (hr=0x%08X)", static_cast<unsigned>(rhr));
+		proxy->GetGammaRamp(0u, &got);
+		Check(memcmp(&got, &custom, sizeof(custom)) == 0,
+		      "ResetInternal must preserve ProxyD3D11Device9 m_gamma (Issue #16)");
+		Check(pres.IsGammaActive() && CapturePresenterRamp(PresTag{}, pres, presRamp) &&
+		      memcmp(&presRamp, &custom, sizeof(custom)) == 0,
+		      "ResetInternal must preserve presenter SwapchainGammaState (Issue #16)");
+
+		DetachStubSwapChain(PresTag{}, pres);
+		proxy->Release();
+		DestroyWindow(hwnd);
+	}
+	ctx->Release();
+	dev->Release();
 }
 
 } // namespace
@@ -278,9 +398,9 @@ int main()
 {
 	TestSwapchainGammaState();
 	TestWarpGpuLut16Blit();
-	TestDeviceGammaContract();
+	TestProxyDeviceGammaPersistence();
 	if (g_fails == 0) {
-		printf("gamma_brightness: PASS (SwapchainGammaState + WARP R16G16B16A16 LUT PsBlitGamma + Device gamma contract)\n");
+		printf("gamma_brightness: PASS (SwapchainGammaState + WARP R16G16B16A16 LUT PsBlitGamma + ProxyD3D11Device9 persistence)\n");
 		return 0;
 	}
 	fprintf(stderr, "gamma_brightness: FAILED (%d assertion(s))\n", g_fails);

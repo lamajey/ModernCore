@@ -1,13 +1,12 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "d3d11_cmd_stream.h"
+#include "d3d_util.h"
 #include "stretch_liveness_policy.h"
 #include "../core/config.h"
 #include "../core/debug_diag.h"
 #include "../core/debug_session.h"
 #include "../core/debug_session_cam_deep.h"
 #include "../core/log.h"
-#include "../core/render_debug.h"
-#include "../retained/local_live_pose.h"
 #include <algorithm>
 #include <math.h>
 #include <stdlib.h>
@@ -17,19 +16,6 @@ namespace mc::gfx {
 
 namespace {
 constexpr uint32_t kMaxFanTris = 16384u;
-void ColorToFloat4(D3DCOLOR c, float out[4]) {
-	out[0] = ((c >> 16) & 0xFFu) / 255.0f; out[1] = ((c >> 8) & 0xFFu) / 255.0f;
-	out[2] = (c & 0xFFu) / 255.0f;         out[3] = ((c >> 24) & 0xFFu) / 255.0f;
-}
-D3D11_PRIMITIVE_TOPOLOGY MapTopology(D3DPRIMITIVETYPE pt) {
-	switch (pt) {
-	case D3DPT_POINTLIST:     return D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
-	case D3DPT_LINELIST:      return D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
-	case D3DPT_LINESTRIP:     return D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
-	case D3DPT_TRIANGLESTRIP: return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
-	default:                  return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-	}
-}
 } // namespace
 
 // -----------------------------------------------------------------------------
@@ -38,10 +24,10 @@ D3D11_PRIMITIVE_TOPOLOGY MapTopology(D3DPRIMITIVETYPE pt) {
 
 void D3D11Executor::ExecuteIsolatedOffscreen(const FrameCmdBuffer &buf, ID3D11RenderTargetView *mainRtv)
 {
-	const PodExecState savedEnd = m_simEndPod;
+	m_savedIsoEndPod = m_simEndPod;
 	const bool savedHas = m_hasSimPod;
 	Execute(buf, false, nullptr, mainRtv, nullptr, nullptr, 1.0f, true);
-	m_simEndPod = savedEnd;
+	m_simEndPod = m_savedIsoEndPod;
 	m_hasSimPod = savedHas;
 	if (m_hasSimPod) RestorePodState(m_simEndPod);
 	m_needBindReset = true;
@@ -65,9 +51,9 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 	m_curRepMapCnt = 0u; m_curRepExtraDraws = 0u;
 	m_replayLiveView = liveViewOverride; m_replayProjScale = projScale; m_replayRadarDYaw = radarDYaw;
 	m_subTickBackAlpha = (subTickAlpha < 0.0f) ? 1.0f : ((subTickAlpha > 1.0f) ? 0.0f : (1.0f - subTickAlpha));
-	m_curPassthroughMotionId = 0; m_passBoundFlags = 0; m_radarMode = 0; m_radarScissorActive = false; m_w2dSuppress = false;
+	m_curPassthroughMotionId = 0; m_radarMode = 0; m_radarScissorActive = false; m_w2dSuppress = false;
 	if (!keepReplay) { m_curFrameSeq = buf.FrameSeq(); m_lastResolvedMainSrv = nullptr; }
-	m_simFrustumDirty = m_liveFrustumDirty = m_vsFrame3dDirty = m_vsFrameRhwDirty = true;
+	m_vsFrame3dDirty = m_vsFrameRhwDirty = true;
 	if (!isReplay || !m_hasSimPod || m_needBindReset) { InvalidateBindCache(); m_needBindReset = false; }
 	if (m_retainedReady && !keepReplay)
 		m_retained.BeginFrame(buf.FrameSeq(), isReplay, subTickAlpha, liveViewOverride != nullptr);
@@ -104,6 +90,10 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 		m_canCoalesceDynPrim = false; m_simBatchActive = false;
 	}
 	const bool profExec = !isReplay && !keepReplay;
+	if (m_driverCmdLists && NvMapFaultTripped()) {
+		m_driverCmdLists = false;
+		InvalidateReplayCl();
+	}
 	LARGE_INTEGER exT0{}, exOp0{}, exOp1{};
 	uint64_t qUpBuf = 0, qUpTex = 0, qRetUp = 0, qRetR = 0, qRetS = 0, qRetI = 0, qRetW = 0;
 	uint32_t cUpBuf = 0, cUpTex = 0, cRetUp = 0;
@@ -229,7 +219,7 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 	const bool wantRecordCl = isReplay && m_driverCmdLists && m_defCtx && !m_replayCl &&
 	                          (m_replayClSeqCount >= 1u || hudCnt == 0u) && (m_replayClFailedSeq != buf.FrameSeq()) &&
 	                          (effectiveMainRtv != nullptr) && !dumping &&
-	                          !mc::IsRenderDebugRecording() && !anyRepHudCapture &&
+	                          !anyRepHudCapture &&
 	                          (!liveViewOverride || !m_retainedReady || m_retained.IsReplayViewInWideGuard(*liveViewOverride, projScale));
 	ID3D11DeviceContext  *savedImmCtx  = nullptr;
 	ID3D11DeviceContext1 *savedImmCtx1 = nullptr;
@@ -238,7 +228,7 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 		BeginReplayClRecordCtx(buf, mtInfo, liveViewOverride, radarDYaw, savedImmCtx, savedImmCtx1);
 	} else {
 		if (isReplay && !m_replayCl && IsDebugSessionActive()) {
-			const uint8_t r = (!m_driverCmdLists || !m_defCtx) ? 0u : ((m_replayClSeqCount < 1u) ? 1u : ((m_replayClFailedSeq == buf.FrameSeq()) ? 2u : ((!effectiveMainRtv) ? 3u : ((dumping || mc::IsRenderDebugRecording()) ? 4u : (anyRepHudCapture ? 5u : 6u)))));
+			const uint8_t r = (!m_driverCmdLists || !m_defCtx) ? 0u : ((m_replayClSeqCount < 1u) ? 1u : ((m_replayClFailedSeq == buf.FrameSeq()) ? 2u : ((!effectiveMainRtv) ? 3u : (dumping ? 4u : (anyRepHudCapture ? 5u : 6u)))));
 			DebugDeepRecordClSkip(r);
 		}
 		if (useInShaderCf) PreUploadCfMulCb(m_ctx, mtInfo.cfFold, buf.FrameSeq(), true);
@@ -627,8 +617,8 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 		case CmdOp::SetTransform: {
 			const auto &c = *static_cast<const CmdSetTransform *>(pay);
 			++m_nonRhwStateEpoch;
-			if (c.state == D3DTS_VIEW)            { m_view  = c.mat; m_dirtyFlags |= 0x0001u; m_vsFrame3dDirty = true; m_simFrustumDirty = true; m_cachedSimCamValid = false; }
-			else if (c.state == D3DTS_PROJECTION) { m_proj  = c.mat; m_dirtyFlags |= 0x0009u; m_vsFrame3dDirty = true; m_simFrustumDirty = true; m_liveFrustumDirty = true; }
+			if (c.state == D3DTS_VIEW)            { m_view  = c.mat; m_dirtyFlags |= 0x0001u; m_vsFrame3dDirty = true; m_cachedSimCamValid = false; }
+			else if (c.state == D3DTS_PROJECTION) { m_proj  = c.mat; m_dirtyFlags |= 0x0009u; m_vsFrame3dDirty = true; }
 			else if (c.state == D3DTS_WORLD)      { m_world = c.mat; m_dirtyFlags |= 0x0002u; }
 			else if (c.state >= D3DTS_TEXTURE0 && c.state <= D3DTS_TEXTURE3) {
 				const uint32_t ti = c.state - D3DTS_TEXTURE0;
@@ -749,15 +739,6 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 			if (skipDraw) break;
 			if (m_curRtv == activeMainRtv) mainCopiedToSrc = false;
 			const bool repExecIdx = (m_curRtv == activeMainRtv) || mtInfo.reusesOffscreenRt;
-			if (IsPassthroughDrawCulled(isReplay)) {
-				if (m_recordingReplayCl) m_clCulledAnyPass = true;
-				if (!isReplay && !keepReplay) {
-					DynIdxSpan cullSpan{};
-					if (m_dynBufStats.empty() || !TryPromoteDynIndexedDraw(buf, cmdOff, c, repExecIdx, cullSpan))
-						MarkIndexedBuffersNotPromoted(buf, c, repExecIdx);
-				}
-				break;
-			}
 			if (c.primType == D3DPT_TRIANGLEFAN && c.fanArenaOff != FrameCmdBuffer::kInvalidArenaOff && c.fanIdxBytes > 0) {
 				if (m_hudCapturing) m_hudLayers[m_hudCaptureIdx].tileMask = 0xFFFFFFFFu;
 				++passDrawCnt;
@@ -889,8 +870,11 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 				tileMask = m_hasHudSpans
 					? ComputeRhwIndexedTileMask(vSrc, c.vertBytes, c.stride, c.minVertexIndex, c.numVertices, iSrc, c.idxBytes, c.idxFmt, c.primType, c.primCount, IsRhwPosAtZero(m_vdecl, m_fvf), m_curRtW, m_curRtH)
 					: 0xFFFFFFFFu;
-				if (!isReplay && !keepReplay && m_upCacheValid)
-					TryTagW2dIndexed(vSrc, c.vertBytes, c.stride, iSrc, c.idxBytes, c.idxFmt, c.primType, c.primCount, 0, c.minVertexIndex, c.numVertices, 0u, tagBase);
+				if (!isReplay && !keepReplay && m_upCacheValid) {
+					tagBase = m_world2d.MoonTag(cmdOff);
+					if (tagBase == UINT32_MAX)
+						TryTagW2dIndexed(vSrc, c.vertBytes, c.stride, iSrc, c.idxBytes, c.idxFmt, c.primType, c.primCount, 0, c.minVertexIndex, c.numVertices, 0u, tagBase);
+				}
 			}
 			if (m_hudCapturing) m_hudLayers[m_hudCaptureIdx].tileMask |= tileMask;
 			const uint32_t rebaseSub = (m_isVirtualGpu && c.minVertexIndex > 0u) ? c.minVertexIndex : 0u;
@@ -899,7 +883,7 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 			                          : (rebaseSub ? static_cast<INT>(baseV) : (static_cast<INT>(baseV) - static_cast<INT>(c.minVertexIndex)));
 			UINT str = c.stride, off = w2d ? (baseV * c.stride) : 0u;
 			if (c.primType == D3DPT_TRIANGLEFAN && iSrc && c.primCount > 0) {
-				++fanExpCnt; const uint32_t tris = (std::min)(c.primCount, kMaxFanTris);
+				++fanExpCnt; const uint32_t tris = c.primCount;
 				if (!cachedUp) { UploadIndexedFanIndices(iSrc, tris, c.idxFmt, startI, rebaseSub); if (!isReplay && !keepReplay && m_upCacheValid) m_upCache.push_back({ cmdOff, baseV, startI, tileMask, tagBase }); }
 				profPassthrough(); BindPipelineForDraw(isReplay, cmdOff, c.primType, c.primCount);
 				if (m_recordingReplayCl && m_clAbort) break;
@@ -926,7 +910,7 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 			break;
 		case CmdOp::RetainedUploadVerts: case CmdOp::RetainedUploadIndices:
 		case CmdOp::RetainedUploadSkinnedVerts: case CmdOp::RetainedUploadSkinnedIndices:
-		case CmdOp::RetainedUploadMotion: case CmdOp::SetPassthroughBounds:
+		case CmdOp::RetainedUploadMotion:
 		case CmdOp::RetainedEvictTex: case CmdOp::RetainedTrimPools:
 			if (profExec) { QueryPerformanceCounter(&exOp0); ++cRetUp; }
 			ExecuteRetainedOp(hdr->op, pay, buf, isReplay, skipOffscreen, dumping, liveViewOverride, cmdOff);
@@ -995,8 +979,7 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 	if (m_hudCapturing) EndHudCaptureAndComposite(m_hudCaptureIdx, activeMainRtv, mtInfo.hudSpans[m_hudCaptureIdx].isTailOfFrame);
 	if (!keepReplay) EndGpuProfFrame();
 	if (!isReplay) {
-		if (passDrawCnt) Diag().passthroughDraws.fetch_add(passDrawCnt, std::memory_order_relaxed);
-		if (fanExpCnt)   Diag().fanExpand.fetch_add(fanExpCnt, std::memory_order_relaxed);
+		if (fanExpCnt) Diag().fanExpand.fetch_add(fanExpCnt, std::memory_order_relaxed);
 	} else {
 		++m_replayClSeqCount;
 		if (!anyRepHudCapture && ((m_repDiagCounter++ & 127u) == 0u)) {

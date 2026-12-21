@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "math_sse2.h"
 
+#include "../core/gta_addrs.h"
 #include "../core/log.h"
 #include "../core/math_consts.h"
 #include "../core/patch.h"
@@ -26,10 +27,10 @@ struct CMatrixGta {
 	DWORD ownsAttach;
 };
 
-constexpr uintptr_t kSlerpAddr       = 0x59C300u;
-constexpr uintptr_t kHAnimIDGetIndex = 0x7C51A0u;
-constexpr uintptr_t kTransformPoint  = 0x54ECE0u;
-constexpr uintptr_t kTransformPoints = 0x54ED20u;
+constexpr uintptr_t kSlerpAddr       = gta::kQuatSlerp;
+constexpr uintptr_t kHAnimIDGetIndex = gta::kHAnimIDGetIndex;
+constexpr uintptr_t kTransformPoint  = gta::kTransformPoint;
+constexpr uintptr_t kTransformPoints = gta::kTransformPoints;
 
 uintptr_t g_slerpOrig          = 0;
 
@@ -381,18 +382,18 @@ void InstallMatAnimSse2()
 	static constexpr uint8_t kExTps[] = { 0x51, 0x8B, 0x54, 0x24, 0x10, 0xD9, 0x42, 0x0C, 0x56, 0xD9, 0xFF };
 
 	const PatchDesc patches[] = {
-		{ 0x59AFA0u,        kExRXO,  sizeof(kExRXO),  reinterpret_cast<const void *>(&HkSetRotateXOnly) },
-		{ 0x59AFE0u,        kExRYO,  sizeof(kExRYO),  reinterpret_cast<const void *>(&HkSetRotateYOnly) },
-		{ 0x59B020u,        kExRZO,  sizeof(kExRZO),  reinterpret_cast<const void *>(&HkSetRotateZOnly) },
-		{ 0x59B060u,        kExRXO,  sizeof(kExRXO),  reinterpret_cast<const void *>(&HkSetRotateX) },
-		{ 0x59B0A0u,        kExRYO,  sizeof(kExRYO),  reinterpret_cast<const void *>(&HkSetRotateY) },
-		{ 0x59B0E0u,        kExRZO,  sizeof(kExRZO),  reinterpret_cast<const void *>(&HkSetRotateZ) },
-		{ 0x59BE30u,        kExMul,  sizeof(kExMul),  reinterpret_cast<const void *>(&HkMatrixMul) },
-		{ 0x59C890u,        kExMV,   sizeof(kExMV),   reinterpret_cast<const void *>(&HkMulMatrixVec) },
-		{ 0x59B920u,        kExInv,  sizeof(kExInv),  reinterpret_cast<const void *>(&HkMatrixInvert) },
-		{ 0x59C730u,        kExCr,   sizeof(kExCr),   reinterpret_cast<const void *>(&HkCrossProduct) },
-		{ kTransformPoint,  kExTp,   sizeof(kExTp),   reinterpret_cast<const void *>(&HkTransformPoint) },
-		{ kTransformPoints, kExTps,  sizeof(kExTps),  reinterpret_cast<const void *>(&HkTransformPoints) },
+		{ gta::kMatrixSetRotateXOnly, kExRXO,  sizeof(kExRXO),  reinterpret_cast<const void *>(&HkSetRotateXOnly) },
+		{ gta::kMatrixSetRotateYOnly, kExRYO,  sizeof(kExRYO),  reinterpret_cast<const void *>(&HkSetRotateYOnly) },
+		{ gta::kMatrixSetRotateZOnly, kExRZO,  sizeof(kExRZO),  reinterpret_cast<const void *>(&HkSetRotateZOnly) },
+		{ gta::kMatrixSetRotateX,     kExRXO,  sizeof(kExRXO),  reinterpret_cast<const void *>(&HkSetRotateX) },
+		{ gta::kMatrixSetRotateY,     kExRYO,  sizeof(kExRYO),  reinterpret_cast<const void *>(&HkSetRotateY) },
+		{ gta::kMatrixSetRotateZ,     kExRZO,  sizeof(kExRZO),  reinterpret_cast<const void *>(&HkSetRotateZ) },
+		{ gta::kMatrixMul,            kExMul,  sizeof(kExMul),  reinterpret_cast<const void *>(&HkMatrixMul) },
+		{ gta::kMatrixMulVec,         kExMV,   sizeof(kExMV),   reinterpret_cast<const void *>(&HkMulMatrixVec) },
+		{ gta::kMatrixInvert,         kExInv,  sizeof(kExInv),  reinterpret_cast<const void *>(&HkMatrixInvert) },
+		{ gta::kCrossProduct,         kExCr,   sizeof(kExCr),   reinterpret_cast<const void *>(&HkCrossProduct) },
+		{ kTransformPoint,            kExTp,   sizeof(kExTp),   reinterpret_cast<const void *>(&HkTransformPoint) },
+		{ kTransformPoints,           kExTps,  sizeof(kExTps),  reinterpret_cast<const void *>(&HkTransformPoints) },
 	};
 
 	int matDone = 0;
@@ -436,18 +437,18 @@ void InstallMatAnimSse2()
 		if (PatchBytes(kAnimNodeUpdateAddr, nullptr, jmp, 5)) ++animDone;
 	}
 	static constexpr uint8_t kKfMatEx[] = { 0x83, 0xEC, 0x28, 0x8B, 0x4C, 0x24, 0x30, 0xD9, 0x41, 0x08 };
-	if (SafeMatch(0x007C5B80u, kKfMatEx, sizeof(kKfMatEx))) {
+	if (SafeMatch(gta::kHAnimStdKeyFrameToMatrix, kKfMatEx, sizeof(kKfMatEx))) {
 		uint8_t jmp[5] = { 0xE9u, 0, 0, 0, 0 };
-		const int32_t rel = Rel32(reinterpret_cast<const void *>(0x007C5B80u), reinterpret_cast<const void *>(&HkHAnimStdKeyFrameToMatrix));
+		const int32_t rel = Rel32(reinterpret_cast<const void *>(gta::kHAnimStdKeyFrameToMatrix), reinterpret_cast<const void *>(&HkHAnimStdKeyFrameToMatrix));
 		memcpy(jmp + 1, &rel, 4);
-		if (PatchBytes(0x007C5B80u, nullptr, jmp, 5)) ++animDone;
+		if (PatchBytes(gta::kHAnimStdKeyFrameToMatrix, nullptr, jmp, 5)) ++animDone;
 	}
 	static constexpr uint8_t kUpdRwEx[] = { 0x8B, 0x11, 0x8B, 0x44, 0x24, 0x04, 0x89, 0x10, 0x8B, 0x51, 0x04 };
-	if (SafeMatch(0x0059AD70u, kUpdRwEx, sizeof(kUpdRwEx))) {
+	if (SafeMatch(gta::kMatrixUpdateRw, kUpdRwEx, sizeof(kUpdRwEx))) {
 		uint8_t jmp[5] = { 0xE9u, 0, 0, 0, 0 };
-		const int32_t rel = Rel32(reinterpret_cast<const void *>(0x0059AD70u), reinterpret_cast<const void *>(&HkUpdateRwMatrix));
+		const int32_t rel = Rel32(reinterpret_cast<const void *>(gta::kMatrixUpdateRw), reinterpret_cast<const void *>(&HkUpdateRwMatrix));
 		memcpy(jmp + 1, &rel, 4);
-		if (PatchBytes(0x0059AD70u, nullptr, jmp, 5)) ++matDone;
+		if (PatchBytes(gta::kMatrixUpdateRw, nullptr, jmp, 5)) ++matDone;
 	}
 
 	LogInfo("MathSse2 [Mat/Anim]: CMatrix+Trig=%d/13 Anim=%d/4", matDone, animDone);

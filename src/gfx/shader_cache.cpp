@@ -77,68 +77,69 @@ CacheKey HashShaderKey(const char *src, size_t len, const char *entry, const cha
 	return { h1, h2 };
 }
 
-void BuildCachePath()
+void EnsureLoadedUnlocked()
 {
-	if (g_cachePath[0] != L'\0') return;
+	static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
+	BOOL pending = FALSE;
+	if (!InitOnceBeginInitialize(&s_once, 0, &pending, nullptr) || !pending)
+		return;
+	wchar_t path[MAX_PATH]{};
 	wchar_t base[MAX_PATH]{};
 	const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH - 64);
 	if (n > 0 && n < MAX_PATH - 64) {
 		wchar_t dir[MAX_PATH]{};
 		swprintf_s(dir, _countof(dir), L"%s\\ModernCore", base);
 		CreateDirectoryW(dir, nullptr);
-		swprintf_s(g_cachePath, _countof(g_cachePath), L"%s\\dxbc_cache_v1.bin", dir);
+		swprintf_s(path, _countof(path), L"%s\\dxbc_cache_v1.bin", dir);
 	}
-}
-
-void EnsureLoadedLocked()
-{
-	if (g_loaded) return;
-	g_loaded = true;
-	BuildCachePath();
-	if (g_cachePath[0] == L'\0') return;
-
-	HANDLE hf = CreateFileW(g_cachePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-	                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-	if (hf == INVALID_HANDLE_VALUE) return;
-
-	LARGE_INTEGER fsz{};
-	if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < static_cast<LONGLONG>(sizeof(FileHeader)) ||
-	    fsz.QuadPart > 32LL * 1024LL * 1024LL) {
-		CloseHandle(hf);
-		return;
-	}
-
-	std::vector<uint8_t> raw(static_cast<size_t>(fsz.QuadPart));
-	DWORD got = 0;
-	const bool okRead = ReadFile(hf, raw.data(), static_cast<DWORD>(raw.size()), &got, nullptr) &&
-	                    got == static_cast<DWORD>(raw.size());
-	CloseHandle(hf);
-	if (!okRead) return;
-
-	FileHeader hdr{};
-	memcpy(&hdr, raw.data(), sizeof(hdr));
-	if (hdr.magic != kCacheMagic || hdr.version != kCacheVersion || hdr.entryCount > kMaxEntries)
-		return;
-
-	size_t off = sizeof(FileHeader);
+	std::unordered_map<CacheKey, std::vector<uint8_t>, CacheKeyHash> localMap;
+	size_t localBytes = 0;
 	uint32_t loaded = 0;
-	for (uint32_t i = 0; i < hdr.entryCount; ++i) {
-		if (off + sizeof(EntryHeader) > raw.size()) break;
-		EntryHeader eh{};
-		memcpy(&eh, raw.data() + off, sizeof(eh));
-		off += sizeof(EntryHeader);
-		if (eh.byteSize == 0 || eh.byteSize > kMaxBlobBytes || off + eh.byteSize > raw.size()) break;
-		if (SimpleCrc32(raw.data() + off, eh.byteSize) != eh.checksum) {
-			off += eh.byteSize;
-			continue;
+	if (path[0] != L'\0') {
+		HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+		                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+		if (hf != INVALID_HANDLE_VALUE) {
+			LARGE_INTEGER fsz{};
+			if (GetFileSizeEx(hf, &fsz) && fsz.QuadPart >= static_cast<LONGLONG>(sizeof(FileHeader)) &&
+			    fsz.QuadPart <= 32LL * 1024LL * 1024LL) {
+				std::vector<uint8_t> raw(static_cast<size_t>(fsz.QuadPart));
+				DWORD got = 0;
+				const bool okRead = ReadFile(hf, raw.data(), static_cast<DWORD>(raw.size()), &got, nullptr) &&
+				                    got == static_cast<DWORD>(raw.size());
+				CloseHandle(hf);
+				hf = INVALID_HANDLE_VALUE;
+				if (okRead) {
+					FileHeader hdr{};
+					memcpy(&hdr, raw.data(), sizeof(hdr));
+					if (hdr.magic == kCacheMagic && hdr.version == kCacheVersion && hdr.entryCount <= kMaxEntries) {
+						size_t off = sizeof(FileHeader);
+						for (uint32_t i = 0; i < hdr.entryCount; ++i) {
+							if (off + sizeof(EntryHeader) > raw.size()) break;
+							EntryHeader eh{};
+							memcpy(&eh, raw.data() + off, sizeof(eh));
+							off += sizeof(EntryHeader);
+							if (eh.byteSize == 0 || eh.byteSize > kMaxBlobBytes || off + eh.byteSize > raw.size()) break;
+							if (SimpleCrc32(raw.data() + off, eh.byteSize) != eh.checksum) { off += eh.byteSize; continue; }
+							if (localBytes + sizeof(EntryHeader) + eh.byteSize > kMaxTotalBytes) break;
+							std::vector<uint8_t> blob(raw.data() + off, raw.data() + off + eh.byteSize);
+							auto res = localMap.emplace(CacheKey{ eh.hashLo, eh.hashHi }, std::move(blob));
+							if (res.second) localBytes += sizeof(EntryHeader) + eh.byteSize;
+							off += eh.byteSize;
+							++loaded;
+						}
+					}
+				}
+			}
+			if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
 		}
-		if (g_totalBytes + sizeof(EntryHeader) + eh.byteSize > kMaxTotalBytes) break;
-		std::vector<uint8_t> blob(raw.data() + off, raw.data() + off + eh.byteSize);
-		auto res = g_map.emplace(CacheKey{ eh.hashLo, eh.hashHi }, std::move(blob));
-		if (res.second) g_totalBytes += sizeof(EntryHeader) + eh.byteSize;
-		off += eh.byteSize;
-		++loaded;
 	}
+	AcquireSRWLockExclusive(&g_lock);
+	memcpy(g_cachePath, path, sizeof(g_cachePath));
+	g_map = std::move(localMap);
+	g_totalBytes = localBytes;
+	g_loaded = true;
+	ReleaseSRWLockExclusive(&g_lock);
+	InitOnceComplete(&s_once, 0, nullptr);
 	if (loaded > 0)
 		LogInfo("ShaderCache: loaded %u cached DXBC shaders from disk", loaded);
 }
@@ -148,14 +149,14 @@ void EnsureLoadedLocked()
 bool ShaderCacheLookup(const char *src, size_t len, const char *entry, const char *profile,
                        std::vector<uint8_t> &outDxbc)
 {
+	EnsureLoadedUnlocked();
 	const CacheKey key = HashShaderKey(src, len, entry, profile);
-	AcquireSRWLockExclusive(&g_lock);
-	EnsureLoadedLocked();
+	AcquireSRWLockShared(&g_lock);
 	auto it = g_map.find(key);
 	const bool found = (it != g_map.end() && !it->second.empty());
 	if (found)
 		outDxbc = it->second;
-	ReleaseSRWLockExclusive(&g_lock);
+	ReleaseSRWLockShared(&g_lock);
 	return found;
 }
 
@@ -163,9 +164,9 @@ void ShaderCacheStore(const char *src, size_t len, const char *entry, const char
                       const std::vector<uint8_t> &dxbc)
 {
 	if (dxbc.empty() || dxbc.size() > kMaxBlobBytes) return;
+	EnsureLoadedUnlocked();
 	const CacheKey key = HashShaderKey(src, len, entry, profile);
 	AcquireSRWLockExclusive(&g_lock);
-	EnsureLoadedLocked();
 	auto it = g_map.find(key);
 	if (it != g_map.end()) {
 		if (it->second != dxbc) {
@@ -183,12 +184,12 @@ void ShaderCacheStore(const char *src, size_t len, const char *entry, const char
 
 void ShaderCacheFlush()
 {
+	EnsureLoadedUnlocked();
 	std::vector<uint8_t> out;
 	wchar_t targetPath[MAX_PATH]{};
 	uint32_t count = 0;
 
 	AcquireSRWLockExclusive(&g_lock);
-	EnsureLoadedLocked();
 	if (!g_dirty || g_cachePath[0] == L'\0' || g_map.empty()) {
 		ReleaseSRWLockExclusive(&g_lock);
 		return;

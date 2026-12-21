@@ -14,7 +14,6 @@ bool PatchBytes(uintptr_t, const void *, const void *, size_t) { return false; }
 bool PatchTrampoline(uintptr_t, size_t, const uint8_t *, void *, void **) { return false; }
 bool IsGta10US() { return false; }
 DegradeLevel SentinelLevel() { return DegradeLevel::kL3CoupledRetained; }
-bool retained::IsBuildingDnRetainedActive() { return true; }
 JobSystem &JobSystem::Instance() { static JobSystem jobs; return jobs; }
 void JobSystem::Shutdown() {}
 void JobSystem::ParallelFor(uint32_t n, uint32_t, RangeFn fn, void *ctx) { fn(0, n, ctx); }
@@ -109,5 +108,17 @@ int main()
 	Check(locks == prev + 1 && locks == unlocks && live[4].r == 16, "custom pipeline must keep native lock protocol");
 	retained::FinishRigidCapture(atom, true);
 	Check(!geom.lockedSinceLastInst, "no native instance needs a pending update");
+	// #169: Day/night vertex color blending must preserve dayCols.a (matching Retained GPU shaders).
+	for (int i = 0; i < 5; ++i) {
+		day[i]   = {110, 124, 150, static_cast<uint8_t>(40 + i * 35)};
+		night[i] = {16, 20, 30, 255};
+		live[i]  = day[i];
+	}
+	update(0.5f);
+	for (int i = 0; i < 5; ++i)
+		Check(live[i].a == day[i].a, "twilight blend overwrote dayCols alpha");
+	update(1.0f);
+	for (int i = 0; i < 5; ++i)
+		Check(live[i].a == day[i].a && live[i].r == night[i].r, "full night overwrote dayCols alpha");
 	return failures ? 1 : 0;
 }

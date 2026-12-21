@@ -3,6 +3,8 @@
 #include "config.h"
 #include "gta_addrs.h"
 #include "log.h"
+#include "site_chain_policy.h"
+#include "site_owner.h"
 
 #include <atomic>
 #include <ctype.h>
@@ -14,6 +16,23 @@ namespace mc {
 namespace {
 
 constexpr DWORD kMsVcSetThreadName = 0x406D1388u;
+
+// One line per target, however many times an install path runs (Reset, re-init, retries).
+SRWLOCK         g_siteNoteLock = SRWLOCK_INIT;
+SiteNoteTable   g_siteNotes;
+
+bool ClaimSiteNote(uintptr_t site)
+{
+	AcquireSRWLockExclusive(&g_siteNoteLock);
+	const bool claimed = g_siteNotes.Claim(site);
+	ReleaseSRWLockExclusive(&g_siteNoteLock);
+	return claimed;
+}
+
+void NameAddr(uintptr_t addr, char *out, size_t cap)
+{
+	AppendModForAddr(out, cap, addr);
+}
 
 using RaiseExceptionFn = void(WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *);
 RaiseExceptionFn g_origRaiseException = nullptr;
@@ -283,6 +302,14 @@ bool PatchInlineJump5(void *targetFn, void *hook, void **origTrampoline)
 		int32_t oldRel = 0;
 		memcpy(&oldRel, target - 4, 4);
 		void *oldTarget = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(target) + static_cast<intptr_t>(oldRel));
+		if (oldTarget == hook) return true;
+		if (!IsExecutableCodeAddr(reinterpret_cast<uintptr_t>(oldTarget))) return false;
+		if (ClaimSiteNote(reinterpret_cast<uintptr_t>(target))) {
+			char owner[160]{};
+			NameAddr(reinterpret_cast<uintptr_t>(oldTarget), owner, sizeof(owner));
+			LogInfo("Patch: 0x%08X already hotpatched by %s, chained below it",
+			        static_cast<unsigned>(reinterpret_cast<uintptr_t>(target)), owner);
+		}
 		if (origTrampoline)
 			*origTrampoline = oldTarget;
 		const int32_t newRel = static_cast<int32_t>(
@@ -299,6 +326,14 @@ bool PatchInlineJump5(void *targetFn, void *hook, void **origTrampoline)
 		int32_t oldRel = 0;
 		memcpy(&oldRel, target + 1, 4);
 		void *oldTarget = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(target + 5) + static_cast<intptr_t>(oldRel));
+		if (oldTarget == hook) return true;
+		if (!IsExecutableCodeAddr(reinterpret_cast<uintptr_t>(oldTarget))) return false;
+		if (ClaimSiteNote(reinterpret_cast<uintptr_t>(target))) {
+			char owner[160]{};
+			NameAddr(reinterpret_cast<uintptr_t>(oldTarget), owner, sizeof(owner));
+			LogInfo("Patch: 0x%08X already detoured by %s, chained below it",
+			        static_cast<unsigned>(reinterpret_cast<uintptr_t>(target)), owner);
+		}
 		if (origTrampoline)
 			*origTrampoline = oldTarget;
 		const int32_t rel = Rel32(reinterpret_cast<uintptr_t>(target), reinterpret_cast<uintptr_t>(hook));
@@ -314,6 +349,9 @@ bool PatchInlineJump5(void *targetFn, void *hook, void **origTrampoline)
 		void **slot = nullptr;
 		memcpy(&slot, target + 2, 4);
 		if (!slot || !IsReadableRange(slot, sizeof(void *)) || !*slot)
+			return false;
+		if (*slot == hook) return true;
+		if (!IsExecutableCodeAddr(reinterpret_cast<uintptr_t>(*slot)))
 			return false;
 		if (origTrampoline)
 			*origTrampoline = *slot;
@@ -348,6 +386,13 @@ bool PatchBottomInlineJump(void *targetFn, void *hook, void **origTrampoline)
 	if (target[0] == 0xEB && target[1] == 0xF9 && IsReadableRange(target - 5, 5) && target[-5] == 0xE9) {
 		target += 2;
 	} else if (target[0] == 0xE9 || target[0] == 0xEB) {
+		if (ClaimSiteNote(reinterpret_cast<uintptr_t>(target))) {
+			const SiteProbe probe = ProbeSite(target, 5);
+			char owner[160]{};
+			NameAddr(probe.target ? probe.target : reinterpret_cast<uintptr_t>(target), owner, sizeof(owner));
+			LogWarn("Patch: 0x%08X left untouched - %s (%s)",
+			        static_cast<unsigned>(reinterpret_cast<uintptr_t>(target)), SiteShapeNote(probe.shape), owner);
+		}
 		return false;
 	}
 
@@ -409,80 +454,139 @@ bool PatchTrampoline(uintptr_t addr, size_t copyLen, const uint8_t *expect, void
 
 	// If another mod already placed a detour at addr (E9 rel32, EB F9 hotpatch, push+ret, or jmp [mem32]),
 	// chain cleanly onto its target so both mods coexist.
+	const uintptr_t hookAddr = reinterpret_cast<uintptr_t>(hook);
 	if (target[0] == 0xE9) {
+		uint8_t cur5[5]{};
+		memcpy(cur5, target, 5);
 		int32_t oldRel = 0;
-		memcpy(&oldRel, target + 1, 4);
-		if (origTrampoline)
-			*origTrampoline = reinterpret_cast<void *>(addr + 5u + static_cast<intptr_t>(oldRel));
-		uint8_t jmp[5] = { 0xE9 };
-		const int32_t rel = Rel32(addr, reinterpret_cast<uintptr_t>(hook));
-		memcpy(jmp + 1, &rel, 4);
-		return PatchBytes(addr, nullptr, jmp, 5);
+		memcpy(&oldRel, cur5 + 1, 4);
+		const uintptr_t oldTgt = addr + 5u + static_cast<uintptr_t>(static_cast<intptr_t>(oldRel));
+		if (oldTgt == hookAddr) return true;
+		if (mc::CanChainOntoInlineJump(addr, oldTgt, IsExecutableCodeAddr(oldTgt))) {
+			if (ClaimSiteNote(addr)) {
+				char owner[160]{};
+				NameAddr(oldTgt, owner, sizeof(owner));
+				LogInfo("PatchTrampoline: 0x%08X chaining below %s", static_cast<unsigned>(addr), owner);
+			}
+			if (origTrampoline)
+				*origTrampoline = reinterpret_cast<void *>(oldTgt);
+			uint8_t jmp[5] = { 0xE9 };
+			const int32_t rel = Rel32(addr, hookAddr);
+			memcpy(jmp + 1, &rel, 4);
+			if (!PatchBytes(addr, cur5, jmp, 5)) {
+				if (origTrampoline) *origTrampoline = nullptr;
+				return false;
+			}
+			return true;
+		}
+		if (ClaimSiteNote(addr)) {
+			char owner[160]{};
+			NameAddr(oldTgt, owner, sizeof(owner));
+			LogWarn("PatchTrampoline: 0x%08X starts with E9 but target %s is not executable - not chaining",
+			        static_cast<unsigned>(addr), owner);
+		}
+		return false;
 	}
 	if (target[0] == 0xEB && target[1] == 0xF9 && IsReadableRange(target - 5, 5) && target[-5] == 0xE9) {
+		uint8_t cur5[5]{};
+		memcpy(cur5, target - 5, 5);
 		int32_t oldRel = 0;
-		memcpy(&oldRel, target - 4, 4);
-		const uintptr_t oldTgt = addr + static_cast<intptr_t>(oldRel);
+		memcpy(&oldRel, cur5 + 1, 4);
+		const uintptr_t oldTgt = addr + static_cast<uintptr_t>(static_cast<intptr_t>(oldRel));
+		if (oldTgt == hookAddr) return true;
 		if (IsExecutableCodeAddr(oldTgt)) {
 			if (origTrampoline) *origTrampoline = reinterpret_cast<void *>(oldTgt);
 			uint8_t jmp[5] = { 0xE9 };
-			const int32_t rel = Rel32(addr - 5u, reinterpret_cast<uintptr_t>(hook));
+			const int32_t rel = Rel32(addr - 5u, hookAddr);
 			memcpy(jmp + 1, &rel, 4);
-			return PatchBytes(addr - 5u, nullptr, jmp, 5);
+			if (!PatchBytes(addr - 5u, cur5, jmp, 5)) {
+				if (origTrampoline) *origTrampoline = nullptr;
+				return false;
+			}
+			return true;
 		}
 	}
 	if (copyLen >= 6 && target[0] == 0x68 && target[5] == 0xC3) {
+		uint8_t cur6[6]{};
+		memcpy(cur6, target, 6);
 		uintptr_t oldTgt = 0;
-		memcpy(&oldTgt, target + 1, 4);
+		memcpy(&oldTgt, cur6 + 1, 4);
+		if (oldTgt == hookAddr) return true;
 		if (IsExecutableCodeAddr(oldTgt)) {
 			if (origTrampoline) *origTrampoline = reinterpret_cast<void *>(oldTgt);
 			uint8_t jmp[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
-			const int32_t rel = Rel32(addr, reinterpret_cast<uintptr_t>(hook));
+			const int32_t rel = Rel32(addr, hookAddr);
 			memcpy(jmp + 1, &rel, 4);
-			return PatchBytes(addr, nullptr, jmp, 6);
+			if (!PatchBytes(addr, cur6, jmp, 6)) {
+				if (origTrampoline) *origTrampoline = nullptr;
+				return false;
+			}
+			return true;
 		}
 	}
 	if (copyLen >= 6 && target[0] == 0xFF && target[1] == 0x25) {
+		uint8_t cur6[6]{};
+		memcpy(cur6, target, 6);
 		uintptr_t slotAddr = 0, oldTgt = 0;
-		memcpy(&slotAddr, target + 2, 4);
+		memcpy(&slotAddr, cur6 + 2, 4);
 		if (IsReadableRange(reinterpret_cast<const void *>(slotAddr), 4) &&
-		    SafeReadBytes(reinterpret_cast<const void *>(slotAddr), &oldTgt, 4) &&
-		    IsExecutableCodeAddr(oldTgt)) {
-			if (origTrampoline) *origTrampoline = reinterpret_cast<void *>(oldTgt);
-			uint8_t jmp[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
-			const int32_t rel = Rel32(addr, reinterpret_cast<uintptr_t>(hook));
-			memcpy(jmp + 1, &rel, 4);
-			return PatchBytes(addr, nullptr, jmp, 6);
+		    SafeReadBytes(reinterpret_cast<const void *>(slotAddr), &oldTgt, 4)) {
+			if (oldTgt == hookAddr) return true;
+			if (IsExecutableCodeAddr(oldTgt)) {
+				if (origTrampoline) *origTrampoline = reinterpret_cast<void *>(oldTgt);
+				uint8_t jmp[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
+				const int32_t rel = Rel32(addr, hookAddr);
+				memcpy(jmp + 1, &rel, 4);
+				if (!PatchBytes(addr, cur6, jmp, 6)) {
+					if (origTrampoline) *origTrampoline = nullptr;
+					return false;
+				}
+				return true;
+			}
 		}
 	}
 
-	if (expect && memcmp(target, expect, copyLen) != 0)
+	uint8_t curPrologue[16]{};
+	memcpy(curPrologue, target, copyLen);
+	if (expect && memcmp(curPrologue, expect, copyLen) != 0) {
+		// Another module owns these bytes in a form we do not recognise, so this hook stays off.
+		if (ClaimSiteNote(addr)) {
+			const SiteProbe probe = ProbeSite(curPrologue, copyLen, addr);
+			char owner[160]{};
+			NameAddr(probe.target ? probe.target : addr, owner, sizeof(owner));
+			LogWarn("PatchTrampoline: 0x%08X refused - prologue is %02X %02X %02X %02X %02X, expected %02X %02X %02X %02X %02X (%s)",
+			        static_cast<unsigned>(addr), curPrologue[0], curPrologue[1], curPrologue[2], curPrologue[3], curPrologue[4],
+			        expect[0], expect[1], expect[2], expect[3], expect[4], owner);
+		}
 		return false;
+	}
 
-	constexpr size_t kTrampBytes = 32;
-	auto *tramp = reinterpret_cast<uint8_t *>(
-		VirtualAlloc(nullptr, kTrampBytes, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-	if (!tramp)
-		return false;
-	uint8_t code[kTrampBytes];
-	memset(code, 0x90, sizeof(code));
-	for (size_t i = 0; i < copyLen; ++i)
-		code[i] = target[i];
-	code[copyLen] = 0xE9;
-	const int32_t backRel = Rel32(reinterpret_cast<uintptr_t>(tramp + copyLen), addr + copyLen);
-	memcpy(code + copyLen + 1, &backRel, 4);
-	memcpy(tramp, code, sizeof(code));
-	FlushInstructionCache(GetCurrentProcess(), tramp, sizeof(code));
-	if (origTrampoline)
+	uint8_t *tramp = nullptr;
+	if (origTrampoline) {
+		constexpr size_t kTrampBytes = 32;
+		tramp = reinterpret_cast<uint8_t *>(
+			VirtualAlloc(nullptr, kTrampBytes, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+		if (!tramp)
+			return false;
+		uint8_t code[kTrampBytes];
+		memset(code, 0x90, sizeof(code));
+		for (size_t i = 0; i < copyLen; ++i)
+			code[i] = curPrologue[i];
+		code[copyLen] = 0xE9;
+		const int32_t backRel = Rel32(reinterpret_cast<uintptr_t>(tramp + copyLen), addr + copyLen);
+		memcpy(code + copyLen + 1, &backRel, 4);
+		memcpy(tramp, code, sizeof(code));
+		FlushInstructionCache(GetCurrentProcess(), tramp, sizeof(code));
 		*origTrampoline = tramp;
+	}
 
 	uint8_t patch[16];
 	memset(patch, 0x90, copyLen);
 	patch[0] = 0xE9;
 	const int32_t rel = Rel32(addr, reinterpret_cast<uintptr_t>(hook));
 	memcpy(patch + 1, &rel, 4);
-	if (!PatchBytes(addr, expect, patch, copyLen)) {
-		VirtualFree(tramp, 0, MEM_RELEASE);
+	if (!PatchBytes(addr, expect ? expect : curPrologue, patch, copyLen)) {
+		if (tramp) VirtualFree(tramp, 0, MEM_RELEASE);
 		if (origTrampoline) *origTrampoline = nullptr;
 		return false;
 	}
@@ -769,6 +873,81 @@ void InvalidateRwVertexCache(bool includeFvf, uintptr_t boundDecl, uint32_t boun
 	auto &lastDecl = *reinterpret_cast<uint32_t *>(gta::kRwD3D9LastVertexDecl);
 	auto &lastFvf = *reinterpret_cast<uint32_t *>(gta::kRwD3D9LastFvf);
 	UpdateRwVertexCacheValues(lastDecl, lastFvf, includeFvf, boundDecl, boundFvf);
+}
+
+bool HasRadmirBadActivatePatch()
+{
+	if (!IsGta10US()) return false;
+	static const uint8_t kRadmirBadJmp[5] = { 0xE9, 0x1D, 0x00, 0x00, 0x00 };
+	uint8_t curBytes[5] = {};
+	return SafeReadBytes(reinterpret_cast<const void *>(gta::kRadmirActivatePatchSite), curBytes, 5) &&
+	       memcmp(curBytes, kRadmirBadJmp, 5) == 0;
+}
+
+GtaPoolLayout ProbePedPoolLayout()
+{
+	static bool s_done = false;
+	static GtaPoolLayout s_cached{};
+	if (s_done) return s_cached;
+	s_done = true;
+	if (!IsGta10US()) return s_cached;
+	auto readU32 = [](uintptr_t addr, uint32_t &out) -> bool {
+		return IsReadableRange(reinterpret_cast<const void *>(addr), 4) &&
+		       SafeReadBytes(reinterpret_cast<const void *>(addr), &out, 4);
+	};
+	auto matchB = [](uintptr_t addr, const uint8_t *pat, size_t n) -> bool {
+		uint8_t buf[8]{};
+		return n <= sizeof(buf) && SafeReadBytes(reinterpret_cast<const void *>(addr), buf, n) &&
+		       memcmp(buf, pat, n) == 0;
+	};
+	static constexpr uint8_t kMovEdi[2]  = { 0x8B, 0x3D };
+	static constexpr uint8_t kImulEbx[2] = { 0x69, 0xDB };
+	static constexpr uint8_t kSubEbx[2]  = { 0x81, 0xEB };
+	uint32_t pPool = 0, pStr1 = 0, pStr2 = 0;
+	if (matchB(gta::kRefProbePedPoolLoad, kMovEdi, 2) &&
+	    matchB(gta::kRefProbePedStrideImul, kImulEbx, 2) &&
+	    matchB(gta::kRefProbePedStrideSub, kSubEbx, 2) &&
+	    readU32(gta::kRefProbePedPoolLoad + 2u, pPool) &&
+	    readU32(gta::kRefProbePedStrideImul + 2u, pStr1) &&
+	    readU32(gta::kRefProbePedStrideSub + 2u, pStr2) &&
+	    pStr1 == pStr2 && pStr1 >= 0x200u && pStr1 <= 0x4000u &&
+	    IsReadableRange(reinterpret_cast<const void *>(pPool), 4)) {
+		s_cached = { pPool, static_cast<int32_t>(pStr1), true };
+	}
+	return s_cached;
+}
+
+GtaPoolLayout ProbeObjectPoolLayout()
+{
+	static bool s_done = false;
+	static GtaPoolLayout s_cached{};
+	if (s_done) return s_cached;
+	s_done = true;
+	if (!IsGta10US()) return s_cached;
+	auto readU32 = [](uintptr_t addr, uint32_t &out) -> bool {
+		return IsReadableRange(reinterpret_cast<const void *>(addr), 4) &&
+		       SafeReadBytes(reinterpret_cast<const void *>(addr), &out, 4);
+	};
+	auto matchB = [](uintptr_t addr, const uint8_t *pat, size_t n) -> bool {
+		uint8_t buf[8]{};
+		return n <= sizeof(buf) && SafeReadBytes(reinterpret_cast<const void *>(addr), buf, n) &&
+		       memcmp(buf, pat, n) == 0;
+	};
+	static constexpr uint8_t kMovEbx[2]  = { 0x8B, 0x1D };
+	static constexpr uint8_t kImulEdi[2] = { 0x69, 0xFF };
+	static constexpr uint8_t kSubEdi[2]  = { 0x81, 0xEF };
+	uint32_t oPool = 0, oStr1 = 0, oStr2 = 0;
+	if (matchB(gta::kRefProbeObjPoolLoad, kMovEbx, 2) &&
+	    matchB(gta::kRefProbeObjStrideImul, kImulEdi, 2) &&
+	    matchB(gta::kRefProbeObjStrideSub, kSubEdi, 2) &&
+	    readU32(gta::kRefProbeObjPoolLoad + 2u, oPool) &&
+	    readU32(gta::kRefProbeObjStrideImul + 2u, oStr1) &&
+	    readU32(gta::kRefProbeObjStrideSub + 2u, oStr2) &&
+	    oStr1 == oStr2 && oStr1 >= 0x100u && oStr1 <= 0x4000u &&
+	    IsReadableRange(reinterpret_cast<const void *>(oPool), 4)) {
+		s_cached = { oPool, static_cast<int32_t>(oStr1), true };
+	}
+	return s_cached;
 }
 
 } // namespace mc

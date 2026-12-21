@@ -12,6 +12,7 @@
 #include "issue_reporter.h"
 #include "log.h"
 #include "samp_detect.h"
+#include "util_inline.h"
 #include "telemetry.h"
 
 #include <windows.h>
@@ -654,8 +655,11 @@ DWORD WINAPI FinalizeSessionWorkerProc(LPVOID param)
 		else _snprintf_s(autoTmp, sizeof(autoTmp), _TRUNCATE, "%s\\ModernCore_autodebug.tmp", PluginDir());
 		outPath = autoTmp;
 	}
-	HANDLE hf = CreateFileA(outPath, snap.silent ? GENERIC_WRITE : FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-	                        nullptr, snap.silent ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	HANDLE hf = (!snap.silent && LogPathW() && LogPathW()[0] != L'\0')
+		? CreateFileW(LogPathW(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)
+		: CreateFileA(outPath, snap.silent ? GENERIC_WRITE : FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		              nullptr, snap.silent ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (hf != INVALID_HANDLE_VALUE) {
 		DWORD wr = 0;
 		if (!snap.silent) { SetFilePointer(hf, 0, nullptr, FILE_END); WriteFile(hf, "\r\n", 2u, &wr, nullptr); }
@@ -682,7 +686,12 @@ DWORD WINAPI FinalizeSessionWorkerProc(LPVOID param)
 		            snap.targetSec, avgFps, avgSimHz, avgPresentMs,
 		            static_cast<unsigned long long>(snap.cfDropCount), static_cast<unsigned long long>(snap.wsdCount));
 	}
+#ifdef MC_OFFLINE
+	if (!snap.silent)
+		SendSampChatInfo("{FF6EC7}<ModernCore> {FFFFFF}Debug session saved to ModernCore.log (offline)");
+#else
 	IssueReportSubmitWithDumpAsync(desc, outPath, snap.silent);
+#endif
 	delete fa;
 	g_finalizing.store(false, std::memory_order_release);
 	return 0;
@@ -710,10 +719,13 @@ void FinalizeAndUploadSession()
 	fa->sw = g_swapMeta;
 	fa->nowMs = GetTickCount64();
 	ReleaseSRWLockExclusive(&g_lock);
-	if (g_finalizing.exchange(true, std::memory_order_acq_rel)) { delete fa; return; }
-	HANDLE th = CreateThread(nullptr, 0, &FinalizeSessionWorkerProc, fa, 0, nullptr);
-	if (th) { SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(th); }
-	else    { FinalizeSessionWorkerProc(fa); }
+	if (g_finalizing.exchange(true, std::memory_order_acq_rel)) {
+		TakeReportFrameDump(fa->snap.dumpTicket, nullptr, 0);
+		delete fa;
+		return;
+	}
+	if (!SpawnPinnedThread(&FinalizeSessionWorkerProc, fa, 0, THREAD_PRIORITY_BELOW_NORMAL))
+		FinalizeSessionWorkerProc(fa);
 }
 
 } // namespace
@@ -814,11 +826,11 @@ void DebugSessionStart(uint32_t seconds, const char *noteAnsi, bool silent, bool
 	if (!silent) {
 		char msg[224]{};
 #ifdef MC_OFFLINE
-		_snprintf_s(msg, sizeof(msg), _TRUNCATE, g_cfg.english
+		_snprintf_s(msg, sizeof(msg), _TRUNCATE, (g_cfg.language != 0u)
 			? "-> ModernCore: recording for %us to ModernCore.log (offline)"
 			: "-> ModernCore: запись на %u сек в ModernCore.log (офлайн)", seconds);
 #else
-		_snprintf_s(msg, sizeof(msg), _TRUNCATE, g_cfg.english
+		_snprintf_s(msg, sizeof(msg), _TRUNCATE, (g_cfg.language != 0u)
 			? "{FF6EC7}<ModernCore %.8s> {FFFFFF}Debug started for {A8FFB0}%us {CCCCCC}(frame trace -> auto-upload)"
 			: "{FF6EC7}<ModernCore %.8s> {FFFFFF}Дебаг на {A8FFB0}%u сек {CCCCCC}(данные кадров -> авто-отправка на сервер)", MC_BUILD_COMMIT, seconds);
 #endif

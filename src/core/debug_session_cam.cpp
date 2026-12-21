@@ -428,16 +428,9 @@ void DebugSessionRecordCamSim(const DebugCamSimSample &s)
 	ReleaseSRWLockExclusive(&g_camLock);
 }
 
-static std::atomic<bool> g_camRndDiagEnabled{ true };
-
-void DebugSessionSetCamRenderDiagEnabled(bool en)
-{
-	g_camRndDiagEnabled.store(en, std::memory_order_relaxed);
-}
-
 void DebugSessionRecordCamRender(const DebugCamRenderSample &r)
 {
-	if (!IsDebugSessionActive() || !g_camRndDiagEnabled.load(std::memory_order_relaxed))
+	if (!IsDebugSessionActive())
 		return;
 	AcquireSRWLockExclusive(&g_camLock);
 	auto &c = g_cs;

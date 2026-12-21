@@ -135,6 +135,7 @@ void TestLiveHiddenHwndStyleRepairSmoke()
 	HWND hwnd = CreateWindowExA(WS_EX_APPWINDOW, "STATIC", "mc_fse_style_test",
 	                            WS_POPUP | WS_MINIMIZEBOX | WS_CLIPSIBLINGS, 0, 0, 320, 240,
 	                            nullptr, nullptr, nullptr, nullptr);
+	Check(hwnd != nullptr, "Live Win32 HWND creation for style repair smoke test must succeed");
 	if (!hwnd) return;
 	SetWindowLongA(hwnd, GWL_STYLE, static_cast<LONG>(WS_CLIPSIBLINGS));
 	const uint32_t curSt = static_cast<uint32_t>(GetWindowLongA(hwnd, GWL_STYLE));

@@ -70,18 +70,20 @@ function Gate-Loc {
 }
 
 function Gate-Build {
-    Step-Banner "[GATE 2] FULL RELEASE BUILD (build.bat, MSVC x86 /W4 /WX)"
+    Step-Banner "[GATE 2] FULL RELEASE & OFFLINE BUILD (build.bat, MSVC x86 /W4 /WX)"
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $rc = Run-InVs32 "call build.bat || exit /b 1"
+    $rc = Run-InVs32 "call build.bat || exit /b 1`r`ncall build.bat offline || exit /b 1"
     $sw.Stop()
     if ($rc -ne 0) {
         Write-Host "  [FAIL] build.bat exited with code $rc" -ForegroundColor Red
         exit $rc
     }
     $asi = Join-Path $RepoRoot "build\ModernCore(tg @softik_inquisitor).asi"
+    $asiOff = Join-Path $RepoRoot "build\offline\ModernCore(tg @softik_inquisitor).asi"
     $sha = (Get-FileHash $asi -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 16)
     $kb  = [Math]::Round((Get-Item $asi).Length / 1024.0, 1)
-    Write-Host ("  [PASS] Build green in {0:N1}s | {1} KB | sha256={2}..." -f $sw.Elapsed.TotalSeconds, $kb, $sha) -ForegroundColor Green
+    $kbOff = [Math]::Round((Get-Item $asiOff).Length / 1024.0, 1)
+    Write-Host ("  [PASS] Release + Offline green in {0:N1}s | {1} KB (offline {2} KB) | sha256={3}..." -f $sw.Elapsed.TotalSeconds, $kb, $kbOff, $sha) -ForegroundColor Green
 }
 
 function Get-Vs32Env {
@@ -150,6 +152,7 @@ function Gate-Tests {
         $preFlag = if (Test-Path -LiteralPath (Join-Path $RepoRoot "build\precompiled_shaders.h")) { "/DMC_HAS_PRECOMPILED_SHADERS /Ibuild" } else { "" }
         $libBat = @"
 if not exist build\obj_test mkdir build\obj_test
+if exist build\obj_test\*.obj del /q build\obj_test\*.obj
 cl /nologo /MP /c /O2 /Gw /arch:SSE2 /MT /GR- /EHs-c- /W4 /WX /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX $preFlag /FI"$idHdr" /Isrc /Fo"build\obj_test\\" @"build\compile_sources.rsp" >nul || exit /b 1
 lib /nologo /out:"build\obj\moderncore_test.lib" "build\obj_test\*.obj" || exit /b 1
 "@
@@ -308,6 +311,32 @@ lib /nologo /out:"build\obj\moderncore_test.lib" "build\obj_test\*.obj" || exit 
     }
     Write-Host ("  [PASS] All {0} test suites PASSED in {1:N1}s (compile {2:N1}s, link {3:N1}s, run {4:N1}s)" -f `
         $tests.Count, $sw.Elapsed.TotalSeconds, $swCompile.Elapsed.TotalSeconds, $swLink.Elapsed.TotalSeconds, $swRun.Elapsed.TotalSeconds) -ForegroundColor Green
+
+    # Phase 4: Run Python tool unit test suites (tools/ and tools/visual_audit/).
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $pyCmd) { $pyCmd = Get-Command py -ErrorAction SilentlyContinue }
+    if (-not $pyCmd) {
+        Write-Host "  [FAIL] Python interpreter not found for tools/ unit tests." -ForegroundColor Red
+        exit 1
+    }
+    $swPy = [Diagnostics.Stopwatch]::StartNew()
+    Push-Location $RepoRoot
+    try {
+        foreach ($pyDir in @("tools", "tools/visual_audit")) {
+            Write-Host "  [PYTHON] unittest discover -s $pyDir ..." -ForegroundColor Gray
+            $pyArgs = if ($pyCmd.Name -eq "py.exe") { @("-3", "-m", "unittest", "discover", "-s", $pyDir, "-p", "test_*.py") }
+                      else { @("-m", "unittest", "discover", "-s", $pyDir, "-p", "test_*.py") }
+            & $pyCmd.Source @pyArgs
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "  [FAIL] Python unit tests in $pyDir failed (exit=$LASTEXITCODE)" -ForegroundColor Red
+                exit $LASTEXITCODE
+            }
+        }
+    } finally {
+        Pop-Location
+    }
+    $swPy.Stop()
+    Write-Host ("  [PASS] Python tool unit tests (tools/ + tools/visual_audit/) PASSED in {0:N1}s" -f $swPy.Elapsed.TotalSeconds) -ForegroundColor Green
 }
 
 function Parse-BenchMetrics([string]$Text) {
@@ -468,6 +497,9 @@ if ($MyInvocation.InvocationName -eq ".") { return }
 switch ($Mode.ToLowerInvariant()) {
     "fast" {
         Gate-Loc; Gate-Build; Gate-Tests
+    }
+    "tests" {
+        Gate-Tests
     }
     "bench" {
         Gate-Bench $false

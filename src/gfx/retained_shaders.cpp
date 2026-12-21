@@ -590,7 +590,7 @@ float4 PsRetainedIm3DOpaque(Im3DVsOut inp) : SV_TARGET
 {
 	float4 col = (inp.flags & 1u) ? (g_texSingle.Sample(g_smpLinear, inp.uv) * inp.color) : inp.color;
 	if (inp.flags & 16u) col.rgb = (inp.flags & 512u) ? (col.rgb * ResolveRetainedFog(inp.fog, inp.pos.w)) : lerp(fogColor.rgb, col.rgb, ResolveRetainedFog(inp.fog, inp.pos.w));
-	col.rgb = saturate(col.rgb) * motionParams.yzw;
+	col.rgb = saturate(col.rgb) * ((inp.flags & 1024u) ? float3(1.0f, 1.0f, 1.0f) : motionParams.yzw);
 	return col;
 }
 )HLSL";

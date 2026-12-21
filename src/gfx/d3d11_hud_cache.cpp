@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "d3d11_cmd_stream.h"
+#include "d3d_util.h"
 #include "../core/debug_diag.h"
 #include "../core/log.h"
 
@@ -21,13 +22,7 @@ bool IsOrthoProjHud(const D3DMATRIX &p)
 	return fabsf(p._34) < 0.5f && fabsf(p._44) > 0.5f;
 }
 
-void ColorToFloat4Hud(D3DCOLOR c, float out[4])
-{
-	out[0] = ((c >> 16) & 0xFFu) / 255.0f;
-	out[1] = ((c >>  8) & 0xFFu) / 255.0f;
-	out[2] = ((c >>  0) & 0xFFu) / 255.0f;
-	out[3] = ((c >> 24) & 0xFFu) / 255.0f;
-}
+inline void ColorToFloat4Hud(D3DCOLOR c, float out[4]) { ColorToFloat4(c, out); }
 
 bool UpdateCBHud(ID3D11DeviceContext *ctx, ID3D11Buffer *cb, const void *src, size_t bytes)
 {
@@ -675,7 +670,7 @@ bool D3D11Executor::TryPromoteSimDrawPrim(const FrameCmdBuffer &buf, uint32_t cm
 				return true;
 			}
 			FlushSimDynPrimBatch(passDrawCnt);
-			BindPipelineForDraw(false, cmdOff);
+			BindPipelineForDraw(false, cmdOff, c.primType, c.primCount);
 			if (dumping) DumpDrawState("DrawPrimBat", c.primType, c.primCount, static_cast<int32_t>(c.startVertex), 0u, false);
 			m_simBatchCpu.clear();
 			appendPrimVerts(primSrc);
@@ -707,9 +702,12 @@ void D3D11Executor::UploadIndexedFanIndices(const uint8_t *iSrc, uint32_t tris, 
 		using IdxT = decltype(tag);
 		const auto *s = reinterpret_cast<const IdxT *>(iSrc);
 		IdxT stackTri[512 * 3];
-		std::vector<IdxT> heapTri;
 		IdxT *dst = stackTri;
-		if (tris > 512u) { heapTri.resize(tris * 3u); dst = heapTri.data(); }
+		if (tris > 512u) {
+			const size_t needWords = (static_cast<size_t>(tris) * 3u * sizeof(IdxT) + 3u) / 4u;
+			if (m_fanIdxScratch.size() < needWords) m_fanIdxScratch.resize(needWords);
+			dst = reinterpret_cast<IdxT *>(m_fanIdxScratch.data());
+		}
 		for (uint32_t t = 0; t < tris; ++t) {
 			dst[t * 3 + 0] = s[0]; dst[t * 3 + 1] = s[t + 1]; dst[t * 3 + 2] = s[t + 2];
 		}

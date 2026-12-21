@@ -43,6 +43,7 @@ namespace mc {
 
 Config g_cfg{};
 const char *PluginDir() { return ""; }
+const wchar_t *PluginDirW() { return L""; }
 void LogInfo(const char *, ...) {}
 void LogWarn(const char *fmt, ...)
 {
@@ -148,15 +149,19 @@ bool InitRetainedTestShaders(ID3D11Device *dev, mc::gfx::RetainedShaders &rsh)
 	                        ExtractHlsl(f, "kRetainedHlslPart1B") + "\n" +
 	                        ExtractHlsl(f, "kRetainedHlslPart2");
 	if (all.size() < 1000u) return false;
-	std::vector<uint8_t> vsDxbc, vsSkinDxbc, psDxbc, psMsDxbc;
+	std::vector<uint8_t> vsDxbc, vsMergedOpDxbc, vsSkinDxbc, psDxbc, psMsDxbc, psMergedOpDxbc;
 	if (!mc::gfx::CompileHlsl(all.data(), all.size(), "VsRetainedRigid", "vs_5_0", vsDxbc)) return false;
+	if (!mc::gfx::CompileHlsl(all.data(), all.size(), "VsRetainedMergedOpaque", "vs_5_0", vsMergedOpDxbc)) return false;
 	if (!mc::gfx::CompileHlsl(all.data(), all.size(), "VsRetainedSkinned", "vs_5_0", vsSkinDxbc)) return false;
 	if (!mc::gfx::CompileHlsl(all.data(), all.size(), "PsRetainedSingle", "ps_5_0", psDxbc)) return false;
 	if (!mc::gfx::CompileHlsl(all.data(), all.size(), "PsRetainedSingleMsaa", "ps_5_0", psMsDxbc)) return false;
+	if (!mc::gfx::CompileHlsl(all.data(), all.size(), "PsRetainedArrayMergedOpaque", "ps_5_0", psMergedOpDxbc)) return false;
 	if (FAILED(dev->CreateVertexShader(vsDxbc.data(), vsDxbc.size(), nullptr, &rsh.vsRigid))) return false;
+	if (FAILED(dev->CreateVertexShader(vsMergedOpDxbc.data(), vsMergedOpDxbc.size(), nullptr, &rsh.vsMergedOpaque))) return false;
 	if (FAILED(dev->CreateVertexShader(vsSkinDxbc.data(), vsSkinDxbc.size(), nullptr, &rsh.vsSkinned))) return false;
 	if (FAILED(dev->CreatePixelShader(psDxbc.data(), psDxbc.size(), nullptr, &rsh.psSingle))) return false;
 	if (FAILED(dev->CreatePixelShader(psMsDxbc.data(), psMsDxbc.size(), nullptr, &rsh.psSingleMsaa))) return false;
+	if (FAILED(dev->CreatePixelShader(psMergedOpDxbc.data(), psMergedOpDxbc.size(), nullptr, &rsh.psArrayMergedOpaque))) return false;
 	const D3D11_INPUT_ELEMENT_DESC il[] = {
 		{ "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,  0, D3D11_INPUT_PER_VERTEX_DATA,   0 },
 		{ "NORMAL",   0, DXGI_FORMAT_R32_UINT,        0, 12, D3D11_INPUT_PER_VERTEX_DATA,   0 },
@@ -175,7 +180,11 @@ bool InitRetainedTestShaders(ID3D11Device *dev, mc::gfx::RetainedShaders &rsh)
 		{ "BLENDINDICES", 0, DXGI_FORMAT_R32_UINT,        0, 36, D3D11_INPUT_PER_VERTEX_DATA,   0 },
 		{ "TEXCOORD",     2, DXGI_FORMAT_R32_UINT,        1,  0, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
 	};
+	const D3D11_INPUT_ELEMENT_DESC ilMerged[] = {
+		{ "TEXCOORD", 0, DXGI_FORMAT_R32G32_UINT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+	};
 	return SUCCEEDED(dev->CreateInputLayout(il, 6, vsDxbc.data(), vsDxbc.size(), &rsh.ilRigid)) &&
+	       SUCCEEDED(dev->CreateInputLayout(ilMerged, 1, vsMergedOpDxbc.data(), vsMergedOpDxbc.size(), &rsh.ilMerged)) &&
 	       SUCCEEDED(dev->CreateInputLayout(ilSk, 8, vsSkinDxbc.data(), vsSkinDxbc.size(), &rsh.ilSkinned));
 }
 
@@ -1283,6 +1292,182 @@ void TestSuiteH_AmbientOcclusion(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 	if (depth) depth->Release();
 }
 
+// Suite I: Real WARP pixel-readback proof that BOTH VsRetainedMergedOpaque and VsRetainedRigid
+// preserve vCol.a * mCol.a in lit + prelit mode (replacing brittle HLSL text greps in retained_pass_select.cpp).
+void TestSuiteI_MergedOpaqueVertexAlpha(ID3D11Device *dev, ID3D11DeviceContext *ctx,
+                                        const mc::gfx::RetainedShaders &rsh)
+{
+	constexpr uint32_t W = 16u, H = 16u;
+	D3D11_TEXTURE2D_DESC td{};
+	td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+	td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
+	td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
+	ID3D11Texture2D *rtTex = nullptr;
+	ID3D11RenderTargetView *rtv = nullptr;
+	Check(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &rtTex)), "SuiteI: Create RT");
+	Check(SUCCEEDED(dev->CreateRenderTargetView(rtTex, nullptr, &rtv)), "SuiteI: Create RTV");
+
+	// 1x1 white Texture2DArray (slice 0) for PsRetainedArrayMergedOpaque.
+	const uint32_t whitePx = 0xFFFFFFFFu;
+	D3D11_TEXTURE2D_DESC atd{};
+	atd.Width = 1; atd.Height = 1; atd.MipLevels = 1; atd.ArraySize = 1;
+	atd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; atd.SampleDesc.Count = 1;
+	atd.Usage = D3D11_USAGE_IMMUTABLE; atd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	D3D11_SUBRESOURCE_DATA asd{ &whitePx, 4u, 0u };
+	ID3D11Texture2D *arrTex = nullptr;
+	ID3D11ShaderResourceView *arrSrv = nullptr;
+	dev->CreateTexture2D(&atd, &asd, &arrTex);
+	if (arrTex) {
+		D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+		sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+		sd.Texture2DArray.MipLevels = 1;
+		sd.Texture2DArray.ArraySize = 1;
+		dev->CreateShaderResourceView(arrTex, &sd, &arrSrv);
+	}
+
+	D3D11_SAMPLER_DESC smpd{};
+	smpd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+	smpd.AddressU = smpd.AddressV = smpd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+	ID3D11SamplerState *smp = nullptr;
+	dev->CreateSamplerState(&smpd, &smp);
+
+	// Quad at z=10m with dayCol.a = 128 (0x80) and RGB=(200,100,50).
+	const uint32_t normNegZ = (static_cast<uint32_t>(-511) & 0x3FFu) << 20u;
+	const uint32_t dayCol   = 0x803264C8u; // RGBA = (200, 100, 50, 128)
+	const RigidVert verts[4] = {
+		{ -50.0f,  50.0f, 10.0f, normNegZ, dayCol, dayCol, 0.0f, 0.0f },
+		{  50.0f,  50.0f, 10.0f, normNegZ, dayCol, dayCol, 1.0f, 0.0f },
+		{ -50.0f, -50.0f, 10.0f, normNegZ, dayCol, dayCol, 0.0f, 1.0f },
+		{  50.0f, -50.0f, 10.0f, normNegZ, dayCol, dayCol, 1.0f, 1.0f },
+	};
+	const uint16_t idx[6] = { 0, 1, 2, 2, 1, 3 };
+	const uint32_t mergedRefs[6][2] = { {0,0}, {1,0}, {2,0}, {2,0}, {1,0}, {3,0} };
+	const uint32_t drawId0 = 0u;
+
+	// Raw ByteAddressBuffer for g_megaVbRaw (t4) AND regular VB for VsRetainedRigid.
+	D3D11_BUFFER_DESC rawBd{};
+	rawBd.ByteWidth = sizeof(verts); rawBd.Usage = D3D11_USAGE_IMMUTABLE;
+	rawBd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	rawBd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+	D3D11_SUBRESOURCE_DATA vsd{ verts, 0, 0 };
+	ID3D11Buffer *megaVbRaw = nullptr; dev->CreateBuffer(&rawBd, &vsd, &megaVbRaw);
+	ID3D11ShaderResourceView *megaVbSrv = nullptr;
+	if (megaVbRaw) {
+		D3D11_SHADER_RESOURCE_VIEW_DESC rsd{};
+		rsd.Format = DXGI_FORMAT_R32_TYPELESS;
+		rsd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+		rsd.BufferEx.NumElements = sizeof(verts) / 4u;
+		rsd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+		dev->CreateShaderResourceView(megaVbRaw, &rsd, &megaVbSrv);
+	}
+
+	D3D11_BUFFER_DESC bd{};
+	bd.ByteWidth = sizeof(verts); bd.Usage = D3D11_USAGE_IMMUTABLE; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+	ID3D11Buffer *rigidVb = nullptr; dev->CreateBuffer(&bd, &vsd, &rigidVb);
+	bd.ByteWidth = sizeof(idx); bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+	D3D11_SUBRESOURCE_DATA isd{ idx, 0, 0 };
+	ID3D11Buffer *rigidIb = nullptr; dev->CreateBuffer(&bd, &isd, &rigidIb);
+	bd.ByteWidth = sizeof(drawId0); bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+	D3D11_SUBRESOURCE_DATA idsd{ &drawId0, 0, 0 };
+	ID3D11Buffer *idVb = nullptr; dev->CreateBuffer(&bd, &idsd, &idVb);
+	bd.ByteWidth = sizeof(mergedRefs); bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+	D3D11_SUBRESOURCE_DATA msd{ mergedRefs, 0, 0 };
+	ID3D11Buffer *mergedVb = nullptr; dev->CreateBuffer(&bd, &msd, &mergedVb);
+
+	D3D11_BUFFER_DESC cbd{ sizeof(TestRetFrameCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+	ID3D11Buffer *cbFrame = nullptr; dev->CreateBuffer(&cbd, nullptr, &cbFrame);
+
+	D3D11_BUFFER_DESC sbd{};
+	sbd.ByteWidth = sizeof(TestGpuDrawItem); sbd.Usage = D3D11_USAGE_DEFAULT;
+	sbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	sbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+	sbd.StructureByteStride = sizeof(TestGpuDrawItem);
+	ID3D11Buffer *drawBuf = nullptr; dev->CreateBuffer(&sbd, nullptr, &drawBuf);
+	D3D11_SHADER_RESOURCE_VIEW_DESC dsrvd{};
+	dsrvd.Format = DXGI_FORMAT_UNKNOWN; dsrvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER; dsrvd.Buffer.NumElements = 1u;
+	ID3D11ShaderResourceView *drawSrv = nullptr; dev->CreateShaderResourceView(drawBuf, &dsrvd, &drawSrv);
+
+	D3D11_RASTERIZER_DESC rsD{}; rsD.FillMode = D3D11_FILL_SOLID; rsD.CullMode = D3D11_CULL_NONE;
+	ID3D11RasterizerState *rs = nullptr; dev->CreateRasterizerState(&rsD, &rs);
+
+	TestRetFrameCB fcb{};
+	fcb.mViewProj = MakePerspRevZ(0.5f, 500.0f);
+	fcb.mView._11 = fcb.mView._22 = fcb.mView._33 = fcb.mView._44 = 1.0f;
+	fcb.ambientColor[0] = 0.2f; fcb.ambientColor[1] = 0.2f; fcb.ambientColor[2] = 0.2f; fcb.ambientColor[3] = 1.0f;
+	fcb.motionParams[1] = 1.0f; fcb.motionParams[2] = 1.0f; fcb.motionParams[3] = 1.0f;
+	ctx->UpdateSubresource(cbFrame, 0, nullptr, &fcb, 0, 0);
+
+	auto renderAndReadAlpha = [&](bool mergedOpaque, uint32_t flags, uint32_t matColor) -> uint8_t {
+		TestGpuDrawItem item{};
+		item.worldRow0[0] = 1.0f; item.worldRow1[1] = 1.0f; item.worldRow2[2] = 1.0f;
+		item.texSlice = 0u;
+		item.matColor = matColor;
+		item.flags    = flags;
+		ctx->UpdateSubresource(drawBuf, 0, nullptr, &item, 0, 0);
+
+		const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		const D3D11_VIEWPORT vp{ 0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1 };
+		ctx->ClearState();
+		ctx->ClearRenderTargetView(rtv, clear);
+		ctx->OMSetRenderTargets(1, &rtv, nullptr);
+		ctx->RSSetViewports(1, &vp);
+		ctx->RSSetState(rs);
+		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx->VSSetConstantBuffers(0, 1, &cbFrame);
+		ctx->PSSetConstantBuffers(0, 1, &cbFrame);
+		if (mergedOpaque) {
+			ctx->IASetInputLayout(rsh.ilMerged);
+			UINT str = 8u, off = 0u;
+			ctx->IASetVertexBuffers(0, 1, &mergedVb, &str, &off);
+			ctx->VSSetShader(rsh.vsMergedOpaque, nullptr, 0);
+			ctx->PSSetShader(rsh.psArrayMergedOpaque, nullptr, 0);
+			ctx->VSSetShaderResources(0, 1, &drawSrv);
+			ctx->VSSetShaderResources(4, 1, &megaVbSrv);
+			ctx->PSSetShaderResources(2, 1, &arrSrv);
+			ctx->PSSetSamplers(0, 1, &smp);
+			ctx->Draw(6, 0);
+		} else {
+			ctx->IASetInputLayout(rsh.ilRigid);
+			ID3D11Buffer *vbs[2] = { rigidVb, idVb };
+			UINT strs[2] = { sizeof(RigidVert), sizeof(uint32_t) };
+			UINT offs[2] = { 0u, 0u };
+			ctx->IASetVertexBuffers(0, 2, vbs, strs, offs);
+			ctx->IASetIndexBuffer(rigidIb, DXGI_FORMAT_R16_UINT, 0);
+			ctx->VSSetShader(rsh.vsRigid, nullptr, 0);
+			ctx->PSSetShader(rsh.psSingle, nullptr, 0);
+			ctx->VSSetShaderResources(0, 1, &drawSrv);
+			ctx->DrawIndexedInstanced(6, 1, 0, 0, 0);
+		}
+		std::vector<Rgba8> px;
+		Check(ReadbackTex2D(dev, ctx, rtTex, W, H, px) && !px.empty(), "SuiteI: ReadbackTex2D failed");
+		return px.empty() ? 0u : px[8u * W + 8u].a;
+	};
+
+	// lit + prelit (flags = 4 | 32): vCol.a=128 * mCol.a=192 -> expected ~96
+	const uint8_t mergedLitPrelitA = renderAndReadAlpha(true,  4u | 32u, 0xC0FFFFFFu);
+	const uint8_t rigidLitPrelitA  = renderAndReadAlpha(false, 4u | 32u, 0xC0FFFFFFu);
+	Check(abs(static_cast<int>(mergedLitPrelitA) - 96) <= 2,
+	      "SuiteI: VsRetainedMergedOpaque lit+prelit must preserve vCol.a*mCol.a (~96, got %u)", mergedLitPrelitA);
+	Check(abs(static_cast<int>(rigidLitPrelitA) - 96) <= 2,
+	      "SuiteI: VsRetainedRigid lit+prelit must preserve vCol.a*mCol.a (~96, got %u)", rigidLitPrelitA);
+
+	// lit WITHOUT prelit (flags = 4): vCol defaults to 1.0 -> expected mCol.a = 192
+	const uint8_t mergedLitNoPrelitA = renderAndReadAlpha(true,  4u, 0xC0FFFFFFu);
+	const uint8_t rigidLitNoPrelitA  = renderAndReadAlpha(false, 4u, 0xC0FFFFFFu);
+	Check(abs(static_cast<int>(mergedLitNoPrelitA) - 192) <= 2,
+	      "SuiteI: VsRetainedMergedOpaque lit without prelit must use mCol.a (~192, got %u)", mergedLitNoPrelitA);
+	Check(abs(static_cast<int>(rigidLitNoPrelitA) - 192) <= 2,
+	      "SuiteI: VsRetainedRigid lit without prelit must use mCol.a (~192, got %u)", rigidLitNoPrelitA);
+
+	ctx->ClearState();
+	auto rel = [](auto *&p) { if (p) { p->Release(); p = nullptr; } };
+	rel(rs); rel(drawSrv); rel(drawBuf); rel(cbFrame);
+	rel(mergedVb); rel(idVb); rel(rigidIb); rel(rigidVb);
+	rel(megaVbSrv); rel(megaVbRaw); rel(smp); rel(arrSrv); rel(arrTex);
+	rel(rtv); rel(rtTex);
+}
+
 } // namespace
 
 int main()
@@ -1308,8 +1493,12 @@ int main()
 		TestSuiteF_PerspectiveTableWFog(dev, ctx, ffpSh);
 		TestSuiteG_SkinnedPointLights(dev, ctx, retSh);
 		TestSuiteH_AmbientOcclusion(dev, ctx);
+		TestSuiteI_MergedOpaqueVertexAlpha(dev, ctx, retSh);
 	}
 
+	if (retSh.ilMerged) retSh.ilMerged->Release();
+	if (retSh.psArrayMergedOpaque) retSh.psArrayMergedOpaque->Release();
+	if (retSh.vsMergedOpaque) retSh.vsMergedOpaque->Release();
 	if (retSh.ilSkinned) retSh.ilSkinned->Release();
 	if (retSh.vsSkinned) retSh.vsSkinned->Release();
 	if (retSh.ilRigid) retSh.ilRigid->Release();

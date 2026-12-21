@@ -36,7 +36,6 @@
 #include "core/debug_session.h"
 #include "core/debug_session_cam_deep.h"
 #include "core/log.h"
-#include "core/render_debug.h"
 #include "gfx/d3d11_cmd_stream.h"
 #include "gfx/d3d11_shaders.h"
 #include "gfx/shader_cache.h"
@@ -50,6 +49,7 @@ namespace mc {
 Config g_cfg{};
 std::atomic<bool> g_debugSessionActive{ false };
 const char *PluginDir() { return ""; }
+const wchar_t *PluginDirW() { return L""; }
 void LogInfo(const char *, ...) {}
 void LogWarn(const char *fmt, ...)
 {
@@ -65,8 +65,6 @@ void LogError(const char *fmt, ...)
 }
 DiagCounters &Diag() { static DiagCounters d{}; return d; }
 
-bool IsRenderDebugRecording() { return false; }
-bool UiIsDebugHud() { return false; }
 bool ShouldLogAnomaly(std::atomic<uint32_t> &, uint32_t) { return false; }
 bool DebugDumpBeginRenderExec(uint32_t, bool) { return false; }
 void DebugDumpLine(const char *, ...) {}
@@ -87,7 +85,8 @@ Camera1000Hz &Camera1000Hz::Instance() { static Camera1000Hz s; return s; }
 
 namespace retained {
 bool HasLocalLivePose() { return false; }
-void BeginRtLocalLivePoseFrame(int64_t) {}
+bool HasLocalLivePoseForFrame(uint32_t) { return false; }
+void BeginRtLocalLivePoseFrame(int64_t, uint32_t) {}
 bool ReadLocalAttachLiveDeltas(uint32_t, LiveAttachBatch &, int64_t) { return false; }
 bool ReadLocalVehicleLiveDelta(uint32_t, uint32_t[kMaxLocalMotionSlots], uint32_t &, LiveRigidDelta &, int64_t) { return false; }
 } // namespace retained
@@ -124,7 +123,7 @@ void RetainedGpuRenderer::UploadMeshIndices(uint32_t, const uint32_t *, uint32_t
 void RetainedGpuRenderer::UploadSkinnedVerts(uint32_t, const CanonicalSkinnedVertex *, uint32_t) {}
 void RetainedGpuRenderer::UploadSkinnedIndices(uint32_t, const uint32_t *, uint32_t) {}
 void RetainedGpuRenderer::EvictTexture(uint64_t) {}
-void RetainedGpuRenderer::TrimPools() {}
+void RetainedGpuRenderer::TrimPools(bool) {}
 void RetainedGpuRenderer::BeginFrame(uint32_t frameSeq, bool isReplay, float subTickAlpha, bool hasLiveView)
 {
 	m_curFrameSeq = frameSeq;
@@ -197,18 +196,14 @@ static void *AllocateFrameStorage(size_t bytes)
 #include "../src/gfx/d3d11_cmd_buffer.cpp"
 #undef realloc
 #undef malloc
-#define ColorToFloat4 ColorToFloat4Stream
 #include "../src/gfx/d3d11_cmd_stream.cpp"
-#undef ColorToFloat4
 #include "../src/gfx/d3d11_exec_init.cpp"
 #include "../src/gfx/d3d11_exec_bind.cpp"
 #include "../src/gfx/d3d11_exec_retained.cpp"
 #include "../src/gfx/d3d11_hud_cache.cpp"
 #define kMaxFanTris kMaxFanTrisSnap
-#define MapTopology MapTopologySnap
 #include "../src/gfx/d3d11_buf_snapshot.cpp"
 #undef kMaxFanTris
-#undef MapTopology
 #include "../src/gfx/d3d11_replay_cl.cpp"
 
 namespace {
@@ -244,8 +239,6 @@ SimRunResult SimulateSubtick(uint32_t simHz, uint32_t effPedHz, int64_t origIdle
 	const int64_t simInterval    = (std::max)(minSafeTicks, kQpcFreq / static_cast<int64_t>(effPedHz));
 	const int64_t gridInterval   = (std::min)(simInterval, renderInterval);
 	const int     maxSubticks    = (std::min)(64, (std::max)(2, static_cast<int>(effPedHz / simHz) + 2));
-	const int64_t spinGuard      = (kQpcFreq * 600LL) / 1000000LL;
-	const int64_t minSleep       = (kQpcFreq * 1000LL) / 1000000LL;
 	const int64_t endQpc         = kQpcFreq; // 1.0s
 
 	int64_t nowQpc = 0, nextSimQpc = 0, nextRenderQpc = 0, lastTimerQpc = 0;
@@ -260,7 +253,8 @@ SimRunResult SimulateSubtick(uint32_t simHz, uint32_t effPedHz, int64_t origIdle
 			gridInterval, renderInterval, emaSubDurQpc, renderHeadroom, simTicksSinceR, maxSubticks);
 		if (step.waitTargetQpc > nowQpc) {
 			const int64_t rem = step.waitTargetQpc - nowQpc;
-			if (rem > minSleep) kernelSleepQpc += (rem - spinGuard);
+			const auto plan = mc::sim::ComputePacerWaitPlan(rem, kQpcFreq, true);
+			if (plan.shouldSleep) kernelSleepQpc += (rem - plan.spinGuardQpc);
 			nowQpc = step.waitTargetQpc;
 		}
 		if (step.dueForRender) {

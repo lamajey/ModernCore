@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "d3d11_cmd_stream.h"
+#include "d3d_util.h"
 #include "d3d9_halfpx.h"
 #include "../core/config.h"
 #include "../input/camera_1000hz.h"
@@ -27,14 +28,6 @@ bool IsIdentityMat(const D3DMATRIX &m)
 	       fabsf(m._41) < 1e-4f && fabsf(m._42) < 1e-4f && fabsf(m._43) < 1e-4f &&
 	       fabsf(m._12) < 1e-4f && fabsf(m._13) < 1e-4f && fabsf(m._21) < 1e-4f &&
 	       fabsf(m._23) < 1e-4f && fabsf(m._31) < 1e-4f && fabsf(m._32) < 1e-4f;
-}
-
-void ColorToFloat4(D3DCOLOR c, float out[4])
-{
-	out[0] = ((c >> 16) & 0xFFu) / 255.0f;
-	out[1] = ((c >>  8) & 0xFFu) / 255.0f;
-	out[2] = ((c >>  0) & 0xFFu) / 255.0f;
-	out[3] = ((c >> 24) & 0xFFu) / 255.0f;
 }
 
 void UpdateCB(ID3D11DeviceContext *ctx, ID3D11Buffer *cb, const void *src, size_t bytes, uint32_t *mapCnt = nullptr)
@@ -268,8 +261,8 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 		}
 		if (!prepSkip && il != m_boundIl) { m_ctx->IASetInputLayout(il); m_boundIl = il; }
 		if (c.vs != m_boundVs) {
-			if (!prepSkip) m_ctx->VSSetShader(c.vs, nullptr, 0);
-			m_boundVs = c.vs; m_boundFfpVsCbs = false; m_dirtyFlags |= 0x0020u;
+			if (!prepSkip) { m_ctx->VSSetShader(c.vs, nullptr, 0); m_boundVs = c.vs; }
+			m_boundFfpVsCbs = false; m_dirtyFlags |= 0x0020u;
 		}
 		uint32_t ub4Mask = m_cachedIlUb4Mask;
 		if (m_dirtyFlags & 0x0020u) {
@@ -295,9 +288,9 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 					m_boundVsFrameCb = nullptr; m_curCustVsRingFirst = firstC; m_curCustVsRingCount = cntC;
 					m_curCustVsUb4Mask = ub4Mask; didAllocNewCb = true;
 				} else if (!prepSkip) {
-					float vsCb[256 * 4]; memcpy(vsCb, m_vsConstF, sizeof(vsCb));
-					for (const auto &ic : c.inlineConsts) if (ic.regIndex < 256u) memcpy(&vsCb[ic.regIndex * 4u], ic.val, 16);
-					UpdateCB(m_ctx, m_cbShaderVs, vsCb, sizeof(vsCb), isReplay ? &m_curRepMapCnt : nullptr);
+					memcpy(m_tmpVsCb, m_vsConstF, sizeof(m_tmpVsCb));
+					for (const auto &ic : c.inlineConsts) if (ic.regIndex < 256u) memcpy(&m_tmpVsCb[ic.regIndex * 4u], ic.val, 16);
+					UpdateCB(m_ctx, m_cbShaderVs, m_tmpVsCb, sizeof(m_tmpVsCb), isReplay ? &m_curRepMapCnt : nullptr);
 					m_ctx->VSSetConstantBuffers(0, 1, &m_cbShaderVs);
 					m_boundVsRingFirst = 0xFFFFFFFFu; m_boundVsRingCount = 0u; m_boundVsFrameCb = nullptr;
 					if (!isReplay && !m_preserveReplayActive) { m_curCustVsRingFirst = 0xFFFFFFFFu; m_curCustVsRingCount = 0u; }
@@ -349,14 +342,13 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 		}
 		const bool vsChanged = (targetVs != m_boundVs);
 		if (vsChanged) {
-			if (!prepSkip) m_ctx->VSSetShader(targetVs, nullptr, 0);
-			m_boundVs       = targetVs;
+			if (!prepSkip) { m_ctx->VSSetShader(targetVs, nullptr, 0); m_boundVs = targetVs; }
 			m_boundVsMetaCb = false;
 			if (!m_boundFfpVsCbs)
 				m_dirtyFlags |= 0x0007u;
 		}
 		if (!m_boundFfpVsCbs) {
-			m_boundFfpVsCbs = true;
+			if (!prepSkip) m_boundFfpVsCbs = true;
 			m_dirtyFlags   |= 0x0002u;
 		}
 		// Only override view with live 1000 Hz camera when rendering 3D perspective directly to main backbuffer
@@ -421,12 +413,37 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 		bool isCamAnchored = false; float skySimCam[3]{}, skyOff[3]{};
 		if (!isRhw && onMainRt && useLiveView && !isPassMotion) {
 			const bool zOffSky = (!m_rs[D3DRS_ZENABLE] && !m_rs[D3DRS_ZWRITEENABLE]);
+			const bool weatherBlend = (!zOffSky && !m_rs[D3DRS_ZWRITEENABLE] && m_rs[D3DRS_ALPHABLENDENABLE] != 0u);
 			const bool nonZeroW = (fabsf(m_world._41) + fabsf(m_world._42) + fabsf(m_world._43)) > 1e-3f;
 			if (zOffSky || nonZeroW) {
 				if (!m_cachedSimCamValid) { mc::input::ExtractViewCamPos(m_view, m_cachedSimCamPos); m_cachedSimCamValid = true; }
 				skySimCam[0] = m_cachedSimCamPos[0]; skySimCam[1] = m_cachedSimCamPos[1]; skySimCam[2] = m_cachedSimCamPos[2];
 				const float dx = m_world._41 - skySimCam[0], dy = m_world._42 - skySimCam[1], dz = m_world._43 - skySimCam[2];
-				if (dx * dx + dy * dy + dz * dz < (zOffSky ? 25.0f : 0.04f)) {
+				const float distSq = dx * dx + dy * dy + dz * dz;
+				bool weatherAnchored = false;
+				if (weatherBlend && nonZeroW && distSq < 144.0f) {
+					// 2-frame synchronous motion check for player/camera-anchored weather overlays (e.g. Arizona snow #168).
+					if (m_hasPrevWeather && m_repFrameGen != m_prevWeatherSeq) {
+						const float cdx = skySimCam[0] - m_prevWeatherCamPos[0];
+						const float cdy = skySimCam[1] - m_prevWeatherCamPos[1];
+						const float cdz = skySimCam[2] - m_prevWeatherCamPos[2];
+						const float cMove2 = cdx * cdx + cdy * cdy + cdz * cdz;
+						if (cMove2 > 1e-4f && cMove2 < 400.0f) {
+							const float ex = (m_world._41 - m_prevWeatherWorld[0]) - cdx;
+							const float ey = (m_world._42 - m_prevWeatherWorld[1]) - cdy;
+							const float ez = (m_world._43 - m_prevWeatherWorld[2]) - cdz;
+							if (ex * ex + ey * ey + ez * ez < 0.25f)
+								weatherAnchored = true;
+						}
+					}
+					if (!isReplay) {
+						m_prevWeatherCamPos[0] = skySimCam[0]; m_prevWeatherCamPos[1] = skySimCam[1]; m_prevWeatherCamPos[2] = skySimCam[2];
+						m_prevWeatherWorld[0]  = m_world._41;  m_prevWeatherWorld[1]  = m_world._42;  m_prevWeatherWorld[2]  = m_world._43;
+						m_prevWeatherSeq       = m_repFrameGen;
+						m_hasPrevWeather       = true;
+					}
+				}
+				if (distSq < (zOffSky ? 25.0f : 0.04f) || weatherAnchored) {
 					isCamAnchored = true; m_dirtyFlags |= 0x0002u;
 					float liveCam[3]{};
 					mc::input::ExtractViewCamPos(*m_replayLiveView, liveCam);
@@ -615,11 +632,13 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 		if (m_curRoDsv && m_curDsSrv) {
 			for (int s = 0; s < bindCount; ++s) if (bindTex[s] == m_curDsSrv) { wantRoDsv = true; break; }
 		}
-		for (int s = 0; s < bindCount; ++s) {
-			if (m_boundTex[s] != bindTex[s]) {
-				if (firstDiff < 0) firstDiff = s;
-				lastDiff = s;
-				m_boundTex[s] = bindTex[s];
+		if (!prepSkip) {
+			for (int s = 0; s < bindCount; ++s) {
+				if (m_boundTex[s] != bindTex[s]) {
+					if (firstDiff < 0) firstDiff = s;
+					lastDiff = s;
+					m_boundTex[s] = bindTex[s];
+				}
 			}
 		}
 		ID3D11ShaderResourceView *vertexTex[kVertexSamplerCount]{};
@@ -665,11 +684,11 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 		const uint32_t effAtFunc = (rawAtFunc >= 1u && rawAtFunc <= 7u) ? rawAtFunc : 0u;
 		ID3D11PixelShader *ps = (effAtFunc != 0u && pc.psAlphaTest) ? pc.psAlphaTest : pc.ps;
 		if (ps != m_boundPs) {
-			if (!prepSkip) m_ctx->PSSetShader(ps, nullptr, 0);
-			m_boundPs = ps;
+			if (!prepSkip) { m_ctx->PSSetShader(ps, nullptr, 0); m_boundPs = ps; }
 		}
 		if (m_boundCustomPsObj != m_ps || m_boundPsIsFfp) {
-			m_boundCustomPsObj = m_ps; m_boundPsIsFfp = false; m_boundFfpPsCb = false; m_dirtyFlags |= 0x0040u;
+			if (!prepSkip) { m_boundCustomPsObj = m_ps; m_boundPsIsFfp = false; }
+			m_boundFfpPsCb = false; m_dirtyFlags |= 0x0040u;
 		}
 		if (m_dirtyFlags & 0x0040u) {
 			if (cbHit && cbHit->psCount > 0u) {
@@ -692,9 +711,9 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 					}
 					m_curCustPsRingFirst = firstC; m_curCustPsRingCount = cntC; didAllocNewCb = true;
 				} else if (!prepSkip) {
-					float psCb[256 * 4]; memcpy(psCb, m_psConstF, sizeof(psCb));
-					for (const auto &ic : pc.inlineConsts) if (ic.regIndex < 256u) memcpy(&psCb[ic.regIndex * 4u], ic.val, 16);
-					UpdateCB(m_ctx, m_cbShaderPs, psCb, sizeof(psCb), isReplay ? &m_curRepMapCnt : nullptr);
+					memcpy(m_tmpPsCb, m_psConstF, sizeof(m_tmpPsCb));
+					for (const auto &ic : pc.inlineConsts) if (ic.regIndex < 256u) memcpy(&m_tmpPsCb[ic.regIndex * 4u], ic.val, 16);
+					UpdateCB(m_ctx, m_cbShaderPs, m_tmpPsCb, sizeof(m_tmpPsCb), isReplay ? &m_curRepMapCnt : nullptr);
 					m_ctx->PSSetConstantBuffers(0, 1, &m_cbShaderPs); m_boundPsRingFirst = 0xFFFFFFFFu; m_boundPsRingCount = 0u;
 					if (!isReplay && !m_preserveReplayActive) { m_curCustPsRingFirst = 0xFFFFFFFFu; m_curCustPsRingCount = 0u; }
 				}
@@ -797,9 +816,9 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 		} else if (useMsaaAt && m_shaders.psFfpATMsaa) {
 			targetPs = m_shaders.psFfpATMsaa;
 		}
-		if (targetPs != m_boundPs) { if (!prepSkip) m_ctx->PSSetShader(targetPs, nullptr, 0); m_boundPs = targetPs; }
+		if (targetPs != m_boundPs) { if (!prepSkip) { m_ctx->PSSetShader(targetPs, nullptr, 0); m_boundPs = targetPs; } }
 		if (targetPs != nullptr) {
-			if (!m_boundPsIsFfp) { m_boundPsIsFfp = true; m_boundCustomPsObj = nullptr; m_boundFfpPsCb = false; m_dirtyFlags |= 0x0008u; }
+			if (!m_boundPsIsFfp) { if (!prepSkip) { m_boundPsIsFfp = true; m_boundCustomPsObj = nullptr; } m_boundFfpPsCb = false; m_dirtyFlags |= 0x0008u; }
 			const bool hudForceOpaque = m_hudCapturing && (!m_rs[D3DRS_ALPHABLENDENABLE] ||
 				(m_rs[D3DRS_SRCBLEND] == D3DBLEND_ONE && m_rs[D3DRS_DESTBLEND] == D3DBLEND_ZERO && m_rs[D3DRS_BLENDOP] == D3DBLENDOP_ADD));
 			if (hudForceOpaque != m_boundPsHudForceOpaque) m_dirtyFlags |= 0x0008u;
@@ -820,7 +839,10 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 				uint32_t texMask = 0, projMask = 0;
 				for (uint32_t s = 0; s < ffpStageCnt; ++s) {
 					const uint32_t cop = m_tss[s][D3DTSS_COLOROP] & 0xFFu;
-					if (m_boundTex[s]) texMask |= (1u << s);
+					const bool hasStageTex = prepSkip
+						? (m_tex[s] != nullptr && (!m_curRtRes || m_texRes[s] != m_curRtRes))
+						: (m_boundTex[s] != nullptr);
+					if (hasStageTex) texMask |= (1u << s);
 					const uint32_t ttf = m_tss[s][D3DTSS_TEXTURETRANSFORMFLAGS];
 					if (ttf & D3DTTFF_PROJECTED)
 						projMask |= ((ttf & 7u) << (s * 4u));
@@ -868,7 +890,7 @@ void D3D11Executor::BindPipelineForDraw(bool isReplay, uint32_t cmdOff, D3DPRIMI
 					m_ctx->PSSetConstantBuffers(0, 1, &m_cbPsFfp); m_boundPsRingFirst = 0xFFFFFFFFu; m_boundPsRingCount = 0u;
 					if (!isReplay && !m_preserveReplayActive) { m_curFfpPsRingFirst = 0xFFFFFFFFu; m_curFfpPsRingCount = 0u; }
 				}
-				m_boundFfpPsCb = true; m_boundPsHudForceOpaque = hudForceOpaque;
+				if (!prepSkip) { m_boundFfpPsCb = true; m_boundPsHudForceOpaque = hudForceOpaque; }
 			}
 			m_dirtyFlags &= ~0x0008u;
 		}

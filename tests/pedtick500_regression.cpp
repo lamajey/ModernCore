@@ -52,8 +52,6 @@ SimRunResult SimulateSubtickLoop(uint32_t simHz, uint32_t pedTickHz, int64_t ori
 	const int64_t simInterval    = (std::max)(minSafeTicks, kQpcFreq / static_cast<int64_t>(pedTickHz));
 	const int64_t gridInterval   = (std::min)(simInterval, renderInterval);
 	const int     maxSubticks    = (std::min)(64, (std::max)(2, static_cast<int>(pedTickHz / simHz) + 2));
-	const int64_t spinGuard      = (kQpcFreq * (fineWake ? 600LL : 1400LL)) / 1000000LL;
-	const int64_t minSleep       = (kQpcFreq * (fineWake ? 1000LL : 2000LL)) / 1000000LL;
 	const int64_t endQpc         = (kQpcFreq * durationUs) / 1000000LL;
 
 	int64_t nowQpc          = 0;
@@ -81,9 +79,10 @@ SimRunResult SimulateSubtickLoop(uint32_t simHz, uint32_t pedTickHz, int64_t ori
 
 		if (step.waitTargetQpc > nowQpc) {
 			const int64_t rem = step.waitTargetQpc - nowQpc;
-			if (rem > minSleep) {
-				kernelSleepQpc += (rem - spinGuard);
-				busySpinQpc    += spinGuard;
+			const auto plan = mc::sim::ComputePacerWaitPlan(rem, kQpcFreq, fineWake);
+			if (plan.shouldSleep) {
+				kernelSleepQpc += (rem - plan.spinGuardQpc);
+				busySpinQpc    += plan.spinGuardQpc;
 			} else {
 				busySpinQpc += rem;
 			}
@@ -240,6 +239,22 @@ void TestPedTick100AndCbugInvariantsPreserved()
 	Check(emaAfterSpike <= 100000LL,
 	      "Single 400ms hitch poisoned subtick EMA to %.2f ms (expected <= 10.0 ms)",
 	      static_cast<double>(emaAfterSpike) / 10000.0);
+
+	// Invariant 4: Production ComputePacerWaitPlan must enforce spinGuard=600/1400 us and minSleep=1000/2000 us.
+	const auto fineNoSleep = mc::sim::ComputePacerWaitPlan(10000LL, kQpcFreq, true);
+	Check(!fineNoSleep.shouldSleep && fineNoSleep.spinGuardQpc == 6000LL && fineNoSleep.minSleepQpc == 10000LL,
+	      "ComputePacerWaitPlan(fineWake=true, 1000us) must not sleep (guard=%lld min=%lld)",
+	      fineNoSleep.spinGuardQpc, fineNoSleep.minSleepQpc);
+	const auto fineSleep = mc::sim::ComputePacerWaitPlan(25000LL, kQpcFreq, true);
+	Check(fineSleep.shouldSleep && fineSleep.sleep100ns == 19000LL,
+	      "ComputePacerWaitPlan(fineWake=true, 2500us) must sleep 1900us (got=%lld)", fineSleep.sleep100ns);
+	const auto coarseNoSleep = mc::sim::ComputePacerWaitPlan(20000LL, kQpcFreq, false);
+	Check(!coarseNoSleep.shouldSleep && coarseNoSleep.spinGuardQpc == 14000LL && coarseNoSleep.minSleepQpc == 20000LL,
+	      "ComputePacerWaitPlan(fineWake=false, 2000us) must not sleep (guard=%lld min=%lld)",
+	      coarseNoSleep.spinGuardQpc, coarseNoSleep.minSleepQpc);
+	const auto coarseSleep = mc::sim::ComputePacerWaitPlan(35000LL, kQpcFreq, false);
+	Check(coarseSleep.shouldSleep && coarseSleep.sleep100ns == 21000LL,
+	      "ComputePacerWaitPlan(fineWake=false, 3500us) must sleep 2100us (got=%lld)", coarseSleep.sleep100ns);
 }
 
 } // namespace

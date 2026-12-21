@@ -17,6 +17,7 @@
 #include "core/telemetry.h"
 #include "gfx/d3d11_device9.h"
 #include "gfx/d3d9_bridge.h"
+#include "gfx/font_atlas.h"
 #include "input/camera_1000hz.h"
 #include "input/raw_input_thread.h"
 #include "retained/leaf_capture.h"
@@ -79,10 +80,16 @@ void PublishSimViewToCamera(const D3DMATRIX &simView, const D3DMATRIX &simProj, 
 			const int64_t simPubQpc = cam.LastSimPublishQpc();
 			const int64_t subPerQpc = cam.LastSubPeriodQpc();
 			if (mc::sim::ConsumeSubtickExit()) {
-				// Atomic Subtick -> origIdle exit handoff (e.g. opening SA-MP chat at 250 km/h):
-				// seed MotionTracker with the exact displayed 100+Hz pose BEFORE PatchHandoffUPrev & SubmitSlot!
-				mc::retained::HandoffLocalLivePoseOnExit(simPubQpc);
-				mc::retained::PedSkinBatcher::Instance().ClearLocalPedExitCarry(g_activeDev);
+				// Atomic Subtick -> origIdle exit handoff (e.g. opening SA-MP chat or exiting PedTick at 250 km/h):
+				// seed MotionTracker AND local ped skinned bones with the exact displayed 100+Hz pose BEFORE
+				// PatchHandoffUPrev & SubmitSlot, and defer live-pose deactivation until CurrentFrameSeq()!
+				mc::retained::LiveRigidDelta exitPedDeltas[mc::retained::kMaxLocalLiveBones]{};
+				uint32_t exitPedBoneCnt = 0u;
+				const bool hasExitPed = mc::retained::EvalLocalPedExitBoneDeltas(
+					simPubQpc, exitPedDeltas, mc::retained::kMaxLocalLiveBones, exitPedBoneCnt);
+				mc::retained::HandoffLocalLivePoseOnExit(simPubQpc, g_activeDev->CurrentFrameSeq());
+				mc::retained::PedSkinBatcher::Instance().HandoffLocalPedExitCarry(
+					g_activeDev, hasExitPed ? exitPedDeltas : nullptr, exitPedBoneCnt);
 				mc::sim::FinishSubtickExit();
 			} else {
 				mc::retained::SyncLocalLivePoseFrameSeq(g_activeDev->CurrentFrameSeq(), simPubQpc, subPerQpc, cam.LastSimSnapped());
@@ -317,12 +324,33 @@ void PublishSimViewToCamera(const D3DMATRIX &simView, const D3DMATRIX &simProj, 
 
 bool IsExternalD3DCursorVisibleBridge()
 {
-	return g_activeDev && g_activeDev->IsD3DCursorVisible();
+	return mc::gfx::IsExternalD3DCursorVisible();
 }
 
 bool IsD3DCursorVisibleBridge()
 {
 	return IsExternalD3DCursorVisibleBridge() || mc::UiIsMenuOpen();
+}
+
+bool ReadGtaCamPosBridge(float outPos[3])
+{
+	if (!mc::SentinelEnv().isGta10US || !outPos) return false;
+	__try {
+		const float *ccP = reinterpret_cast<const float *>(mc::gta::kTheCamera + 0x9A4u);
+		if (!isfinite(ccP[0]) || !isfinite(ccP[1]) || !isfinite(ccP[2])) return false;
+		outPos[0] = ccP[0]; outPos[1] = ccP[1]; outPos[2] = ccP[2];
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
+void FlushRwDirtyStatesBridge()
+{
+	if (!mc::SentinelEnv().isGta10US) return;
+	if ((*reinterpret_cast<const uint32_t *>(mc::gta::kRwD3D9DirtyRsCount) |
+	     *reinterpret_cast<const uint32_t *>(mc::gta::kRwD3D9DirtyTssCount)) == 0u) return;
+	reinterpret_cast<void(__cdecl *)()>(mc::gta::kRwD3D9RenderStateFlush)();
 }
 
 void OnMainDeviceShutdown()
@@ -337,6 +365,11 @@ void OnMainDeviceShutdown()
 	mc::retained::DetachLeafCaptureDevice();
 }
 
+void RecordFontAtlasScreenAnchorBridge(float wx, float wy, float wz, float sx, float sy, float clipW)
+{
+	mc::retained::World2DAnchorCollector::Instance().RecordCalcScreenAnchor(wx, wy, wz, sx, sy, clipW);
+}
+
 void OnMainDeviceReady(mc::gfx::ProxyD3D11Device9 *dev)
 {
 	g_activeDev  = dev;
@@ -349,12 +382,14 @@ void OnMainDeviceReady(mc::gfx::ProxyD3D11Device9 *dev)
 	mc::JobSystem::Instance().InitLazy();
 	mc::ui::InitOverlayController();
 	mc::ui::SetOverlayCursorContext(dev->GameHwnd(), &IsExternalD3DCursorVisibleBridge);
-	dev->SetOverlayCallbacks(&mc::ui::RenderOverlayOnRenderThread, &OnMainDeviceShutdown);
+	dev->SetOverlayCallbacks(&mc::ui::RenderOverlayOnRenderThread, &mc::ui::ShutdownOverlayOnRenderThread);
+	dev->SetHostShutdownCallback(&OnMainDeviceShutdown);
+	dev->SetGtaHostCallbacks(&ReadGtaCamPosBridge, &FlushRwDirtyStatesBridge);
 	mc::gfx::SetWndProcFilter(&mc::ui::HandleOverlayWndProc);
 	mc::sim::InstallRefPoolFix();
 	mc::sim::InstallStaticShadowCache();
 	mc::sim::InstallOcclusionOff();
-	mc::sim::InstallBuildingDnVertColOpt(dev->IsRetainedReady());
+	mc::sim::InstallBuildingDnVertColOpt(dev->IsRetainedReady(), &mc::retained::IsBuildingDnRetainedActive);
 	mc::sim::InstallModelInfoHashOpt();
 	mc::sim::InstallDsoundAplCache();
 	mc::sim::InstallVehEnvMapCoeffCache();
@@ -371,11 +406,13 @@ void OnMainDeviceReady(mc::gfx::ProxyD3D11Device9 *dev)
 	mc::retained::World2DAnchorCollector::Instance().Install();
 	mc::retained::TryActivateWorldTextL5(dev);
 	if (mc::g_cfg.decoupledTick && mc::SentinelLevel() >= mc::DegradeLevel::kL4UniversalUltra) {
-		if (mc::g_cfg.rawInput1000Hz) {
-			mc::input::RawInputThread::Instance().SetD3DCursorChecker(&IsD3DCursorVisibleBridge);
+		// Always publish game HWND & cursor checker so Camera1000Hz and DecoupledLoop menu/CEF boost work even when RawInput1000Hz=0.
+		mc::input::RawInputThread::Instance().SetD3DCursorChecker(&IsD3DCursorVisibleBridge);
+		mc::input::RawInputThread::Instance().SetGameHwnd(dev->GameHwnd());
+		if (mc::g_cfg.rawInput1000Hz)
 			mc::input::RawInputThread::Instance().Start(dev->GameHwnd());
+		if (mc::g_cfg.cameraInterp || mc::g_cfg.rawInput1000Hz)
 			mc::input::Camera1000Hz::Instance().Install();
-		}
 		auto &loop = mc::sim::DecoupledLoop::Instance();
 		if (loop.IsActive() || loop.Install())
 			dev->SetDecoupledCallbacks(&ProvideLiveView1000Hz, &PublishSimViewToCamera, &IsMenuActiveBridge);
@@ -432,10 +469,11 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved)
 		mc::SentinelBootBegin();
 
 		if (mc::SentinelLevel() == mc::DegradeLevel::kL1PassiveSafe) {
-			mc::IssueReportUploadPendingCrashAsync();
-			mc::IssueReportNotifyBootOrDegradeAsync("[AUTO-BOOT-L1]", mc::SentinelBootReason());
+			// Never spawn worker threads from DllMain (OS Loader Lock). Log L1 reason synchronously.
+			mc::LogWarn("Sentinel L1 passive-safe active: %s", mc::SentinelBootReason());
 		} else {
 			mc::InstallSupersededPluginGuard();
+			mc::gfx::SetFontAtlasScreenAnchorCallback(&RecordFontAtlasScreenAnchorBridge);
 			mc::gfx::SetDeviceReadyCallback(&OnMainDeviceReady);
 			mc::gfx::InstallD3D9Bridge();
 		}

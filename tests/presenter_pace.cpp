@@ -1,0 +1,397 @@
+// Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
+#include "gfx/presenter_pace_policy.h"
+
+#include <cstdio>
+
+using namespace mc::gfx;
+
+static int failures;
+static void Check(bool value, const char *message)
+{
+	if (!value) { ++failures; std::printf("FAIL %s\n", message); }
+}
+
+// Present is the only place that decides between drawing, flushing and idling; misclassifying a
+// readback submission as a frame would stall the caller.
+static void TestPresentWork()
+{
+	Check(ClassifyPresentWork(false, false) == PresentWork::Flush, "no colour means flush, not a frame");
+	Check(ClassifyPresentWork(true, false) == PresentWork::Flush, "minimised readback still flushes");
+	Check(ClassifyPresentWork(false, true) == PresentWork::Visible, "visible frame");
+	Check(ClassifyPresentWork(true, true) == PresentWork::Minimized, "minimised frame");
+}
+
+// A frame cap must not rewind: one frame is admitted per period, and a stall resynchronises instead
+// of allowing a burst of catch-up frames.
+static void TestPresentSchedule()
+{
+	PresentSchedule s;
+	const int64_t period = 16667; // 60 Hz in QPC ticks
+	Check(s.TryAdvance(100000, period), "the first frame is admitted");
+	Check(s.nextQpc == 100000 + period, "the next slot is one period later");
+	Check(!s.TryAdvance(100000 + period - 1, period), "a frame inside the period is refused");
+	Check(s.TryAdvance(100000 + period, period), "and admitted at the boundary");
+
+	// A long stall (the process was suspended) must not pay back the missed frames.
+	s.nextQpc = 0;
+	Check(s.TryAdvance(200000, period), "after a reset the first frame is admitted");
+	const int64_t behind = 200000 + 100 * period;
+	Check(s.TryAdvance(behind, period), "a frame far in the future is admitted");
+	Check(s.nextQpc == behind + period, "and resynchronises to now, not to the backlog");
+
+	// cap 0 means "no cap": every call is admitted.
+	PresentSchedule uncapped;
+	Check(uncapped.TryAdvance(500, 0) && uncapped.TryAdvance(500, 0), "period 0 admits every frame");
+
+	Check(s.SetCap(60), "a new cap re-arms the schedule");
+	Check(!s.SetCap(60), "the same cap changes nothing");
+	Check(s.nextQpc == 0, "and the first frame after a cap change is admitted immediately");
+
+	// Camera-lead changes must not rewind the evaluation clock by more than 50 ms.
+	PresentSchedule lead;
+	lead.lastEvalQpc = 1000000;
+	Check(lead.ClampEvalQpc(1000000 - 10, 1000) == 1000000, "a small rewind is held back");
+	Check(lead.ClampEvalQpc(1000000 - 60, 1000) == 1000000 - 60, "a large rewind is allowed");
+	Check(lead.ClampEvalQpc(1000000 + 10, 1000) == 1000000 + 10, "moving forward is untouched");
+}
+
+// Replay starvation (#71973): a CPU-bound Sim with spare GPU headroom must NOT be classified as
+// GPU-bound, or Replay stays starved forever.
+static void TestGpuBoundEntry()
+{
+	const uint32_t simHz = 78u, cap = 0u;
+	bool entered = false;
+
+	// #71973 in numbers: Sim 78 Hz, 6.1 ms GPU, 6.0 ms on the render thread. Both sit under the
+	// 0.88 x 12.8 ms budget, so the frame is CPU-bound and must stay out of the no-replay state.
+	GpuBoundNoReplayState cpuBound;
+	for (int i = 0; i < 40; ++i)
+		cpuBound.Update(simHz, cap, 60.0f, 0u, 2.0f, 4.0f, 6.1f, entered);
+	Check(!entered && !cpuBound.active, "a CPU-bound Sim with GPU headroom never enters no-replay");
+
+	GpuBoundNoReplayState gpuBound;
+	int framesToEnter = 0;
+	for (int i = 1; i <= 40 && !entered; ++i) {
+		gpuBound.Update(simHz, cap, 60.0f, 0u, 3.0f, 9.0f, 11.0f, entered);
+		if (entered) framesToEnter = i;
+	}
+	Check(entered && gpuBound.active, "a GPU-bound Sim without Replay does enter");
+	Check(framesToEnter >= 12, "and only after the twelve-frame streak");
+
+	// The streak breaks on a single frame that carries Replay.
+	GpuBoundNoReplayState flicker;
+	entered = false;
+	for (int i = 0; i < 11; ++i) flicker.Update(simHz, cap, 60.0f, 0u, 3.0f, 9.0f, 11.0f, entered);
+	flicker.Update(simHz, cap, 60.0f, 1u, 3.0f, 9.0f, 11.0f, entered);
+	flicker.Update(simHz, cap, 60.0f, 0u, 3.0f, 9.0f, 11.0f, entered);
+	Check(!entered, "one frame with Replay restarts the streak");
+
+	// Exit needs its own twelve-frame streak of recovery, and a cap at or below Sim Hz disables it.
+	GpuBoundNoReplayState recovering;
+	entered = false;
+	for (int i = 0; i < 20; ++i) recovering.Update(simHz, cap, 60.0f, 0u, 3.0f, 9.0f, 11.0f, entered);
+	Check(recovering.active, "entered before recovery");
+	for (int i = 0; i < 11; ++i) recovering.Update(simHz, cap, 80.0f, 0u, 2.0f, 3.0f, 3.0f, entered);
+	Check(recovering.active, "eleven good frames are not enough to leave");
+	recovering.Update(simHz, cap, 80.0f, 0u, 2.0f, 3.0f, 3.0f, entered);
+	Check(!recovering.active, "the twelfth leaves");
+	Check(!recovering.Update(simHz, simHz, 30.0f, 0u, 9.0f, 9.0f, 9.0f, entered),
+	      "a cap at or below Sim Hz keeps the state off");
+}
+
+// Pace depth decides how many frames may be in flight. The CEF ladder (#57229) is the delicate part:
+// 2-in-flight up to 7.5 ms, straight back to 1-in-flight on a Chromium stall.
+static void TestPaceDepth()
+{
+	uint32_t state = 0, hold = 0, cool = 0;
+	Check(GpuPaceDepthPolicy::Step(0u, 2000.0f, 0.4f, false, false, false, state, hold, cool) == 4u,
+	      "a very fast GPU above 1800 fps starts 4-in-flight");
+	state = hold = cool = 0;
+	Check(GpuPaceDepthPolicy::Step(0u, 240.0f, 0.4f, false, false, false, state, hold, cool) == 2u,
+	      "the same GPU at 240 fps starts 2-in-flight, not 4");
+	state = hold = cool = 0;
+	Check(GpuPaceDepthPolicy::Step(0u, 240.0f, 5.0f, true, false, false, state, hold, cool) == 2u,
+	      "CEF at 5 ms starts 2-in-flight");
+	state = hold = cool = 0;
+	Check(GpuPaceDepthPolicy::Step(0u, 240.0f, 9.0f, true, false, false, state, hold, cool) == 1u,
+	      "CEF at 9 ms starts 1-in-flight");
+	state = hold = cool = 0;
+	Check(GpuPaceDepthPolicy::Step(0u, 240.0f, 5.0f, false, false, true, state, hold, cool) <= 3u,
+	      "a virtual GPU never exceeds 3-in-flight");
+
+	// Cap 60 lowers the ceiling to 1-in-flight regardless of how fast the GPU is.
+	state = hold = cool = 0;
+	Check(GpuPaceDepthPolicy::Step(60u, 60.0f, 0.3f, false, false, false, state, hold, cool) == 1u,
+	      "a 60 Hz cap keeps one frame in flight");
+
+	// A Chromium preemption stall is handled by the caller, which sets depth 1 and arms a 128-frame
+	// cooldown (d3d11_presenter_pace.cpp). What this policy owes is the other half: while that
+	// cooldown runs, the ladder must not climb back even though the GPU looks idle again.
+	state = 1u; hold = 0u; cool = 2u;
+	for (uint32_t i = 0; i < 2u; ++i)
+		Check(GpuPaceDepthPolicy::Step(0u, 240.0f, 0.3f, true, false, false, state, hold, cool) == 1u,
+		      "the cooldown keeps CEF at 1-in-flight even though the GPU looks idle");
+	Check(cool == 0u, "and expires on its own");
+	for (int i = 0; i < 16; ++i)
+		GpuPaceDepthPolicy::Step(0u, 240.0f, 0.3f, true, false, false, state, hold, cool);
+	Check(state == 2u, "after the cooldown and the hold, the ladder may climb again");
+
+	// Raising the depth is held for 16 frames so a single fast frame cannot oscillate the ladder.
+	state = 1u; hold = 0u; cool = 0u;
+	for (int i = 0; i < 15; ++i)
+		Check(GpuPaceDepthPolicy::Step(0u, 240.0f, 5.0f, true, false, false, state, hold, cool) == 1u,
+		      "the climb is held");
+	GpuPaceDepthPolicy::Step(0u, 240.0f, 5.0f, true, false, false, state, hold, cool);
+	Check(state == 2u, "and lands on the sixteenth frame");
+}
+
+// Vsync lock recovery: two staged attempts, then give up, with a cooldown between episodes.
+static void TestVsyncRecovery()
+{
+	VsyncLockSample good;
+	good.monHz = 60u;
+	good.renderFps = 60.0f;
+	good.emaPresMs = 8.0f;
+	good.emaPaceWaitMs = 1.0f;
+	good.lastGpuMs = 4.0f;
+	good.focused = true;
+	good.allowTearing = true;
+	good.swapHasTearing = true;
+
+	VsyncLockRecoveryState st;
+	uint64_t now = 1000u;
+	int stage1 = 0, stage2 = 0, exhausted = 0;
+	for (int i = 0; i < 40; ++i) {
+		good.nowMs = now += 500u;
+		const VsyncRecoverAction a = st.Evaluate(good);
+		if (a == VsyncRecoverAction::kRefreshSwapChain) ++stage1;
+		if (a == VsyncRecoverAction::kRecreateSwapChain) ++stage2;
+		if (a == VsyncRecoverAction::kExhausted) ++exhausted;
+	}
+	Check(stage1 == 1, "refresh happens exactly once");
+	Check(stage2 == 1, "recreate happens exactly once");
+	Check(exhausted == 1, "exhaustion is reported once");
+	Check(st.exhausted, "and the state stays exhausted");
+
+	// Fast frames mean no recovery at all.
+	VsyncLockSample fast = good;
+	fast.renderFps = 200.0f;
+	VsyncLockRecoveryState fastState;
+	bool any = false;
+	for (int i = 0; i < 40; ++i) {
+		fast.nowMs = 2000u + static_cast<uint64_t>(i) * 500u;
+		any = any || fastState.Evaluate(fast) != VsyncRecoverAction::kNone;
+	}
+	Check(!any, "a machine running above the refresh rate never triggers recovery");
+
+	// Every opt-out must disable the whole thing.
+	for (int i = 0; i < 6; ++i) {
+		VsyncLockSample s = good;
+		switch (i) {
+		case 0: s.focused = false; break;
+		case 1: s.isUserWindowed = true; break;
+		case 2: s.isVirtualGpu = true; break;
+		case 3: s.externalOverlayActive = true; break;
+		case 4: s.allowTearing = false; break;
+		default: s.monHz = 300u; break; // outside 30..240
+		}
+		VsyncLockRecoveryState off;
+		bool fired = false;
+		for (int f = 0; f < 40; ++f) {
+			s.nowMs = 3000u + static_cast<uint64_t>(f) * 500u;
+			fired = fired || off.Evaluate(s) != VsyncRecoverAction::kNone;
+		}
+		Check(!fired, "an opt-out disables recovery");
+	}
+
+	// A frame budget that is already blocked elsewhere is not a lock: it is a slow machine.
+	VsyncLockSample busy = good;
+	busy.lastGpuMs = 15.0f; // over 0.85 x 16.7 ms: the frame is GPU-bound, not vsync-locked
+	VsyncLockRecoveryState busyState;
+	bool fired = false;
+	for (int i = 0; i < 40; ++i) {
+		busy.nowMs = 4000u + static_cast<uint64_t>(i) * 500u;
+		fired = fired || busyState.Evaluate(busy) != VsyncRecoverAction::kNone;
+	}
+	Check(!fired, "a GPU-bound frame is not treated as a vsync lock");
+}
+
+// External FSE ejections back off: 6s, 12s, 24s, then the 30s cap.
+static void TestFseBackoff()
+{
+	FseExternalDropState st;
+	Check(st.ComputeBackoffMs() == 6000u, "the first drop backs off six seconds");
+	Check(st.OnExternalDrop(1000u) == 6000u && st.cooldownUntilMs == 7000u, "cooldown is now plus backoff");
+	Check(st.IsCoolingDown(6000u), "inside the window we cool down");
+	Check(!st.IsCoolingDown(7000u), "at the boundary the cooldown is over");
+	Check(st.OnExternalDrop(8000u) == 12000u, "the second drop doubles");
+	Check(st.OnExternalDrop(9000u) == 24000u, "the third doubles again");
+	Check(st.OnExternalDrop(10000u) == 30000u, "the fourth hits the cap");
+	Check(st.OnExternalDrop(11000u) == 30000u, "and stays capped");
+
+	// Fifteen seconds of stable exclusive fullscreen forgets the ladder.
+	st.OnFseEntered(20000u);
+	Check(!st.overlayActive, "entering FSE clears the overlay flag");
+	for (uint64_t t = 20000u; t < 36000u; t += 1000u) st.OnStableTick(t, true);
+	Check(st.consecutiveDrops == 0u, "a stable run resets the ladder");
+	Check(st.ComputeBackoffMs() == 6000u, "so the next drop starts from the base again");
+
+	// Without FSE the stable tick does nothing.
+	FseExternalDropState outside;
+	outside.OnExternalDrop(1u);
+	outside.OnStableTick(100000u, false);
+	Check(outside.consecutiveDrops == 1u, "a stable tick outside FSE changes nothing");
+}
+
+// Cursor overlay debounce (#15): transient handle swaps must not flip to the software cursor.
+static void TestCursorOverlay()
+{
+	OsCursorOverlayState st;
+	Check(st.PollIntervalMs() == OsCursorOverlayState::kFallbackPollMs, "uninitialised polls fast");
+	Check(!st.Update(true, true, 0x1234u), "the native cursor is used when Windows shows one");
+	Check(st.PollIntervalMs() == OsCursorOverlayState::kSteadyPollMs, "and the poll slows down");
+
+	for (uint32_t i = 1; i < OsCursorOverlayState::kHiddenThreshold; ++i)
+		Check(!st.Update(true, false, 0x1234u), "a short hidden streak keeps the native cursor");
+	Check(st.Update(true, false, 0x1234u), "the fourth hidden frame falls back to software");
+
+	// Coming back is immediate: no streak on the way in.
+	Check(!st.Update(true, true, 0x1234u), "the native cursor returns at once");
+
+	// A shown cursor with a null handle has its own, longer threshold.
+	for (uint32_t i = 1; i < OsCursorOverlayState::kNullHandleThresh; ++i)
+		Check(!st.Update(true, true, 0u), "a null handle is tolerated for longer");
+	Check(st.Update(true, true, 0u), "past the null-handle threshold, software takes over");
+
+	st.OnCursorHidden();
+	Check(!st.initialized, "hiding the OS cursor resets the debounce");
+	Check(st.Update(false, true, 0u), "and the first frame after a reset goes to software");
+}
+
+// Cross-adapter displays (Optimus/MSHybrid) cannot do hardware fullscreen; the policy must keep
+// Borderless Flip with tearing instead (#71159/#77337).
+static void TestDisplayPolicy()
+{
+	DisplayLuid render{1u, 2};
+	DisplayLuid other{3u, 4};
+	Check(IsCrossAdapterDisplayTopology(false, 2048u, true, render, nullptr, 0u) == false,
+	      "an adapter with outputs is not cross-adapter");
+	Check(IsCrossAdapterDisplayTopology(false, 2048u, false, render, nullptr, 0u) == true,
+	      "no outputs plus real VRAM is the cross-adapter shape");
+	Check(IsCrossAdapterDisplayTopology(false, 256u, false, render, nullptr, 0u) == false,
+	      "a small VRAM window without outputs is not");
+	Check(IsCrossAdapterDisplayTopology(true, 8192u, false, render, nullptr, 0u) == false,
+	      "a virtual GPU is never cross-adapter");
+
+	DisplayPathLuid paths[2]{};
+	paths[0].sourceLuid = render;
+	paths[0].targetLuid = other;
+	DisplayLuid out{};
+	Check(IsCrossAdapterDisplayTopology(false, 8192u, true, render, paths, 2u, &out), "a path to another LUID is cross-adapter");
+	Check(out == other, "and the display LUID is reported");
+	paths[0].targetLuid = render;
+	out = DisplayLuid{};
+	Check(!IsCrossAdapterDisplayTopology(false, 8192u, true, render, paths, 2u, &out), "a path on the same LUID is not");
+
+	ExclusiveFullscreenPolicyInput in;
+	in.wantConfigFse = true;
+	in.focused = true;
+	in.swapChainHasTearing = true;
+	in.allowTearing = true;
+	in.crossAdapterDisplay = true;
+	Check(EvaluateExclusiveFullscreenPolicy(in) == FseModeAction::kKeepBorderlessFlipTearing,
+	      "cross-adapter keeps borderless flip with tearing");
+	Check(!ExclusiveFullscreenOwnsDisplayMode(true, true, true, true), "and does not switch the display mode");
+	in.crossAdapterDisplay = false;
+	Check(EvaluateExclusiveFullscreenPolicy(in) == FseModeAction::kEnterExclusiveFullscreen, "otherwise FSE is entered");
+	Check(ExclusiveFullscreenOwnsDisplayMode(true, false, true, true), "and owns the display mode");
+	in.userWindowed = true;
+	Check(EvaluateExclusiveFullscreenPolicy(in) == FseModeAction::kBorderlessWindowed, "a user-windowed game never goes FSE");
+	in.userWindowed = false;
+	in.focused = false;
+	Check(EvaluateExclusiveFullscreenPolicy(in) == FseModeAction::kBorderlessWindowed, "an unfocused game never goes FSE");
+}
+
+// Hybrid present pacing: rises on real stalls, decays on fast Win11 CASO laptops, never negative.
+static void TestHybridPace()
+{
+	Check(UpdateHybridPresentPaceDelayMs(0.0f, 1.4f) > 0.0f, "a stall starts raising the delay");
+	Check(UpdateHybridPresentPaceDelayMs(0.0f, 0.6f) == 0.0f, "a comfortable Present leaves it at zero");
+	float d = 0.0f;
+	for (int i = 0; i < 40; ++i) d = UpdateHybridPresentPaceDelayMs(d, 3.0f);
+	Check(d <= 4.0f, "the delay is capped at 4 ms");
+	Check(d > 0.5f, "and a sustained stall does raise it");
+	for (int i = 0; i < 200; ++i) d = UpdateHybridPresentPaceDelayMs(d, 0.34f);
+	Check(d == 0.0f, "fast CASO presentations decay it back to zero");
+	Check(UpdateHybridPresentPaceDelayMs(0.0f, 0.34f) == 0.0f, "and it never goes negative");
+}
+
+// Replay sampling: a stale sample must not be used as if it were current.
+static void TestReplaySampling()
+{
+	Check(GpuPaceDepthPolicy::RecentReplayMs(100u, 100u, 1.5f) == 1.5f, "a fresh sample is used");
+	Check(GpuPaceDepthPolicy::RecentReplayMs(100u, 99u, 1.5f) == 1.5f, "one frame old is still fresh");
+	Check(GpuPaceDepthPolicy::RecentReplayMs(228u, 100u, 1.5f) == 0.0f, "a full sampling interval old is not");
+	Check(GpuPaceDepthPolicy::RecentReplayMs(100u, 200u, 1.5f) == 0.0f, "a sample from the future is not");
+
+	const bool none[2] = {false, false};
+	const bool both[2] = {true, true};
+	const bool first[2] = {false, true};
+	Check(GpuPaceDepthPolicy::ReplayReadSlot(0u, none) == 1u, "with no pending slot, read the other one");
+	Check(GpuPaceDepthPolicy::ReplayReadSlot(0u, both) == 0u, "with both pending, read the writer's slot");
+	Check(GpuPaceDepthPolicy::ReplayReadSlot(0u, first) == 1u, "with one pending, read it");
+
+	Check(GpuPaceDepthPolicy::AverageWaitMs(0, 0.001, 0u) == 0.0f, "no frames means no average");
+	Check(GpuPaceDepthPolicy::AverageWaitMs(1000, 0.001, 4u) > 0.24f &&
+	      GpuPaceDepthPolicy::AverageWaitMs(1000, 0.001, 4u) < 0.26f, "one tick per frame over four frames");
+
+	// The wait budget is zero when the GPU already ate it, and generous when pacing is not in play.
+	const int64_t freq = 10000000;
+	Check(GpuPaceDepthPolicy::WaitBudgetQpc(true, 1.0f, 4u, freq, 0) == freq * 35 / 1000,
+	      "yield-on-work always uses the fixed 35 ms budget");
+	Check(GpuPaceDepthPolicy::WaitBudgetQpc(false, 9.0f, 4u, freq, 0) == freq * 35 / 1000,
+	      "a GPU-bound frame is not paced");
+	Check(GpuPaceDepthPolicy::WaitBudgetQpc(false, 2.0f, 4u, freq, 0) == freq * 12 / 1000,
+	      "2 ms of GPU time allows 12 ms of wait");
+	Check(GpuPaceDepthPolicy::WaitBudgetQpc(false, 2.0f, 4u, freq, freq * 20 / 1000) == 0,
+	      "waiting already spent leaves no budget");
+	Check(GpuPaceDepthPolicy::WaitBudgetQpc(false, 2.0f, 3u, freq, 0) == freq * 35 / 1000,
+	      "fewer than four buffers falls back to the fixed budget");
+}
+
+// The block trace explains why the previous frame could not be shown again.
+static void TestReplayBlockTrace()
+{
+	ReplayBlockTrace trace;
+	trace.current = ReplayBlockTrace::Surface | ReplayBlockTrace::Texture;
+	trace.Submitted(10u, false, true, true, false);
+	Check(trace.Previous(11u) == (ReplayBlockTrace::Surface | ReplayBlockTrace::Texture),
+	      "the previous frame's reasons are readable on the next frame");
+	Check(trace.Previous(12u) == UINT32_MAX, "two frames later the trace is stale");
+
+	trace.current = ReplayBlockTrace::Buffer;
+	trace.Submitted(12u, true, false, false, true);
+	Check(trace.Previous(13u) == (ReplayBlockTrace::Buffer | ReplayBlockTrace::Menu |
+	                              ReplayBlockTrace::NoView | ReplayBlockTrace::Incomplete |
+	                              ReplayBlockTrace::Minimized),
+	      "menu, view, completeness and minimisation all land in the trace");
+	Check(trace.current == 0u, "submission clears the pending reasons");
+	Check(trace.Previous(0u) == UINT32_MAX, "frame zero has no previous");
+}
+
+int main()
+{
+	TestPresentWork();
+	TestPresentSchedule();
+	TestGpuBoundEntry();
+	TestPaceDepth();
+	TestVsyncRecovery();
+	TestFseBackoff();
+	TestCursorOverlay();
+	TestDisplayPolicy();
+	TestHybridPace();
+	TestReplaySampling();
+	TestReplayBlockTrace();
+	if (!failures) std::puts("Presenter pace policy: PASS");
+	return failures ? 1 : 0;
+}

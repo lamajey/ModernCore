@@ -14,6 +14,11 @@ enum class D3D9IgnoredCall : uint8_t {
 	kSetSoftwareVertexProcessing = 1u,
 	kSetClipPlane                = 2u,
 	kSetPaletteEntries           = 3u,
+	kSetRenderTargetMrt          = 4u,
+	kSetStreamSourceFreq         = 5u,
+	kSetShaderConstantI          = 6u,
+	kSetNPatchMode               = 7u,
+	kDrawPatch                   = 8u,
 };
 
 inline const char *D3D9IgnoredCallNote(D3D9IgnoredCall call)
@@ -28,6 +33,16 @@ inline const char *D3D9IgnoredCallNote(D3D9IgnoredCall call)
 		return "SetClipPlane() is ignored - user clip planes are not applied";
 	case D3D9IgnoredCall::kSetPaletteEntries:
 		return "SetPaletteEntries() is ignored - palette entries are not applied to paletted textures";
+	case D3D9IgnoredCall::kSetRenderTargetMrt:
+		return "SetRenderTarget(idx >= 1) is unsupported - NumSimultaneousRTs is 1";
+	case D3D9IgnoredCall::kSetStreamSourceFreq:
+		return "SetStreamSourceFreq(divider != 1) is ignored - D3D9 hardware instancing dividers are not applied";
+	case D3D9IgnoredCall::kSetShaderConstantI:
+		return "Set*ShaderConstantI() is stored for Get* only - runtime integer loop constants are not bound to HLSL";
+	case D3D9IgnoredCall::kSetNPatchMode:
+		return "SetNPatchMode(>0) is ignored - N-patch tessellation is not supported";
+	case D3D9IgnoredCall::kDrawPatch:
+		return "DrawRectPatch/DrawTriPatch is ignored - higher-order patches are not supported";
 	}
 	return "unknown ignored D3D9 call";
 }

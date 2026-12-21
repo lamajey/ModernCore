@@ -599,11 +599,7 @@ bool DecoupledLoop::InstallSampFpsLimitHook()
 	if (g_sampFpsHooked) return true;
 	const int hasChat = (si.pChatPtr && si.fnChatAddInfo) ? 1 : 0;
 	if (si.fnCmdFpsLimit != 0) {
-		uint8_t jmp[5] = { 0xE9 };
-		const int32_t rel = static_cast<int32_t>(
-			reinterpret_cast<intptr_t>(&hkSampCmdFpsLimit) - static_cast<intptr_t>(si.fnCmdFpsLimit + 5u));
-		memcpy(jmp + 1, &rel, 4);
-		if (!PatchBytes(si.fnCmdFpsLimit, nullptr, jmp, 5))
+		if (!PatchTrampoline(si.fnCmdFpsLimit, 5, nullptr, reinterpret_cast<void *>(&hkSampCmdFpsLimit), nullptr))
 			return false;
 		g_sampFpsHooked = true;
 		LogInfo("SampFpsLimit: hooked /fpslimit at 0x%08X (chat=%d)",
@@ -716,7 +712,9 @@ void DecoupledLoop::PaceBeforeTimerUpdate()
 			? static_cast<float>(static_cast<double>(subSleepQpc) * 1000.0 / static_cast<double>(m_qpcFreq))
 			: 0.0f;
 		m_lastTickQpc = now;
-		m_nextTickQpc = now;
+		// Keep next tick target one full period ahead while subtick owns pacing so the first frame
+		// after subtick exits never triggers a 3-5 frame unpaced 0-sleep catch-up burst.
+		m_nextTickQpc = (subActive && hz > 0u && m_targetPeriodQpc > 0) ? (now + m_targetPeriodQpc) : now;
 		++m_fpsTicks;
 		const int64_t winElapsed = now - m_fpsWindowQpc;
 		if (winElapsed >= m_qpcFreq / 2LL) {

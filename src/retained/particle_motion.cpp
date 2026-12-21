@@ -2,6 +2,7 @@
 #include "particle_motion.h"
 #include "motion_tracker.h"
 #include "ped_attach_lock.h"
+#include "rw_quat_math.h"
 
 #include <math.h>
 #include <string.h>
@@ -9,38 +10,9 @@
 namespace mc::retained {
 
 namespace {
-inline void QuatMulConjBPm(const float a[4], const float b[4], float out[4])
-{
-	const float bx = -b[0], by = -b[1], bz = -b[2], bw = b[3];
-	out[0] = a[3] * bx + a[0] * bw + a[1] * bz - a[2] * by;
-	out[1] = a[3] * by - a[0] * bz + a[1] * bw + a[2] * bx;
-	out[2] = a[3] * bz + a[0] * by - a[1] * bx + a[2] * bw;
-	out[3] = a[3] * bw - a[0] * bx - a[1] * by - a[2] * bz;
-	if (out[3] < 0.0f) { out[0] = -out[0]; out[1] = -out[1]; out[2] = -out[2]; out[3] = -out[3]; }
-	const float n = sqrtf(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
-	if (n > 1e-6f) { const float inv = 1.0f / n; out[0] *= inv; out[1] *= inv; out[2] *= inv; out[3] *= inv; }
-	else { out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f; }
-}
-inline void QuatMulPm(const float a[4], const float b[4], float out[4])
-{
-	out[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
-	out[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
-	out[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
-	out[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
-	if (out[3] < 0.0f) { out[0] = -out[0]; out[1] = -out[1]; out[2] = -out[2]; out[3] = -out[3]; }
-	const float n = sqrtf(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
-	if (n > 1e-6f) { const float inv = 1.0f / n; out[0] *= inv; out[1] *= inv; out[2] *= inv; out[3] *= inv; }
-	else { out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f; }
-}
-inline void QuatRotVecPm(const float q[4], const float v[3], float out[3])
-{
-	const float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
-	const float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
-	const float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
-	out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
-	out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
-	out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
-}
+inline void QuatMulConjBPm(const float a[4], const float b[4], float out[4]) { QuatMulConjB(a, b, out); }
+inline void QuatMulPm(const float a[4], const float b[4], float out[4]) { QuatMul(a, b, out); }
+inline void QuatRotVecPm(const float q[4], const float v[3], float out[3]) { QuatRotVec(q, v, out); }
 } // namespace
 
 // -----------------------------------------------------------------------------

@@ -21,6 +21,7 @@ inline HRESULT TextureCreateError(HRESULT hr)
 class TextureDeviceLoss {
 public:
 	HRESULT Reason() const { return m_reason.load(std::memory_order_acquire); }
+	void Reset() { m_reason.store(S_OK, std::memory_order_release); }
 
 	template<typename Device>
 	bool Observe(Device *dev, HRESULT hr)

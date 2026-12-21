@@ -26,10 +26,6 @@ struct TelemetrySnapshot {
 struct UiOverlayState {
 	bool    hudVisible   = false;
 	bool    menuOpen     = false;
-	int32_t selectedRow  = 0;
-	int32_t hoverRow     = -1;
-	int32_t mouseX       = 0;
-	int32_t mouseY       = 0;
 };
 
 void TelemetrySetRenderMetrics(float fps, float low1, float low01, float renderMs, float gpuMs);
@@ -48,7 +44,6 @@ void UiSetHudVisible(bool vis);
 bool UiIsHudVisible();
 void UiSetMenuOpen(bool open);
 bool UiIsMenuOpen();
-void UiSetMenuSelection(int32_t selectedRow, int32_t hoverRow, int32_t mouseX, int32_t mouseY);
 void UiReadState(UiOverlayState &out);
 void SetDisplayRefreshHz(uint32_t hz);
 uint32_t GetDisplayRefreshHz();

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "car_envmap.h"
+#include "rw_quat_math.h"
 #include "../core/gta_addrs.h"
 #include "../core/log.h"
 #include "../core/patch.h"
@@ -34,22 +35,6 @@ struct CustomSpecMapPipeMaterialData {
 	rw::RwTexture *texture;
 };
 static_assert(sizeof(CustomSpecMapPipeMaterialData) == 0x08, "CustomSpecMapPipeMaterialData size mismatch");
-
-uint16_t FloatToHalf(float f)
-{
-	uint32_t x = 0;
-	memcpy(&x, &f, 4);
-	const uint32_t sign = (x >> 16u) & 0x8000u;
-	int32_t  exp  = static_cast<int32_t>((x >> 23u) & 0xFFu) - 127;
-	uint32_t mant = x & 0x007FFFFFu;
-	if (exp == 128 && mant != 0u) return 0u; // NaN -> 0
-	if (exp < -14) return static_cast<uint16_t>(sign);
-	// Round-to-nearest with carry into exponent before overflow clamp.
-	mant += 0x00001000u;
-	if (mant & 0x00800000u) { mant = 0u; ++exp; }
-	if (exp > 15) return static_cast<uint16_t>(sign | 0x7BFFu);
-	return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp + 15) << 10u) | (mant >> 13u));
-}
 
 uint32_t PackHalf2(float a, float b)
 {
@@ -789,12 +774,6 @@ bool TryResolveForeignVehChildMid(const void *rwObjPtr, uint32_t &outMid)
 	if (!root || root == g_activeVehRoot) return false;
 	outMid = g_activeVehMid;
 	return true;
-}
-
-uint32_t ResolveForeignVehChildMid(const void *rwObjPtr)
-{
-	uint32_t mid = 0u;
-	return TryResolveForeignVehChildMid(rwObjPtr, mid) ? mid : 0u;
 }
 
 } // namespace mc::retained

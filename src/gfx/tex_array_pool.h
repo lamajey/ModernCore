@@ -54,7 +54,7 @@ public:
 	void SetMipGenPipeline(ID3D11VertexShader *vs, ID3D11PixelShader *ps, ID3D11SamplerState *smp,
 	                       ID3D11BlendState *bs, ID3D11DepthStencilState *ds, ID3D11RasterizerState *rs);
 	void Shutdown();
-	void TrimUnused();
+	void TrimUnused(bool aggressive = false);
 	void BeginFrame();
 
 	// Copies valid uploaded texture mips GPU-side into a matching Texture2DArray bucket (or returns invalid if non-arrayable).
@@ -63,7 +63,6 @@ public:
 
 	uint32_t                  BucketCount() const { return static_cast<uint32_t>(m_buckets.size()); }
 	ID3D11ShaderResourceView *BucketSrv(uint32_t bucketId) const;
-	uint32_t                  TotalSlicesUsed() const;
 	uint32_t                  Epoch() const { return m_epoch; }
 
 private:

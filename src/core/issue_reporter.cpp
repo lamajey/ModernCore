@@ -2,13 +2,13 @@
 #include "issue_reporter.h"
 #include "frame_spikes.h"
 #ifdef MC_OFFLINE
+#include "samp_detect.h"
 namespace mc {
-void IssueReportRecordGpuInfo(ID3D11Device *) {}
+void IssueReportRecordGpuInfo(const char *, uint32_t, uint32_t, uint32_t) {}
 void IssueReportRecordFrameTiming(const HitchFrameSample &, bool) {}
 void IssueReportNotifyDeviceReset() {}
-void IssueReportSubmitAsync(const char *) {}
 void IssueReportSubmitWithDumpAsync(const char *, const char *, bool) {}
-void IssueReportPollChatStatus() {}
+void IssueReportPollChatStatus() { FlushPendingSampChatOnSimThread(); }
 void IssueReportNotifyCrashImmediate(const char *) {}
 void IssueReportUploadPendingCrashAsync() {}
 void IssueReportNotifyBootOrDegradeAsync(const char *, const char *) {}
@@ -20,9 +20,9 @@ void IssueReportNotifyBootOrDegradeAsync(const char *, const char *) {}
 #include "log.h"
 #include "samp_detect.h"
 #include "telemetry.h"
+#include "util_inline.h"
 
 #include <windows.h>
-#include <dxgi.h>
 #include <intrin.h>
 #include <tlhelp32.h>
 #include <winhttp.h>
@@ -47,7 +47,6 @@ constexpr wchar_t kReportHost[] = L"telemetry.3b3t.org";
 constexpr INTERNET_PORT kReportPort = 8765;
 constexpr wchar_t kReportPath[] = L"/api/report";
 constexpr wchar_t kTelemetryPath[] = L"/api/telemetry";
-constexpr ULONGLONG kMinIntervalMs = 12000u;
 constexpr ULONGLONG kTelemWarmupMs   = 60000u;  // First anonymous FPS/HW ping 60s after gameplay starts
 constexpr ULONGLONG kTelemIntervalMs = 600000u; // Subsequent pings every 10 minutes while focused
 
@@ -63,7 +62,6 @@ GpuMeta           g_gpuMeta{};
 
 std::atomic<bool> g_uploading{ false };
 std::atomic<bool> g_telemBusy{ false };
-ULONGLONG         g_lastSubmitTick = 0;
 ULONGLONG         g_telemLastMs    = 0;
 
 SRWLOCK           g_chatLock = SRWLOCK_INIT;
@@ -129,11 +127,9 @@ std::string ReadCpuBrand()
 	return "Unknown CPU";
 }
 
-std::vector<uint8_t> ReadFileTail(const std::string &path, size_t maxBytes)
+std::vector<uint8_t> ReadHandleTail(HANDLE h, size_t maxBytes)
 {
 	std::vector<uint8_t> out;
-	HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-	                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (h == INVALID_HANDLE_VALUE) return out;
 	LARGE_INTEGER sz{};
 	if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
@@ -153,6 +149,24 @@ std::vector<uint8_t> ReadFileTail(const std::string &path, size_t maxBytes)
 	}
 	CloseHandle(h);
 	return out;
+}
+
+std::vector<uint8_t> ReadFileTail(const std::string &path, size_t maxBytes)
+{
+	if (path.empty()) return {};
+	HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+	                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	return ReadHandleTail(h, maxBytes);
+}
+
+std::vector<uint8_t> ReadFileTailPreferred(const wchar_t *pathW, const char *pathA, size_t maxBytes)
+{
+	if (pathW && pathW[0] != L'\0') {
+		HANDLE h = CreateFileW(pathW, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (h != INVALID_HANDLE_VALUE) return ReadHandleTail(h, maxBytes);
+	}
+	return (pathA && pathA[0]) ? ReadFileTail(pathA, maxBytes) : std::vector<uint8_t>{};
 }
 
 std::string CollectModulesText()
@@ -176,7 +190,31 @@ std::string CollectModulesText()
 	return out;
 }
 
-std::string BuildSystemJson(const std::string &descUtf8)
+const char *DetectGameTagLocal()
+{
+	if (GetModuleHandleA("aggmain.asi") || GetModuleHandleA("azmp.dll") || GetModuleHandleA("_agghandling.asi"))
+		return "Amazing";
+	if (GetModuleHandleA("clientside.dll") || GetModuleHandleA("cohtml.WindowsDesktop.dll") || GetModuleHandleA("radmir-hudloader.asi"))
+		return "Radmir";
+	if (GetModuleHandleA("arizona.asi") || GetModuleHandleA("_chat.asi") || GetModuleHandleA("cef.asi") || GetModuleHandleA("vorbisHooked.dll"))
+		return "Arizona";
+	if (GetModuleHandleA("samp.dll") || GetModuleHandleA("SAMPFUNCS.asi"))
+		return "SAMP";
+	return "GTA_SP";
+}
+
+const char *ClassifyReportKind(const std::string &descUtf8, bool bootDiagOnly)
+{
+	if (descUtf8.rfind("[AUTO-CRASH]", 0) == 0)     return "crash";
+	if (descUtf8.rfind("[AUTO-HANG]", 0) == 0)      return "hang";
+	if (descUtf8.rfind("[AUTO-BOOT-FAIL]", 0) == 0) return "boot_fail";
+	if (descUtf8.rfind("[AUTO-DEGRADE]", 0) == 0)   return "degrade";
+	if (descUtf8.rfind("[AUTO-HITCH]", 0) == 0)     return "hitch";
+	if (descUtf8.rfind("[DEBUG]", 0) == 0)          return "debug";
+	return bootDiagOnly ? "boot_fail" : "manual";
+}
+
+std::string BuildSystemJson(const std::string &descUtf8, const char *kind = nullptr)
 {
 	GpuMeta gm{};
 	AcquireSRWLockShared(&g_metaLock);
@@ -198,11 +236,15 @@ std::string BuildSystemJson(const std::string &descUtf8)
 	const auto &d = Diag();
 
 	const std::string cpu = ReadCpuBrand();
+	const char *gameTag   = DetectGameTagLocal();
+	const char *kindTag   = (kind && kind[0]) ? kind : ClassifyReportKind(descUtf8, false);
 	char buf[2048];
 	_snprintf_s(
 		buf, sizeof(buf), _TRUNCATE,
 		"{\n"
 		"  \"build\": \"%s %s\",\n"
+		"  \"game\": \"%s\",\n"
+		"  \"kind\": \"%s\",\n"
 		"  \"description\": \"%s\",\n"
 		"  \"cpu\": \"%s\",\n"
 		"  \"cpuCores\": %u,\n"
@@ -226,6 +268,8 @@ std::string BuildSystemJson(const std::string &descUtf8)
 		"  \"diag\": {\"il\": %u, \"shd\": %u, \"tex\": %u, \"haz\": %u, \"rb\": %u, \"oom\": %u, \"dxgi\": %u}\n"
 		"}\n",
 		__DATE__, __TIME__,
+		gameTag,
+		kindTag,
 		JsonEscape(descUtf8).c_str(),
 		JsonEscape(cpu).c_str(),
 		static_cast<unsigned>(si.dwNumberOfProcessors),
@@ -394,10 +438,10 @@ HitchFrameSample g_hitchRing[kHitchRingSize]{};
 size_t           g_hitchHead      = 0;
 size_t           g_hitchCount     = 0;
 float            g_hitchEmaDtMs   = 0.0f;
-ULONGLONG        g_hitchInitMs    = 0;
-ULONGLONG        g_hitchResetMs   = 0;
-ULONGLONG        g_hitchLastMs    = 0;
-uint32_t         g_hitchSentCount = 0;
+ULONGLONG             g_hitchInitMs    = 0;
+std::atomic<uint64_t> g_hitchResetMs{ 0 };
+ULONGLONG             g_hitchLastMs    = 0;
+uint32_t         g_hitchLoggedCount = 0;
 
 DWORD WINAPI ReportWorkerProc(LPVOID param)
 {
@@ -407,28 +451,30 @@ DWORD WINAPI ReportWorkerProc(LPVOID param)
 	const bool silent          = args ? args->silent : false;
 	delete args;
 
-	// Wait up to 900 ms for the armed 1-frame dump to finish writing (manual reports only).
-	if (!silent) {
-		for (int i = 0; i < 30; ++i) {
-			if (!IsSimDumpActive())
-				break;
-			Sleep(30);
-		}
-		Sleep(60); // brief settle for dump file flush
-	}
+	// Event-driven wait up to 900 ms for any armed 1-frame dump to finish flushing & closing.
+	if (!silent)
+		DebugDumpWaitComplete(900u);
 
-	const std::string sysJson = BuildSystemJson(descUtf8);
+	const char *gameTag       = DetectGameTagLocal();
+	const char *kindTag       = ClassifyReportKind(descUtf8, false);
+	const std::string sysJson = BuildSystemJson(descUtf8, kindTag);
 	const std::string mods    = CollectModulesText();
-	const auto iniData        = ReadFileTail(IniPath(), 32u * 1024u);
-	const auto logData        = ReadFileTail(LogPath(), 128u * 1024u);
+	const auto iniData        = ReadFileTailPreferred(IniPathW(), IniPath(), 32u * 1024u);
+	const auto logData        = ReadFileTailPreferred(LogPathW(), LogPath(), 128u * 1024u);
 	const auto dumpData       = customDumpPath.empty() ? std::vector<uint8_t>{}
-	                                                 : ReadFileTail(customDumpPath, 2u * 1024u * 1024u);
+	                                                 : ((strcmp(customDumpPath.c_str(), LogPath()) == 0)
+	                                                    ? ReadFileTailPreferred(LogPathW(), LogPath(), 2u * 1024u * 1024u)
+	                                                    : ReadFileTail(customDumpPath, 2u * 1024u * 1024u));
 	const char *dumpName      = customDumpPath.empty() ? "ModernCore_dump.log" : "ModernCore.log";
 
 	const std::string boundary = "----ModernCoreReportBoundary7F3A9C";
 	std::vector<uint8_t> body;
 	body.reserve(sysJson.size() + mods.size() + iniData.size() + logData.size() + dumpData.size() + 4096u);
 
+	AppendPart(body, boundary, "game", nullptr, "text/plain; charset=utf-8",
+	           reinterpret_cast<const uint8_t *>(gameTag), strlen(gameTag));
+	AppendPart(body, boundary, "kind", nullptr, "text/plain; charset=utf-8",
+	           reinterpret_cast<const uint8_t *>(kindTag), strlen(kindTag));
 	AppendPart(body, boundary, "description", nullptr, "text/plain; charset=utf-8",
 	           reinterpret_cast<const uint8_t *>(descUtf8.data()), descUtf8.size());
 	AppendPart(body, boundary, "system_json", "system.json", "application/json",
@@ -468,41 +514,6 @@ DWORD WINAPI ReportWorkerProc(LPVOID param)
 	}
 	g_uploading.store(false, std::memory_order_release);
 	return 0;
-}
-
-} // namespace
-
-void IssueReportRecordGpuInfo(ID3D11Device *dev)
-{
-	if (!dev) return;
-	IDXGIDevice *dxgiDev = nullptr;
-	if (FAILED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgiDev))) || !dxgiDev)
-		return;
-	IDXGIAdapter *adp = nullptr;
-	if (SUCCEEDED(dxgiDev->GetAdapter(&adp)) && adp) {
-		DXGI_ADAPTER_DESC desc{};
-		if (SUCCEEDED(adp->GetDesc(&desc))) {
-			AcquireSRWLockExclusive(&g_metaLock);
-			WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, g_gpuMeta.name, sizeof(g_gpuMeta.name), nullptr, nullptr);
-			g_gpuMeta.vendorId = desc.VendorId;
-			g_gpuMeta.deviceId = desc.DeviceId;
-			g_gpuMeta.vramMB   = static_cast<uint32_t>(desc.DedicatedVideoMemory / (1024ull * 1024ull));
-			ReleaseSRWLockExclusive(&g_metaLock);
-		}
-		adp->Release();
-	}
-	dxgiDev->Release();
-}
-
-const char *DetectGameTag()
-{
-	if (GetModuleHandleA("aggmain.asi") || GetModuleHandleA("azmp.dll"))
-		return "Amazing";
-	if (GetModuleHandleA("_chat.asi") || GetModuleHandleA("cef.asi") || GetModuleHandleA("vorbisHooked.dll"))
-		return "Arizona";
-	if (GetModuleHandleA("samp.dll"))
-		return "SAMP";
-	return "GTA_SP";
 }
 
 uint64_t Fnv1a64(const char *s)
@@ -554,7 +565,7 @@ DWORD WINAPI TelemetryPingProc(LPVOID)
 		"\"display\":\"%ux%u@%uHz\",\"level\":%u,\"simHzCfg\":%u,\"maxFpsCfg\":%u,"
 		"\"renderFps\":%.1f,\"fps1PctLow\":%.1f,\"simHz\":%.1f,\"simMs\":%.2f,"
 		"\"renderMs\":%.2f,\"gpuMs\":%.2f,\"freeVaMB\":%u}",
-		static_cast<unsigned long long>(hwHash), DetectGameTag(), __DATE__, __TIME__,
+		static_cast<unsigned long long>(hwHash), DetectGameTagLocal(), __DATE__, __TIME__,
 		JsonEscape(cpu).c_str(), static_cast<unsigned>(si.dwNumberOfProcessors),
 		JsonEscape(gm.name).c_str(), gm.vramMB, ramMB,
 		static_cast<unsigned>(dm.dmPelsWidth), static_cast<unsigned>(dm.dmPelsHeight),
@@ -588,9 +599,24 @@ DWORD WINAPI TelemetryPingProc(LPVOID)
 	return 0;
 }
 
+} // namespace
+
+void IssueReportRecordGpuInfo(const char *adapterNameUtf8, uint32_t vendorId, uint32_t deviceId, uint32_t vramMB)
+{
+	AcquireSRWLockExclusive(&g_metaLock);
+	if (adapterNameUtf8 && adapterNameUtf8[0])
+		_snprintf_s(g_gpuMeta.name, sizeof(g_gpuMeta.name), _TRUNCATE, "%s", adapterNameUtf8);
+	else
+		g_gpuMeta.name[0] = '\0';
+	g_gpuMeta.vendorId = vendorId;
+	g_gpuMeta.deviceId = deviceId;
+	g_gpuMeta.vramMB   = vramMB;
+	ReleaseSRWLockExclusive(&g_metaLock);
+}
+
 void IssueReportNotifyDeviceReset()
 {
-	g_hitchResetMs = GetTickCount64();
+	g_hitchResetMs.store(GetTickCount64(), std::memory_order_relaxed);
 }
 
 void IssueReportRecordFrameTiming(const HitchFrameSample &sample, bool focused)
@@ -612,41 +638,32 @@ void IssueReportRecordFrameTiming(const HitchFrameSample &sample, bool focused)
 	    (g_telemLastMs == 0 || (now - g_telemLastMs) >= kTelemIntervalMs) &&
 	    !g_telemBusy.exchange(true, std::memory_order_acq_rel)) {
 		g_telemLastMs = now;
-		HANDLE th = CreateThread(nullptr, 0, &TelemetryPingProc, nullptr, 0, nullptr);
-		if (th) {
-			SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL);
-			CloseHandle(th);
-		} else {
+		if (!SpawnPinnedThread(&TelemetryPingProc, nullptr, 0, THREAD_PRIORITY_BELOW_NORMAL))
 			g_telemBusy.store(false, std::memory_order_release);
-		}
 	}
 
 	if (!g_cfg.telemetry || !focused)
 		return;
 	if ((now - g_hitchInitMs) < kHitchWarmupMs)
 		return;
-	if (g_hitchResetMs != 0 && (now - g_hitchResetMs) < kHitchResetCoolMs)
+	const uint64_t resetMs = g_hitchResetMs.load(std::memory_order_relaxed);
+	if (resetMs != 0 && (now - resetMs) < kHitchResetCoolMs)
 		return;
-	if (g_hitchSentCount >= kMaxAutoHitches)
+	if (g_hitchLoggedCount >= kMaxAutoHitches)
 		return;
 	if (g_hitchLastMs != 0 && (now - g_hitchLastMs) < kHitchCooldownMs)
-		return;
-	if (g_uploading.load(std::memory_order_acquire))
 		return;
 
 	if (!IsReportHitch(sample.dtMs, prevEma, GetMaxFps()))
 		return;
 
-	if (g_uploading.exchange(true, std::memory_order_acq_rel))
-		return;
-
 	g_hitchLastMs = now;
-	++g_hitchSentCount;
+	++g_hitchLoggedCount;
 
-	// Log the last 16 frames leading up to and including the hitch so the uploaded log pinpoints exact cause.
+	// Log the last 16 frames leading up to and including the hitch into ModernCore.log for diagnostics.
 	const size_t nDump = (g_hitchCount < 16u) ? g_hitchCount : 16u;
 	LogWarn("AUTO_HITCH #%u detected: dt=%.2fms (avg=%.2fms) exec=%.2fms pres=%.2fms sim=%.2fms cmd=%uKB dRB=%u dFull=%u dNoow=%u dFnt=%u",
-	        g_hitchSentCount, sample.dtMs, prevEma, sample.execMs, sample.presMs, sample.simMs,
+	        g_hitchLoggedCount, sample.dtMs, prevEma, sample.execMs, sample.presMs, sample.simMs,
 	        sample.cmdBytes / 1024u, sample.dRb, sample.dFull, sample.dNoow, sample.dFnt);
 	for (size_t i = 0; i < nDump; ++i) {
 		const size_t idx = (g_hitchHead + kHitchRingSize - nDump + i) % kHitchRingSize;
@@ -657,39 +674,6 @@ void IssueReportRecordFrameTiming(const HitchFrameSample &sample, bool focused)
 		        s.dtMs, s.execMs, s.presMs, s.simMs, s.cmdBytes / 1024u,
 		        s.dRb, s.dFull, s.dNoow, s.dFnt);
 	}
-
-	g_uploading.store(false, std::memory_order_release);
-}
-
-void IssueReportSubmitAsync(const char *descriptionAnsi)
-{
-	const ULONGLONG now = GetTickCount64();
-	if (g_uploading.load(std::memory_order_acquire)) {
-		SendSampChatInfo("{FF6EC7}<ModernCore> {FFFFFF}Report is already being sent, please wait...");
-		return;
-	}
-	if (g_lastSubmitTick != 0 && (now - g_lastSubmitTick) < kMinIntervalMs) {
-		SendSampChatInfo("{FF6EC7}<ModernCore> {FFFFFF}Please wait a few seconds before sending another report.");
-		return;
-	}
-	if (!g_uploading.exchange(true, std::memory_order_acq_rel)) {
-		g_lastSubmitTick = now;
-		RequestFrameDump();
-
-		auto *args = new WorkerArgs();
-		args->descUtf8 = (descriptionAnsi && descriptionAnsi[0])
-			? Ansi1251ToUtf8(descriptionAnsi)
-			: std::string("(no description)");
-		SendSampChatInfo("{FF6EC7}<ModernCore> {FFFFFF}Capturing frame dump and sending report...");
-		HANDLE th = CreateThread(nullptr, 0, &ReportWorkerProc, args, 0, nullptr);
-		if (th) {
-			CloseHandle(th);
-		} else {
-			delete args;
-			g_uploading.store(false, std::memory_order_release);
-			SendSampChatInfo("-> ModernCore: failed to start report thread.");
-		}
-	}
 }
 
 void IssueReportSubmitWithDumpAsync(const char *descriptionAnsi, const char *customDumpPath, bool silent)
@@ -699,16 +683,16 @@ void IssueReportSubmitWithDumpAsync(const char *descriptionAnsi, const char *cus
 			SetPendingChat("{FF6EC7}<ModernCore> {FFFFFF}Report is already being sent, please wait...");
 		return;
 	}
-	g_lastSubmitTick = GetTickCount64();
 	auto *args = new WorkerArgs();
 	args->descUtf8 = (descriptionAnsi && descriptionAnsi[0]) ? Ansi1251ToUtf8(descriptionAnsi) : std::string("[DEBUG]");
 	if (customDumpPath && customDumpPath[0]) args->customDumpPath = customDumpPath;
 	args->silent = silent;
 	if (!silent)
 		SetPendingChat("{FF6EC7}<ModernCore> {FFFFFF}Uploading debug report to server...");
-	HANDLE th = CreateThread(nullptr, 0, &ReportWorkerProc, args, 0, nullptr);
-	if (th) { SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(th); }
-	else    { delete args; g_uploading.store(false, std::memory_order_release); }
+	if (!SpawnPinnedThread(&ReportWorkerProc, args, 0, THREAD_PRIORITY_BELOW_NORMAL)) {
+		delete args;
+		g_uploading.store(false, std::memory_order_release);
+	}
 }
 
 void IssueReportPollChatStatus()
@@ -780,9 +764,6 @@ DWORD WINAPI CrashReportWorkerProc(LPVOID param)
 		args = *static_cast<CrashUploadArgs *>(param);
 		delete static_cast<CrashUploadArgs *>(param);
 	}
-	if (args.fromNextBoot)
-		Sleep(1500); // Ensure DllMain / Windows Loader Lock has fully exited before WinHTTP.
-
 	char pendingPath[MAX_PATH] = {};
 	BuildPendingCrashPath(pendingPath, sizeof(pendingPath));
 	const std::string_view summary(args.summary);
@@ -790,10 +771,14 @@ DWORD WINAPI CrashReportWorkerProc(LPVOID param)
 	const PendingCrashUpload upload(usePending ? pendingPath : nullptr);
 	if (!upload.acquired) return 0;
 
-	const bool usePrevLog = args.fromNextBoot && PrevLogPath()[0] != '\0' &&
-	                        GetFileAttributesA(PrevLogPath()) != INVALID_FILE_ATTRIBUTES;
+	const bool hasPrevW = PrevLogPathW() && PrevLogPathW()[0] != L'\0' &&
+	                      GetFileAttributesW(PrevLogPathW()) != INVALID_FILE_ATTRIBUTES;
+	const bool hasPrevA = PrevLogPath()[0] != '\0' && GetFileAttributesA(PrevLogPath()) != INVALID_FILE_ATTRIBUTES;
+	const bool usePrevLog = args.fromNextBoot && (hasPrevW || hasPrevA);
 	constexpr size_t kMaxTrace = 128u * 1024u;
-	const auto log = ReadFileTail(usePrevLog ? PrevLogPath() : LogPath(), kMaxTrace);
+	const auto log = usePrevLog
+		? ReadFileTailPreferred(PrevLogPathW(), PrevLogPath(), kMaxTrace)
+		: ReadFileTailPreferred(LogPathW(), LogPath(), kMaxTrace);
 	const auto pending = usePending ? ReadFileTail(pendingPath, kMaxTrace) : std::vector<uint8_t>{};
 	auto view = [](const std::vector<uint8_t> &data) {
 		return data.empty() ? std::string_view{} : std::string_view(reinterpret_cast<const char *>(data.data()), data.size());
@@ -804,14 +789,20 @@ DWORD WINAPI CrashReportWorkerProc(LPVOID param)
 	const std::string desc(record.title);
 	const auto *trace = reinterpret_cast<const uint8_t *>(record.trace.data());
 	const auto bytes = record.trace.size();
-	const std::string sysJson = BuildSystemJson(desc);
+	const char *gameTag       = DetectGameTagLocal();
+	const char *kindTag       = ClassifyReportKind(desc, args.bootDiagOnly);
+	const std::string sysJson = BuildSystemJson(desc, kindTag);
 	const std::string mods    = CollectModulesText();
-	const auto iniData        = ReadFileTail(IniPath(), 32u * 1024u);
+	const auto iniData        = ReadFileTailPreferred(IniPathW(), IniPath(), 32u * 1024u);
 
 	const std::string boundary = "----ModernCoreCrashBoundary9B2E41";
 	std::vector<uint8_t> body;
 	body.reserve(sysJson.size() + mods.size() + iniData.size() + bytes * 2u + 4096u);
 
+	AppendPart(body, boundary, "game", nullptr, "text/plain; charset=utf-8",
+	           reinterpret_cast<const uint8_t *>(gameTag), strlen(gameTag));
+	AppendPart(body, boundary, "kind", nullptr, "text/plain; charset=utf-8",
+	           reinterpret_cast<const uint8_t *>(kindTag), strlen(kindTag));
 	AppendPart(body, boundary, "description", nullptr, "text/plain; charset=utf-8",
 	           reinterpret_cast<const uint8_t *>(desc.data()), desc.size());
 	AppendPart(body, boundary, "system_json", "system.json", "application/json",
@@ -850,8 +841,8 @@ void IssueReportNotifyCrashImmediate(const char *summary)
 	if (summary && summary[0])
 		_snprintf_s(args->summary, sizeof(args->summary), _TRUNCATE, "%s", summary);
 	args->fromNextBoot = false;
-	HANDLE th = CreateThread(nullptr, 0, &CrashReportWorkerProc, args, 0, nullptr);
-	if (th) {
+	HANDLE th = nullptr;
+	if (SpawnPinnedThread(&CrashReportWorkerProc, args, 0, THREAD_PRIORITY_NORMAL, &th) && th) {
 		// Wait briefly on the fresh thread (has its own 1MB stack, safe even on 0xC00000FD).
 		// If the crash happened under Loader Lock, WaitForSingleObject simply times out and
 		// IssueReportUploadPendingCrashAsync() uploads it cleanly on next boot.
@@ -874,34 +865,27 @@ void IssueReportUploadPendingCrashAsync()
 	if (!args) return;
 	memset(args, 0, sizeof(*args));
 	args->fromNextBoot = true;
-	HANDLE th = CreateThread(nullptr, 0, &CrashReportWorkerProc, args, 0, nullptr);
-	if (th) {
-		SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL);
-		CloseHandle(th);
-	} else {
+	if (!SpawnPinnedThread(&CrashReportWorkerProc, args, 0, THREAD_PRIORITY_BELOW_NORMAL))
 		delete args;
-	}
 }
 
 void IssueReportNotifyBootOrDegradeAsync(const char *tag, const char *reason)
 {
-	static std::atomic<bool> s_sent{ false };
-	if (!g_cfg.telemetry || s_sent.exchange(true, std::memory_order_acq_rel))
+	static std::atomic<bool> s_bootSent{ false };
+	static std::atomic<bool> s_degradeSent{ false };
+	const bool isBoot = tag && IsPriorBootDiagnostic(tag);
+	auto &flag = isBoot ? s_bootSent : s_degradeSent;
+	if (!g_cfg.telemetry || flag.exchange(true, std::memory_order_acq_rel))
 		return;
 	auto *args = new (std::nothrow) CrashUploadArgs();
 	if (!args) return;
 	memset(args, 0, sizeof(*args));
 	_snprintf_s(args->summary, sizeof(args->summary), _TRUNCATE, "%s %s",
 	            tag ? tag : "[AUTO-DIAG]", reason ? reason : "degraded");
-	args->fromNextBoot = tag && IsPriorBootDiagnostic(tag);
+	args->fromNextBoot = isBoot;
 	args->bootDiagOnly = true;
-	HANDLE th = CreateThread(nullptr, 0, &CrashReportWorkerProc, args, 0, nullptr);
-	if (th) {
-		SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL);
-		CloseHandle(th);
-	} else {
+	if (!SpawnPinnedThread(&CrashReportWorkerProc, args, 0, THREAD_PRIORITY_BELOW_NORMAL))
 		delete args;
-	}
 }
 
 } // namespace mc

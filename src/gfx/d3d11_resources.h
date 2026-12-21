@@ -211,12 +211,95 @@ struct TranspiledShader {
 	ID3D11PixelShader           *psAlphaTest = nullptr;
 };
 
+// Compact lazy D3D9 SetPrivateData/GetPrivateData/FreePrivateData store (0 heap bytes when unused).
+struct PrivateDataStore {
+	struct Entry {
+		GUID                 guid{};
+		std::vector<uint8_t> bytes;
+		IUnknown            *unk = nullptr;
+	};
+	std::vector<Entry> entries;
+
+	~PrivateDataStore()
+	{
+		for (auto &e : entries)
+			if (e.unk) e.unk->Release();
+	}
+
+	static HRESULT Set(PrivateDataStore *&slot, REFGUID guid, CONST void *data, DWORD size, DWORD flags)
+	{
+		if (!data) return D3DERR_INVALIDCALL;
+		if ((flags & D3DSPD_IUNKNOWN) != 0u && size != sizeof(IUnknown *)) return D3DERR_INVALIDCALL;
+		if (!slot) slot = new (std::nothrow) PrivateDataStore();
+		if (!slot) return E_OUTOFMEMORY;
+		for (auto &e : slot->entries) {
+			if (memcmp(&e.guid, &guid, sizeof(GUID)) == 0) {
+				if (e.unk) { e.unk->Release(); e.unk = nullptr; }
+				e.bytes.clear();
+				if (flags & D3DSPD_IUNKNOWN) {
+					auto *u = const_cast<IUnknown *>(static_cast<const IUnknown *>(data));
+					u->AddRef();
+					e.unk = u;
+				} else if (size > 0u) {
+					const auto *p = static_cast<const uint8_t *>(data);
+					e.bytes.assign(p, p + size);
+				}
+				return D3D_OK;
+			}
+		}
+		Entry ne{};
+		ne.guid = guid;
+		if (flags & D3DSPD_IUNKNOWN) {
+			auto *u = const_cast<IUnknown *>(static_cast<const IUnknown *>(data));
+			u->AddRef();
+			ne.unk = u;
+		} else if (size > 0u) {
+			const auto *p = static_cast<const uint8_t *>(data);
+			ne.bytes.assign(p, p + size);
+		}
+		slot->entries.push_back(std::move(ne));
+		return D3D_OK;
+	}
+
+	static HRESULT Get(const PrivateDataStore *slot, REFGUID guid, void *data, DWORD *size)
+	{
+		if (!size) return D3DERR_INVALIDCALL;
+		if (!slot) return D3DERR_NOTFOUND;
+		for (const auto &e : slot->entries) {
+			if (memcmp(&e.guid, &guid, sizeof(GUID)) != 0) continue;
+			const DWORD need = e.unk ? static_cast<DWORD>(sizeof(IUnknown *)) : static_cast<DWORD>(e.bytes.size());
+			if (!data || *size < need) { *size = need; return D3DERR_MOREDATA; }
+			*size = need;
+			if (e.unk) {
+				e.unk->AddRef();
+				*static_cast<IUnknown **>(data) = e.unk;
+			} else if (need > 0u) {
+				memcpy(data, e.bytes.data(), need);
+			}
+			return D3D_OK;
+		}
+		return D3DERR_NOTFOUND;
+	}
+
+	static HRESULT Free(PrivateDataStore *slot, REFGUID guid)
+	{
+		if (!slot) return D3DERR_NOTFOUND;
+		for (size_t i = 0; i < slot->entries.size(); ++i) {
+			if (memcmp(&slot->entries[i].guid, &guid, sizeof(GUID)) != 0) continue;
+			if (slot->entries[i].unk) slot->entries[i].unk->Release();
+			slot->entries.erase(slot->entries.begin() + static_cast<ptrdiff_t>(i));
+			return D3D_OK;
+		}
+		return D3DERR_NOTFOUND;
+	}
+};
+
 class D11Surface9 final : public IDirect3DSurface9 {
 public:
 	D11Surface9(ProxyD3D11Device9 *dev, IUnknown *ownerContainer, ID3D11Texture2D *tex,
 	            ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, ID3D11ShaderResourceView *srv,
 	            UINT subresource, const D3DSURFACE_DESC &desc, bool needsCpuConv,
-	            bool isMainBB = false, bool isMainDS = false);
+	            bool isMainBB = false, bool isMainDS = false, bool internalOwned = false);
 	~D11Surface9();
 
 	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override;
@@ -226,9 +309,9 @@ public:
 	void    ReleasePrivate();
 
 	HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **pp) override;
-	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, CONST void *, DWORD, DWORD) override { return S_OK; }
-	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, void *, DWORD *) override { return D3DERR_NOTFOUND; }
-	HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, CONST void *d, DWORD sz, DWORD fl) override { return PrivateDataStore::Set(m_privData, g, d, sz, fl); }
+	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, void *d, DWORD *sz) override { return PrivateDataStore::Get(m_privData, g, d, sz); }
+	HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID g) override { return PrivateDataStore::Free(m_privData, g); }
 	DWORD   STDMETHODCALLTYPE SetPriority(DWORD) override { return 0; }
 	DWORD   STDMETHODCALLTYPE GetPriority() override { return 0; }
 	void    STDMETHODCALLTYPE PreLoad() override {}
@@ -270,6 +353,25 @@ public:
 		if (m_srv)  m_srv->Release();
 		m_tex = newTex; m_srv = newSrv;
 	}
+	void                      ResetDeviceViews(ID3D11Texture2D *newTex, ID3D11RenderTargetView *newRtv,
+	                                           ID3D11DepthStencilView *newDsv, ID3D11ShaderResourceView *newSrv)
+	{
+		if (newTex) newTex->AddRef();
+		if (newRtv) newRtv->AddRef();
+		if (newDsv) newDsv->AddRef();
+		if (newSrv) newSrv->AddRef();
+		if (m_tex)   m_tex->Release();
+		if (m_rtv)   m_rtv->Release();
+		if (m_dsv)   m_dsv->Release();
+		if (m_roDsv) { m_roDsv->Release(); m_roDsv = nullptr; }
+		if (m_srv)   m_srv->Release();
+		m_tex = newTex; m_rtv = newRtv; m_dsv = newDsv; m_srv = newSrv;
+		if (!newTex) {
+			m_pooledShadow = false;
+			m_shadowDeviceGen = 0u;
+		}
+		m_gpuWritten = false;
+	}
 	UINT                      SampleCount() const { return m_sampleCount; }
 	UINT                      Subresource() const { return m_subresource; }
 	const D3DSURFACE_DESC    &Desc() const { return m_desc; }
@@ -284,6 +386,7 @@ public:
 	void                      AddInflightUpload() noexcept { m_inflightUploads.fetch_add(1u, std::memory_order_relaxed); }
 	void                      ReleaseInflightUpload() noexcept { m_inflightUploads.fetch_sub(1u, std::memory_order_release); }
 	bool                      HasInflightUploads() const noexcept { return m_inflightUploads.load(std::memory_order_acquire) != 0u; }
+	bool                      IsLocked() const noexcept { return m_locked.load(std::memory_order_acquire) != 0u; }
 	int                       CpuPitch() const { return m_cpuPitch; }
 
 	uint32_t m_lastRetainFrame   = 0;
@@ -306,8 +409,9 @@ private:
 	UINT                      m_sampleCount  = 1u;
 	D3DSURFACE_DESC           m_desc{};
 	bool                      m_needsCpuConv = false;
-	bool                      m_isMainBB     = false;
-	bool                      m_isMainDS     = false;
+	bool                      m_isMainBB      = false;
+	bool                      m_isMainDS      = false;
+	bool                      m_internalOwned = false;
 	bool                      m_gpuWritten   = false;
 	bool                      m_uploadedOnce = false;
 	bool                      m_keepCpuBuf   = false;
@@ -318,14 +422,17 @@ private:
 	bool                      m_trimQueued   = false;
 	bool                      m_needsFullInit = false;
 	bool                      m_pooledShadow = false;
+	uint32_t                  m_shadowDeviceGen = 0u;
 	DXGI_FORMAT               m_shadowFmt    = DXGI_FORMAT_UNKNOWN;
 	RECT                      m_lockRect{};
 	RawByteBuf                m_cpuBuf;
 	std::atomic<uint32_t>     m_inflightUploads{ 0u };
+	std::atomic<uint32_t>     m_locked{ 0u }; // [Atomic: SimThread->Any] guards m_cpuBuf against UAF trim while locked
 	int                       m_cpuPitch = 0;
 	HDC                       m_dc       = nullptr;
 	HBITMAP                   m_dcBmp    = nullptr;
 	void                     *m_dcBits   = nullptr;
+	PrivateDataStore         *m_privData = nullptr;
 };
 
 class D11Texture9 final : public IDirect3DTexture9 {
@@ -342,9 +449,9 @@ public:
 	void    ReleasePrivate();
 
 	HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **pp) override;
-	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, CONST void *, DWORD, DWORD) override { return S_OK; }
-	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, void *, DWORD *) override { return D3DERR_NOTFOUND; }
-	HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, CONST void *d, DWORD sz, DWORD fl) override { return PrivateDataStore::Set(m_privData, g, d, sz, fl); }
+	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, void *d, DWORD *sz) override { return PrivateDataStore::Get(m_privData, g, d, sz); }
+	HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID g) override { return PrivateDataStore::Free(m_privData, g); }
 	DWORD   STDMETHODCALLTYPE SetPriority(DWORD p) override { DWORD o = m_prio; m_prio = p; return o; }
 	DWORD   STDMETHODCALLTYPE GetPriority() override { return m_prio; }
 	void    STDMETHODCALLTYPE PreLoad() override {}
@@ -423,6 +530,7 @@ public:
 		m_tex = newTex; m_srv = newSrv; m_srvMip0 = newSrvMip0;
 		for (auto *s : m_surfs) if (s) s->SwapTexAndSrv(newTex, newSrv);
 	}
+	bool                      RebuildForNewDevice(ID3D11Device *dev, ID3D11DeviceContext *ctx);
 	static const void        *StaticVtbl() { return s_vtbl; }
 
 	uint32_t m_lastRetainFrame   = 0;
@@ -458,12 +566,14 @@ private:
 	uint64_t                  m_uniqueId   = 0;
 	D3DTEXTUREFILTERTYPE      m_filter     = D3DTEXF_LINEAR;
 	std::vector<D11Surface9 *> m_surfs;
+	PrivateDataStore         *m_privData   = nullptr;
 };
 
 class D11CubeTexture9 final : public IDirect3DCubeTexture9 {
 public:
 	D11CubeTexture9(ProxyD3D11Device9 *dev, ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv,
-	                UINT edge, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool, bool needsCpuConv);
+	                UINT edge, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool, bool needsCpuConv,
+	                bool autoGenMips = false);
 	~D11CubeTexture9();
 
 	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override;
@@ -473,9 +583,9 @@ public:
 	void    ReleasePrivate();
 
 	HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **pp) override;
-	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, CONST void *, DWORD, DWORD) override { return S_OK; }
-	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, void *, DWORD *) override { return D3DERR_NOTFOUND; }
-	HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, CONST void *d, DWORD sz, DWORD fl) override { return PrivateDataStore::Set(m_privData, g, d, sz, fl); }
+	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, void *d, DWORD *sz) override { return PrivateDataStore::Get(m_privData, g, d, sz); }
+	HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID g) override { return PrivateDataStore::Free(m_privData, g); }
 	DWORD   STDMETHODCALLTYPE SetPriority(DWORD p) override { DWORD o = m_prio; m_prio = p; return o; }
 	DWORD   STDMETHODCALLTYPE GetPriority() override { return m_prio; }
 	void    STDMETHODCALLTYPE PreLoad() override {}
@@ -485,7 +595,7 @@ public:
 	DWORD   STDMETHODCALLTYPE GetLevelCount() override { return m_levels; }
 	HRESULT STDMETHODCALLTYPE SetAutoGenFilterType(D3DTEXTUREFILTERTYPE f) override { m_filter = f; return S_OK; }
 	D3DTEXTUREFILTERTYPE STDMETHODCALLTYPE GetAutoGenFilterType() override { return m_filter; }
-	void    STDMETHODCALLTYPE GenerateMipSubLevels() override {}
+	void    STDMETHODCALLTYPE GenerateMipSubLevels() override;
 	HRESULT STDMETHODCALLTYPE GetLevelDesc(UINT Level, D3DSURFACE_DESC *pDesc) override;
 	HRESULT STDMETHODCALLTYPE GetCubeMapSurface(D3DCUBEMAP_FACES Face, UINT Level, IDirect3DSurface9 **pp) override;
 	HRESULT STDMETHODCALLTYPE LockRect(D3DCUBEMAP_FACES Face, UINT Level, D3DLOCKED_RECT *pLockedRect, CONST RECT *pRect, DWORD Flags) override;
@@ -494,6 +604,12 @@ public:
 
 	ID3D11Texture2D          *D3DTex() const { return m_tex; }
 	ID3D11ShaderResourceView *Srv() const { return m_srv; }
+	D11Surface9              *Surface(UINT face, UINT level) const { const UINT idx = face * m_levels + level; return (face < 6u && idx < m_surfs.size()) ? m_surfs[idx] : nullptr; }
+	UINT                      Edge() const { return m_edge; }
+	UINT                      Levels() const { return m_levels; }
+	D3DFORMAT                 Format() const { return m_fmt; }
+	D3DPOOL                   Pool() const { return m_pool; }
+	bool                      HasAutoGenMips() const { return m_autoGenMips; }
 	void                      SwapTexAndSrv(ID3D11Texture2D *newTex, ID3D11ShaderResourceView *newSrv)
 	{
 		if (newTex) newTex->AddRef();
@@ -503,6 +619,7 @@ public:
 		m_tex = newTex; m_srv = newSrv;
 	}
 	uint64_t                  UniqueId() const { return m_uniqueId; }
+	bool                      RebuildForNewDevice(ID3D11Device *dev);
 	uint32_t m_lastRetainFrame = 0;
 
 private:
@@ -514,11 +631,13 @@ private:
 	DWORD                     m_usage;
 	D3DFORMAT                 m_fmt;
 	D3DPOOL                   m_pool;
+	bool                      m_autoGenMips = false;
 	DWORD                     m_prio     = 0;
 	DWORD                     m_lod      = 0;
 	uint64_t                  m_uniqueId = 0;
 	D3DTEXTUREFILTERTYPE      m_filter   = D3DTEXF_LINEAR;
 	std::vector<D11Surface9 *> m_surfs;
+	PrivateDataStore         *m_privData = nullptr;
 };
 
 class D11VertexBuffer9 final : public IDirect3DVertexBuffer9 {
@@ -533,9 +652,9 @@ public:
 	void    ReleasePrivate();
 
 	HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **pp) override;
-	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, CONST void *, DWORD, DWORD) override { return S_OK; }
-	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, void *, DWORD *) override { return D3DERR_NOTFOUND; }
-	HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, CONST void *d, DWORD sz, DWORD fl) override { return PrivateDataStore::Set(m_privData, g, d, sz, fl); }
+	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, void *d, DWORD *sz) override { return PrivateDataStore::Get(m_privData, g, d, sz); }
+	HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID g) override { return PrivateDataStore::Free(m_privData, g); }
 	DWORD   STDMETHODCALLTYPE SetPriority(DWORD p) override { DWORD o = m_prio; m_prio = p; return o; }
 	DWORD   STDMETHODCALLTYPE GetPriority() override { return m_prio; }
 	void    STDMETHODCALLTYPE PreLoad() override {}
@@ -549,6 +668,7 @@ public:
 	const uint8_t              *CpuData() const { return m_cpuBuf.empty() ? nullptr : m_cpuBuf.data(); }
 	bool                        IsDynamic() const { return (m_desc.Usage & D3DUSAGE_DYNAMIC) != 0; }
 	void                        FlushForDraw(class FrameCmdBuffer &cmd, uint64_t fid, uint32_t needStart, uint32_t needEnd);
+	bool                        RebuildForNewDevice(ID3D11Device *dev);
 	uint32_t m_lastRetainFrame   = 0;
 	uint64_t m_mainCmdWriteFrame = 0;
 
@@ -578,6 +698,7 @@ private:
 	UINT                 m_gpuStart         = 0;
 	UINT                 m_gpuEnd           = 0;
 	uint64_t             m_lastDiscardFrame = 0;
+	PrivateDataStore    *m_privData         = nullptr;
 };
 
 class D11IndexBuffer9 final : public IDirect3DIndexBuffer9 {
@@ -592,9 +713,9 @@ public:
 	void    ReleasePrivate();
 
 	HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **pp) override;
-	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, CONST void *, DWORD, DWORD) override { return S_OK; }
-	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, void *, DWORD *) override { return D3DERR_NOTFOUND; }
-	HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, CONST void *d, DWORD sz, DWORD fl) override { return PrivateDataStore::Set(m_privData, g, d, sz, fl); }
+	HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, void *d, DWORD *sz) override { return PrivateDataStore::Get(m_privData, g, d, sz); }
+	HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID g) override { return PrivateDataStore::Free(m_privData, g); }
 	DWORD   STDMETHODCALLTYPE SetPriority(DWORD p) override { DWORD o = m_prio; m_prio = p; return o; }
 	DWORD   STDMETHODCALLTYPE GetPriority() override { return m_prio; }
 	void    STDMETHODCALLTYPE PreLoad() override {}
@@ -609,6 +730,7 @@ public:
 	DXGI_FORMAT                DxgiFormat() const { return m_desc.Format == D3DFMT_INDEX32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT; }
 	bool                       IsDynamic() const { return (m_desc.Usage & D3DUSAGE_DYNAMIC) != 0; }
 	void                       FlushForDraw(class FrameCmdBuffer &cmd, uint64_t fid, uint32_t needStart, uint32_t needEnd);
+	bool                       RebuildForNewDevice(ID3D11Device *dev);
 	uint32_t m_lastRetainFrame   = 0;
 	uint64_t m_mainCmdWriteFrame = 0;
 
@@ -635,6 +757,7 @@ private:
 	UINT                m_gpuStart         = 0;
 	UINT                m_gpuEnd           = 0;
 	uint64_t            m_lastDiscardFrame = 0;
+	PrivateDataStore   *m_privData         = nullptr;
 };
 
 class D11VertexDecl9 final : public IDirect3DVertexDeclaration9 {
@@ -708,6 +831,7 @@ public:
 		while (Pending()) WaitForSingleObject(m_job->done, INFINITE);
 		return m_job->result;
 	}
+	bool RebuildForNewDevice(ID3D11Device *dev);
 	uint32_t m_lastRetainFrame = 0;
 
 private:
@@ -733,6 +857,7 @@ public:
 	HRESULT STDMETHODCALLTYPE GetFunction(void *pData, UINT *pSizeOfData) override;
 
 	const TranspiledShader &Compiled() const { return m_compiled; }
+	bool RebuildForNewDevice(ID3D11Device *dev);
 	uint32_t m_lastRetainFrame = 0;
 
 private:
@@ -752,7 +877,7 @@ public:
 	ULONG   STDMETHODCALLTYPE Release() override;
 	HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **pp) override;
 	D3DQUERYTYPE STDMETHODCALLTYPE GetType() override { return m_type; }
-	DWORD   STDMETHODCALLTYPE GetDataSize() override { return 4; }
+	DWORD   STDMETHODCALLTYPE GetDataSize() override { return (m_type == D3DQUERYTYPE_EVENT) ? static_cast<DWORD>(sizeof(BOOL)) : 0u; }
 	HRESULT STDMETHODCALLTYPE Issue(DWORD) override { return S_OK; }
 	HRESULT STDMETHODCALLTYPE GetData(void *pData, DWORD dwSize, DWORD) override;
 

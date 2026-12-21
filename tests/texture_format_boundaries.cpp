@@ -52,6 +52,15 @@ struct Access {
 		Check(hr == D3DERR_INVALIDCALL && !cube, "unsupported cube should clear its output");
 		if (cube && cube != invalidCube) cube->Release();
 
+		// 2 and 8 bytes per texel against the 4-byte compatibility storage: sampling these would read
+		// half the data (L6V5U5) or run past the texture (Q16W16V16U16).
+		for (const D3DFORMAT packed : {D3DFMT_L6V5U5, D3DFMT_Q16W16V16U16}) {
+			texture = reinterpret_cast<IDirect3DTexture9 *>(1);
+			hr = dev.CreateTexture(4, 4, 1, 0, packed, D3DPOOL_MANAGED, &texture, nullptr);
+			Check(hr == D3DERR_INVALIDCALL && !texture, "packed normals are refused as sampled textures");
+			if (texture && texture != reinterpret_cast<IDirect3DTexture9 *>(1)) texture->Release();
+		}
+
 		const auto nullFmt = static_cast<D3DFORMAT>(MAKEFOURCC('N','U','L','L'));
 		const auto depthFmt = static_cast<D3DFORMAT>(MAKEFOURCC('D','F','2','4'));
 		IDirect3DSurface9 *surface = nullptr;

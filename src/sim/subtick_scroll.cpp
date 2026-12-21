@@ -14,6 +14,8 @@ namespace {
 
 constexpr uintptr_t kPad0Addr            = 0x00B73458u;
 constexpr uintptr_t kNewMouseStateAddr   = 0x00B73418u;
+constexpr uintptr_t kOldKeyStateFKeys    = 0x00B72F20u; // CPad::OldKeyState.FKeys[12]
+constexpr uintptr_t kNewKeyStateFKeys    = 0x00B73190u; // CPad::NewKeyState.FKeys[12]
 constexpr uintptr_t kPlayerInFocusAddr   = 0x00B7CD74u;
 constexpr uintptr_t kPlayersArrayPedAddr = 0x00B7CD98u;
 
@@ -25,6 +27,11 @@ bool    g_restoreNewL           = false;
 bool    g_restoreNewR           = false;
 int16_t g_prevNewL              = 0;
 int16_t g_prevNewR              = 0;
+bool    g_deferFKey[12]         = {};
+bool    g_restoreFKey[12]       = {};
+int16_t g_prevNewFKey[12]       = {};
+bool    g_hasDeferFKey          = false;
+bool    g_hasRestoreFKey        = false;
 bool    g_cycleBlockedSubtick   = false;
 int8_t  g_lastObservedSlot      = -1;
 float   g_gpAccumTs             = 0.0f;
@@ -48,39 +55,16 @@ constexpr uint32_t kMaxGpSuppressedPeds = 32u;
 constexpr int32_t  kMaxGpScanPedSlots   = 4096;
 GpSuppressedPed    g_gpSupPeds[kMaxGpSuppressedPeds]{};
 uint32_t           g_gpSupCount         = 0u;
-bool               g_gpPoolProbed       = false;
-uintptr_t          g_gpPedPoolAddr      = 0x00B74490u;
-int32_t            g_gpPedStride        = 0x7C4;
-
-void ProbeGpPedPoolOnce()
-{
-	if (g_gpPoolProbed) return;
-	g_gpPoolProbed = true;
-	auto readU32 = [](uintptr_t addr, uint32_t &out) -> bool {
-		return IsReadableRange(reinterpret_cast<const void *>(addr), 4) &&
-		       SafeReadBytes(reinterpret_cast<const void *>(addr), &out, 4);
-	};
-	auto matchB = [](uintptr_t addr, const uint8_t *pat, size_t n) -> bool {
-		uint8_t buf[8]{};
-		return n <= sizeof(buf) && SafeReadBytes(reinterpret_cast<const void *>(addr), buf, n) &&
-		       memcmp(buf, pat, n) == 0;
-	};
-	static constexpr uint8_t kMovEdi[2]  = { 0x8B, 0x3D };
-	static constexpr uint8_t kImulEbx[2] = { 0x69, 0xDB };
-	static constexpr uint8_t kSubEbx[2]  = { 0x81, 0xEB };
-	uint32_t pPool = 0, pStr1 = 0, pStr2 = 0;
-	if (matchB(0x00571BC3u, kMovEdi, 2) && matchB(0x00571BD2u, kImulEbx, 2) && matchB(0x00571BE0u, kSubEbx, 2) &&
-	    readU32(0x00571BC5u, pPool) && readU32(0x00571BD4u, pStr1) && readU32(0x00571BE2u, pStr2) &&
-	    pStr1 == pStr2 && pStr1 >= 0x200u && pStr1 <= 0x4000u &&
-	    IsReadableRange(reinterpret_cast<const void *>(pPool), 4)) {
-		g_gpPedPoolAddr = pPool;
-		g_gpPedStride   = static_cast<int32_t>(pStr1);
-	}
-}
+uintptr_t          g_gpPedPoolAddr      = 0u;
+int32_t            g_gpPedStride        = 0;
 
 inline GtaPedPoolRaw *GetGpPedPool()
 {
-	ProbeGpPedPoolOnce();
+	const GtaPoolLayout layout = ProbePedPoolLayout();
+	if (!layout.verified || layout.stride <= 0)
+		return nullptr;
+	g_gpPedPoolAddr = layout.poolPtrAddr;
+	g_gpPedStride   = layout.stride;
 	auto *pool = *reinterpret_cast<GtaPedPoolRaw *const *>(g_gpPedPoolAddr);
 	if (!pool || reinterpret_cast<uintptr_t>(pool) < 0x10000u ||
 	    !pool->objects || !pool->flags || pool->size <= 0 || pool->size > 65536)
@@ -222,6 +206,9 @@ inline int8_t ReadActiveSlot(const uint8_t *ped)
 void SubtickScrollReset()
 {
 	g_deferL = g_deferR = g_deferWheelUp = g_deferWheelDn = false;
+	memset(g_deferFKey, 0, sizeof(g_deferFKey));
+	memset(g_restoreFKey, 0, sizeof(g_restoreFKey));
+	g_hasDeferFKey = g_hasRestoreFKey = false;
 	g_cycleBlockedSubtick = false;
 }
 
@@ -258,7 +245,7 @@ void SubtickScrollEndSubtick(bool changedDisable)
 
 void SubtickScrollBeforeUpdatePads()
 {
-	if (!g_restoreNewL && !g_restoreNewR) return;
+	if (!g_restoreNewL && !g_restoreNewR && !g_hasRestoreFKey) return;
 	__try {
 		auto *pad0 = reinterpret_cast<uint8_t *>(kPad0Addr);
 		if (g_restoreNewL) {
@@ -269,8 +256,20 @@ void SubtickScrollBeforeUpdatePads()
 			*reinterpret_cast<int16_t *>(pad0 + 0x0Au) = g_prevNewR;
 			g_restoreNewR = false;
 		}
+		if (g_hasRestoreFKey) {
+			auto *newF = reinterpret_cast<int16_t *>(kNewKeyStateFKeys);
+			for (int k = 0; k < 12; ++k) {
+				if (g_restoreFKey[k]) {
+					newF[k] = g_prevNewFKey[k];
+					g_restoreFKey[k] = false;
+				}
+			}
+			g_hasRestoreFKey = false;
+		}
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		g_restoreNewL = g_restoreNewR = false;
+		memset(g_restoreFKey, 0, sizeof(g_restoreFKey));
+		g_hasRestoreFKey = false;
 	}
 }
 
@@ -293,7 +292,17 @@ void SubtickScrollAfterUpdatePads(bool inSimOnlyTick, uint32_t renderSubmitHz)
 		uint8_t &wUp = ms[0x03u];
 		uint8_t &wDn = ms[0x04u];
 
+		auto *newF = reinterpret_cast<int16_t *>(kNewKeyStateFKeys);
+		auto *oldF = reinterpret_cast<int16_t *>(kOldKeyStateFKeys);
 		if (inSimOnlyTick) {
+			// Latch rising F1-F12 key edges during renderless subticks so CLEO/SAMPFUNCS/MoonLoader hooks
+			// on 0x53E981 never miss function-key presses (#153).
+			for (int k = 0; k < 12; ++k) {
+				if (newF[k] != 0 && oldF[k] == 0) {
+					g_deferFKey[k] = true;
+					g_hasDeferFKey = true;
+				}
+			}
 			if (!g_cycleBlockedSubtick || renderSubmitHz < 60u || ctrlDis != 0u) return;
 			const bool trigL  = (nL != 0 && oL == 0);
 			const bool trigR  = (nR != 0 && oR == 0);
@@ -308,6 +317,21 @@ void SubtickScrollAfterUpdatePads(bool inSimOnlyTick, uint32_t renderSubmitHz)
 				mc::DebugSessionRecordWeaponScroll(0u, slot, slot, true, false, trigWU, trigWD, trigL, trigR);
 			}
 			return;
+		}
+
+		if (g_hasDeferFKey) {
+			g_hasDeferFKey = false;
+			for (int k = 0; k < 12; ++k) {
+				if (!g_deferFKey[k]) continue;
+				g_deferFKey[k] = false;
+				if (!(newF[k] != 0 && oldF[k] == 0)) {
+					g_prevNewFKey[k] = newF[k];
+					g_restoreFKey[k] = true;
+					g_hasRestoreFKey = true;
+					newF[k] = 255;
+					oldF[k] = 0;
+				}
+			}
 		}
 
 		if (!g_deferL && !g_deferR && !g_deferWheelUp && !g_deferWheelDn) return;

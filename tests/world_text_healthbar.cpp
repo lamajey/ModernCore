@@ -20,10 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <limits>
-#include <sstream>
-#include <string>
 #include <vector>
 
 #pragma comment(lib, "d3d11.lib")
@@ -494,7 +491,7 @@ int main()
 		}
 	}
 
-	// Case 6: Shared IsValidHealthBarValue helper contract + bridge source invariant.
+	// Case 6: Shared IsValidHealthBarValue helper contract (behavioral bridge staging tested in world_text_label_capture.cpp).
 	{
 		Check(mc::gfx::IsValidHealthBarValue(0.0f), "Case6: 0.0f must be valid");
 		Check(mc::gfx::IsValidHealthBarValue(-0.0f), "Case6: -0.0f must be valid");
@@ -505,16 +502,6 @@ int main()
 		Check(!mc::gfx::IsValidHealthBarValue(std::numeric_limits<float>::quiet_NaN()), "Case6: NaN must be invalid");
 		Check(!mc::gfx::IsValidHealthBarValue(std::numeric_limits<float>::infinity()), "Case6: +Inf must be invalid");
 		Check(!mc::gfx::IsValidHealthBarValue(-std::numeric_limits<float>::infinity()), "Case6: -Inf must be invalid");
-
-		std::ifstream br("src/retained/world_text_bridge.cpp");
-		std::ostringstream ss;
-		ss << br.rdbuf();
-		const std::string src = ss.str();
-		Check(!src.empty(), "Case6: readable src/retained/world_text_bridge.cpp");
-		Check(src.find("IsValidHealthBarValue(health)") != std::string::npos,
-		      "Case6: StageHealthBarSeh must use IsValidHealthBarValue(health)");
-		Check(src.find("health <= 0.0f") == std::string::npos,
-		      "Case6: world_text_bridge.cpp must not contain legacy health <= 0.0f drop");
 	}
 
 	D3D11_FEATURE_DATA_D3D11_OPTIONS opts{};

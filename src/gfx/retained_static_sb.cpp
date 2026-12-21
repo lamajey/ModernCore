@@ -1,11 +1,12 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "retained_gpu.h"
 #include "retained_frustum.h"
+#include "d3d_util.h"
 #include "../input/camera_1000hz.h"
 #include "d3d11_shaders.h"
 #include "../core/config.h"
 #include "../core/debug_session.h"
-#include "../retained/local_live_pose.h"
+#include "../core/local_live_pose_iface.h"
 
 #include <algorithm>
 #include <math.h>
@@ -16,15 +17,7 @@ namespace mc::gfx {
 
 namespace {
 
-D3DMATRIX MulMat4Static(const D3DMATRIX &a, const D3DMATRIX &b)
-{
-	D3DMATRIX r{};
-	for (int i = 0; i < 4; ++i)
-		for (int j = 0; j < 4; ++j)
-			r.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] +
-			            a.m[i][2] * b.m[2][j] + a.m[i][3] * b.m[3][j];
-	return r;
-}
+inline D3DMATRIX MulMat4Static(const D3DMATRIX &a, const D3DMATRIX &b) { return MulMat4(a, b); }
 
 void ExtractFrustumPlanesStatic(const D3DMATRIX &vp, float planes[6][4])
 {
@@ -44,29 +37,7 @@ void ExtractFrustumPlanesStatic(const D3DMATRIX &vp, float planes[6][4])
 	setPlane(5, vp._14 - vp._13, vp._24 - vp._23, vp._34 - vp._33, vp._44 - vp._43);
 }
 
-void MergeBoundSpheresStatic(float dst[4], const float src[4])
-{
-	if (dst[3] <= 0.0f) {
-		memcpy(dst, src, 16);
-		return;
-	}
-	if (src[3] <= 0.0f) return;
-	const float dx = src[0] - dst[0];
-	const float dy = src[1] - dst[1];
-	const float dz = src[2] - dst[2];
-	const float d  = sqrtf(dx * dx + dy * dy + dz * dz);
-	if (d + src[3] <= dst[3]) return;
-	if (d + dst[3] <= src[3]) {
-		memcpy(dst, src, 16);
-		return;
-	}
-	const float newR = 0.5f * (d + dst[3] + src[3]);
-	const float t    = (d > 1e-5f) ? ((newR - dst[3]) / d) : 0.0f;
-	dst[0] += dx * t;
-	dst[1] += dy * t;
-	dst[2] += dz * t;
-	dst[3]  = newR;
-}
+inline void MergeBoundSpheresStatic(float dst[4], const float src[4]) { MergeBoundSpheres(dst, src); }
 
 bool IsPersp3DStatic(const D3DMATRIX &p)
 {
@@ -154,10 +125,11 @@ bool RetainedGpuRenderer::UpdateReplayClFrameCbs(ID3D11DeviceContext *immCtx,
 {
 	if (!immCtx)
 		return false;
-	mc::retained::BeginRtLocalLivePoseFrame(mc::input::Camera1000Hz::Instance().LastRtEvalQpc());
-	const bool livePose = liveViewOverride && mc::retained::HasLocalLivePose();
+	const uint32_t effSeq = (frameSeq != 0u) ? frameSeq : m_curFrameSeq;
+	mc::retained::BeginRtLocalLivePoseFrame(mc::input::Camera1000Hz::Instance().LastRtEvalQpc(), effSeq);
+	const bool livePose = liveViewOverride && mc::retained::HasLocalLivePoseForFrame(effSeq);
 	if (livePose)
-		ApplyLiveLocalMotionOverrides(immCtx, (frameSeq != 0u) ? frameSeq : m_curFrameSeq);
+		ApplyLiveLocalMotionOverrides(immCtx, effSeq);
 	// A recorded list owns the old SRV even after we replace a failed buffer.
 	if (m_motionBindingChanged || m_motionInvalid[m_ringIdx]) return false;
 	if (m_clLocalPedDrawCount > 0u) {

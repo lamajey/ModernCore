@@ -14,11 +14,12 @@
 #include "../core/client_site.h"
 #include "../core/patch.h"
 #include "../core/sentinel.h"
+#include "../core/subtick_state.h"
 #include "../core/rw_types.h"
 #include "../core/samp_detect.h"
 #include "../input/camera_1000hz.h"
 #include "../input/raw_input_thread.h"
-#include "../retained/local_live_pose.h"
+#include "../core/local_live_pose_iface.h"
 
 #include <algorithm>
 #include <intrin.h>
@@ -172,13 +173,18 @@ void ReportChainRefusal(bool &reported, const char *name, uintptr_t site, uintpt
 }
 
 int             g_inHookedIdle = 0, g_inGpEventGuard = 0, g_bypassedIdleFrames = 0;
-volatile LONG g_subtickActive = 0, g_subtickExiting = 0, g_subtickDownsample = 0, g_subtickClampDuck = 0, g_inSimOnlyTick = 0;
-uint32_t g_lastActiveMode = 0, g_lastTargetSimHz = 0, g_lastRenderSubmitHz = 0;
+std::atomic<bool>    &g_subtickActive     = mc::SubtickFlags().active;
+std::atomic<bool>    &g_subtickExiting    = mc::SubtickFlags().exiting;
+std::atomic<bool>    &g_subtickDownsample = mc::SubtickFlags().downsample;
+std::atomic<bool>     g_subtickClampDuck{ false }, g_inSimOnlyTick{ false };
+uint32_t              g_lastActiveMode = 0;
+std::atomic<uint32_t> g_lastTargetSimHz{ 0u }, g_lastRenderSubmitHz{ 0u };
 int64_t g_nextSimQpc = 0, g_nextRenderQpc = 0, g_lastTickQpc = 0, g_lastTimerUpdateQpc = 0, g_subtickPaceSleepQpc = 0;
 int64_t g_lastVehSyncQpc = 0, g_lastFullIdleDurQpc = 0, g_emaSubDurQpc = 0, g_streamGraceUntilQpc = 0, g_lastPedPosQpc = 0, g_lastAudioServiceQpc = 0;
-bool g_cpuBoundPed = false, g_slowIdleLatch = false, g_hasLastPedPos = false;
+bool g_hasLastPedPos = false;
+CpuBoundPedLatch g_cpuPedLatch{};
 float g_lastPedPos[3] = {}; int32_t g_lastCurrArea = -1;
-uint8_t g_slowIdleStreak = 0u, g_fastIdleStreak = 0u, g_heavySubProbe = 0u;
+uint8_t g_heavySubProbe = 0u;
 int g_simTicksSinceRender = 0;
 float g_fxAccumDt = 0.0f;
 double g_timerFracMs = 0.0, g_timerNonClipFracMs = 0.0, g_timerPauseFracMs = 0.0;
@@ -205,27 +211,19 @@ void PacerWaitUntil(int64_t targetQpc)
 	if (now >= targetQpc) return;
 	g_simInPaceSleep.store(true, std::memory_order_relaxed);
 	const bool fineWake = g_highResTimer && (g_actualTimerRes100ns <= 6000u);
-	const int64_t spinGuard = (g_qpcFreq * (fineWake ? 600LL : 1400LL)) / 1000000LL;
-	const int64_t minSleep  = (g_qpcFreq * (fineWake ? 1000LL : 2000LL)) / 1000000LL;
-	const int64_t rem = targetQpc - now;
-	if (g_waitTimer && rem > minSleep) {
-		const int64_t sleepTicks = rem - spinGuard;
-		const int64_t sleep100ns = (g_qpcFreq == 10000000LL)
-			? sleepTicks
-			: ((sleepTicks / g_qpcFreq) * 10000000LL + ((sleepTicks % g_qpcFreq) * 10000000LL) / g_qpcFreq);
-		if (sleep100ns >= 1000LL) {
-			LARGE_INTEGER due{};
-			due.QuadPart = -sleep100ns;
-			if (SetWaitableTimer(g_waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
-				for (;;) {
-					const int64_t leftQpc = targetQpc - QpcNow();
-					if (leftQpc <= spinGuard) break;
-					const DWORD remMs = static_cast<DWORD>((leftQpc * 1000LL) / g_qpcFreq) + 10u;
-					if (MsgWaitForMultipleObjects(1, &g_waitTimer, FALSE, remMs, QS_SENDMESSAGE) != WAIT_OBJECT_0 + 1)
-						break;
-					MSG msg{};
-					PeekMessageA(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
-				}
+	const PacerWaitPlan plan = ComputePacerWaitPlan(targetQpc - now, g_qpcFreq, fineWake);
+	if (g_waitTimer && plan.shouldSleep) {
+		LARGE_INTEGER due{};
+		due.QuadPart = -plan.sleep100ns;
+		if (SetWaitableTimer(g_waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
+			for (;;) {
+				const int64_t leftQpc = targetQpc - QpcNow();
+				if (leftQpc <= plan.spinGuardQpc) break;
+				const DWORD remMs = static_cast<DWORD>((leftQpc * 1000LL) / g_qpcFreq) + 10u;
+				if (MsgWaitForMultipleObjects(1, &g_waitTimer, FALSE, remMs, QS_SENDMESSAGE) != WAIT_OBJECT_0 + 1)
+					break;
+				MSG msg{};
+				PeekMessageA(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
 			}
 		}
 	}
@@ -247,7 +245,7 @@ void ResetTimerCarry() { g_timerFracMs = g_timerNonClipFracMs = g_timerPauseFrac
 
 void ResetClocks()
 {
-	g_nextSimQpc = g_nextRenderQpc = g_lastTickQpc = g_lastFullIdleDurQpc = g_emaSubDurQpc = g_lastAudioServiceQpc = 0;
+	g_nextSimQpc = g_nextRenderQpc = g_lastTickQpc = g_emaSubDurQpc = g_lastAudioServiceQpc = 0;
 	g_simTicksSinceRender = 0; g_heavySubProbe = 0u;
 	ResetTimerCarry(); ResetDuckLatch();
 	g_duckCdLastQpc = 0; g_fxAccumDt = 0.0f; g_lastSyncedSnap.valid = false; SubtickScrollReset(); SubtickGpEventReset();
@@ -553,7 +551,7 @@ void BindVehicleStreamingStep()
 
 void __cdecl GuardStreamingUpdate()
 {
-	if (!g_inSimOnlyTick) {
+	if (!g_inSimOnlyTick.load(std::memory_order_relaxed)) {
 		if (auto fn = reinterpret_cast<VoidFn>(g_guards[12].origTarget)) ForwardStreamUpdate(g_streamStep, fn);
 		return;
 	}
@@ -569,17 +567,21 @@ void __cdecl GuardStreamingUpdate()
 	}
 }
 
-template <size_t Idx> void __cdecl GuardVoid() { if (g_inSimOnlyTick) return; if (auto f = reinterpret_cast<VoidFn>(g_guards[Idx].origTarget)) f(); }
+template <size_t Idx> void __cdecl GuardVoid() { if (g_inSimOnlyTick.load(std::memory_order_relaxed)) return; if (auto f = reinterpret_cast<VoidFn>(g_guards[Idx].origTarget)) f(); }
 uint8_t *GetLocalOrContactVeh(uint8_t *p);
 bool HasLocalPedSwimTask();
 void SyncLocalRootsPreRender(bool hasVeh, bool syncPed, bool dirtyVehOnly);
 void __cdecl GuardPreRenderWater()
 {
-	if (g_inSimOnlyTick) return;
+	if (g_inSimOnlyTick.load(std::memory_order_relaxed)) return;
 	if (auto f = reinterpret_cast<VoidFn>(g_guards[5].origTarget)) f();
 	// Publish camera, local/contact veh & ped root at the exact same (pubQpc, perQpc) before Scene3D; skip ped while swimming.
-	if (g_subtickActive && !g_subtickExiting && !g_subtickDownsample && g_lastTargetSimHz > 0u && mc::retained::HasLocalLivePose()) {
-		const int64_t per = (std::max)((g_qpcFreq * kMinSafeSimUs) / 1000000LL, g_qpcFreq / static_cast<int64_t>(g_lastTargetSimHz));
+	const uint32_t tSimHz = g_lastTargetSimHz.load(std::memory_order_relaxed);
+	// Keep publishing during the exit origIdle(N) so frame N-1 never starves for 20-40ms before Present(N);
+	// only skip if a prior exit frameSeq is still pending on RenderThread (blocks immediate N->N+1 race).
+	if (g_subtickActive.load(std::memory_order_relaxed) && !g_subtickDownsample.load(std::memory_order_relaxed) && tSimHz > 0u &&
+	    mc::retained::HasLocalLivePose() && !mc::retained::IsLocalLivePosePendingExit()) {
+		const int64_t per = (std::max)((g_qpcFreq * kMinSafeSimUs) / 1000000LL, g_qpcFreq / static_cast<int64_t>(tSimHz));
 		const int64_t preT0 = QpcNow();
 		const bool hasVeh = (GetLocalOrContactVeh(GetLocalPlayerPed()) != nullptr);
 		const bool isSwim = HasLocalPedSwimTask();
@@ -596,15 +598,15 @@ void __cdecl GuardPreRenderWater()
 		if (hasVeh) SyncLocalRootsPreRender(true, false, true); // re-dirty root so CAutomobile::PreRender doors/wheels sync
 	}
 }
-template <size_t Idx> void __cdecl GuardBoolArg(uint8_t flag) { if (g_inSimOnlyTick) return; if (auto f = reinterpret_cast<BoolArgFn>(g_guards[Idx].origTarget)) f(flag); }
-uint8_t __cdecl GuardPlantMgrUpdate(const void *p)     { if (g_inSimOnlyTick) return 1; auto f = reinterpret_cast<VecBoolFn>(g_guards[3].origTarget); return f ? f(p) : 1; }
-uint8_t __cdecl GuardStencilShadowsProc(const void *p) { if (g_inSimOnlyTick) return 0; auto f = reinterpret_cast<VecBoolFn>(g_guards[4].origTarget); return f ? f(p) : 0; }
-void __cdecl GuardAudioZones(uint32_t force, float x, float y, float z) { if (g_inSimOnlyTick) return; if (auto f = reinterpret_cast<AudioZonesFn>(g_guards[13].origTarget)) f(force, x, y, z); }
-void __fastcall GuardPathsStream(void *self, void *, uint8_t force) { if (g_inSimOnlyTick) return; if (auto f = reinterpret_cast<PathsStreamFn>(g_guards[14].origTarget)) f(self, force); }
-void __fastcall GuardInteriorMan(void *self, void *) { if (g_inSimOnlyTick) return; if (auto f = reinterpret_cast<ThisVoidFn>(g_guards[29].origTarget)) f(self); }
+template <size_t Idx> void __cdecl GuardBoolArg(uint8_t flag) { if (g_inSimOnlyTick.load(std::memory_order_relaxed)) return; if (auto f = reinterpret_cast<BoolArgFn>(g_guards[Idx].origTarget)) f(flag); }
+uint8_t __cdecl GuardPlantMgrUpdate(const void *p)     { if (g_inSimOnlyTick.load(std::memory_order_relaxed)) return 1; auto f = reinterpret_cast<VecBoolFn>(g_guards[3].origTarget); return f ? f(p) : 1; }
+uint8_t __cdecl GuardStencilShadowsProc(const void *p) { if (g_inSimOnlyTick.load(std::memory_order_relaxed)) return 0; auto f = reinterpret_cast<VecBoolFn>(g_guards[4].origTarget); return f ? f(p) : 0; }
+void __cdecl GuardAudioZones(uint32_t force, float x, float y, float z) { if (g_inSimOnlyTick.load(std::memory_order_relaxed)) return; if (auto f = reinterpret_cast<AudioZonesFn>(g_guards[13].origTarget)) f(force, x, y, z); }
+void __fastcall GuardPathsStream(void *self, void *, uint8_t force) { if (g_inSimOnlyTick.load(std::memory_order_relaxed)) return; if (auto f = reinterpret_cast<PathsStreamFn>(g_guards[14].origTarget)) f(self, force); }
+void __fastcall GuardInteriorMan(void *self, void *) { if (g_inSimOnlyTick.load(std::memory_order_relaxed)) return; if (auto f = reinterpret_cast<ThisVoidFn>(g_guards[29].origTarget)) f(self); }
 void __fastcall GuardFxUpdate(void *self, void *, void *rwCam, float dt)
 {
-	if (g_inSimOnlyTick) {
+	if (g_inSimOnlyTick.load(std::memory_order_relaxed)) {
 		g_fxAccumDt = (std::min)(0.1f, g_fxAccumDt + ((dt > 0.0f && dt < 0.1f) ? dt : 0.0f));
 		if (rwCam) reinterpret_cast<void(__thiscall *)(void *, void *)>(0x004A9140u)(reinterpret_cast<void *>(0x00A9AE80u), rwCam);
 		return;
@@ -626,8 +628,9 @@ void __cdecl GuardGameProcessEvent()
 		return;
 	}
 	const DebugTimer timer{TickActivity::GameEvent};
-	if (timer.start && g_inSimOnlyTick) ++g_tickTimers.event.simOnly;
-	SubtickGpEventInvoke((g_gpEventChainLen > 0) ? g_gpEventChain[0] : nullptr, g_inSimOnlyTick != 0);
+	const bool simOnly = g_inSimOnlyTick.load(std::memory_order_relaxed);
+	if (timer.start && simOnly) ++g_tickTimers.event.simOnly;
+	SubtickGpEventInvoke((g_gpEventChainLen > 0) ? g_gpEventChain[0] : nullptr, simOnly);
 	--g_inGpEventGuard;
 }
 void __cdecl HookedUpdatePads()
@@ -635,7 +638,7 @@ void __cdecl HookedUpdatePads()
 	const DebugTimer timer{TickActivity::Pads};
 	SubtickScrollBeforeUpdatePads();
 	if (auto f = reinterpret_cast<VoidFn>(g_guards[30].origTarget)) f();
-	SubtickScrollAfterUpdatePads(g_inSimOnlyTick != 0, g_lastRenderSubmitHz);
+	SubtickScrollAfterUpdatePads(g_inSimOnlyTick.load(std::memory_order_relaxed), g_lastRenderSubmitHz.load(std::memory_order_relaxed));
 }
 
 void __cdecl HookedTimerUpdateVariables(float timeElapsed)
@@ -658,7 +661,7 @@ void __cdecl HookedTimerUpdateVariables(float timeElapsed)
 		}
 	} else { g_bypassedIdleFrames = 0; }
 	g_lastTimerUpdateQpc = QpcNow();
-	if (!g_subtickActive || !(timeElapsed > 0.0f)) { ResetTimerCarry(); origFn(timeElapsed); return; }
+	if (!g_subtickActive.load(std::memory_order_relaxed) || !(timeElapsed > 0.0f)) { ResetTimerCarry(); origFn(timeElapsed); return; }
 	uint32_t prevMs = 0, prevNC = 0, msRatio = 0;
 	__try {
 		prevMs = *reinterpret_cast<const uint32_t *>(kTimerTimeInMsAddr);
@@ -776,7 +779,7 @@ void PrepareDuckProcessPed(void *task, void *ped)
 
 uint8_t __fastcall HookedDuckProcessPed(void *task, void *, void *ped)
 {
-	if (g_subtickClampDuck) PrepareDuckProcessPed(task, ped);
+	if (g_subtickClampDuck.load(std::memory_order_relaxed)) PrepareDuckProcessPed(task, ped);
 	auto fn = reinterpret_cast<TaskProcessPedFn>(g_duckOrigTarget);
 	return fn ? fn(task, ped) : 1u;
 }
@@ -785,7 +788,7 @@ uint8_t HandleDuckedStandup(void *pad, int idx, bool &pending)
 {
 	auto orig = reinterpret_cast<PadBoolFn>(g_guards[idx].origTarget);
 	const uint8_t pressed = orig ? orig(pad) : 0u;
-	if (!g_subtickClampDuck || pad != reinterpret_cast<void *>(kPad0Addr)) return pressed;
+	if (!g_subtickClampDuck.load(std::memory_order_relaxed) || pad != reinterpret_cast<void *>(kPad0Addr)) return pressed;
 	if (g_duckDwellUntilQpc > 0) {
 		if (QpcNow() < g_duckDwellUntilQpc) {
 			if (pressed) pending = true;
@@ -937,7 +940,7 @@ void SyncLocalRootsPreRender(bool hasVeh, bool syncPed, bool dirtyVehOnly)
 bool CheckTeleportOrAreaStreamGrace(int64_t nowQpc)
 {
 	__try {
-		const int32_t area = *reinterpret_cast<const int32_t *>(0x00B72914u);
+		const int32_t area = *reinterpret_cast<const int32_t *>(gta::kCurrArea);
 		if (const uint8_t *ped = GetLocalPlayerPed()) {
 			const float *mat = *reinterpret_cast<const float *const *>(ped + 0x14);
 			const float *p   = (mat && reinterpret_cast<uintptr_t>(mat) >= 0x10000u) ? (mat + 12) : reinterpret_cast<const float *>(ped + 0x04);
@@ -945,14 +948,18 @@ bool CheckTeleportOrAreaStreamGrace(int64_t nowQpc)
 				const float dx = p[0] - g_lastPedPos[0], dy = p[1] - g_lastPedPos[1], dz = p[2] - g_lastPedPos[2];
 				const float maxTpD = (std::clamp)(250.0f * ((g_lastPedPosQpc > 0 && nowQpc > g_lastPedPosQpc && g_qpcFreq > 0) ? static_cast<float>(static_cast<double>(nowQpc - g_lastPedPosQpc) / static_cast<double>(g_qpcFreq)) : 0.0f), 15.0f, 65.0f);
 				if ((dx * dx + dy * dy + dz * dz) > maxTpD * maxTpD || area != g_lastCurrArea) {
-					g_streamGraceUntilQpc = nowQpc + (g_qpcFreq * 1500LL) / 1000LL; g_slowIdleLatch = false; g_slowIdleStreak = 0u; g_cpuBoundPed = false;
+					g_streamGraceUntilQpc = nowQpc + (g_qpcFreq * 1500LL) / 1000LL; g_cpuPedLatch.Reset();
 				}
 			}
 			g_lastPedPos[0] = p[0]; g_lastPedPos[1] = p[1]; g_lastPedPos[2] = p[2]; g_lastPedPosQpc = nowQpc;
 			g_lastCurrArea = area; g_hasLastPedPos = true;
 		}
 		if (nowQpc >= g_streamGraceUntilQpc) return false;
-		return (*reinterpret_cast<const int32_t *>(0x008E4CB8u) > 0) || ((g_streamGraceUntilQpc - nowQpc) > (g_qpcFreq * 1200LL) / 1000LL);
+		if (*reinterpret_cast<const int32_t *>(gta::kNumModelsRequested) <= 0) {
+			g_streamGraceUntilQpc = 0;
+			return false;
+		}
+		return true;
 	} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
@@ -978,8 +985,8 @@ void RunSimOnlyIdle()
 	auto *purgeFlag = reinterpret_cast<volatile uint8_t *>(kEnableReqListPurgeAddr);
 	const uint8_t savedPurge = *purgeFlag;
 	if (savedPurge) *purgeFlag = 0;
-	bool changedCycleDis = false; SubtickScrollBeginSubtick(g_lastRenderSubmitHz >= 60u, changedCycleDis);
-	InterlockedExchange(&g_inSimOnlyTick, 1);
+	bool changedCycleDis = false; SubtickScrollBeginSubtick(g_lastRenderSubmitHz.load(std::memory_order_relaxed) >= 60u, changedCycleDis);
+	g_inSimOnlyTick.store(true, std::memory_order_release);
 	__try {
 		CallForeignSafe(kTimerUpdateFn, nullptr);
 		// Call stock CGame::Process during renderless subticks so 0x53E981 detours (MoonLoader, SAMPFUNCS,
@@ -991,7 +998,7 @@ void RunSimOnlyIdle()
 			CallForeignSafe(kAudioEngineServiceFn, reinterpret_cast<void *>(kAudioEngineObj));
 		}
 	} __finally {
-		InterlockedExchange(&g_inSimOnlyTick, 0); SubtickScrollEndSubtick(changedCycleDis);
+		g_inSimOnlyTick.store(false, std::memory_order_release); SubtickScrollEndSubtick(changedCycleDis);
 		if (savedPurge && *purgeFlag == 0) *purgeFlag = savedPurge;
 		EndDebugTimer(TickActivity::Subtick, start);
 	}
@@ -1053,7 +1060,7 @@ void __cdecl HookedIdle(void *param)
 		ReportChainRefusal(g_idleWarnings.exhausted, "idle", kIdleCallSite, curSiteTarget, "rechain limit reached");
 	if (curSiteTarget && curSiteTarget != reinterpret_cast<uintptr_t>(&HookedIdle) && g_idleRechainCount < kMaxRechains) {
 		IdleFn inner = (g_idleChainLen > 0) ? g_idleChain[0] : nullptr;
-		InterlockedExchange(&g_subtickActive, 0); InterlockedExchange(&g_subtickDownsample, 0); InterlockedExchange(&g_subtickClampDuck, 0);
+		g_subtickActive.store(false, std::memory_order_release); g_subtickDownsample.store(false, std::memory_order_release); g_subtickClampDuck.store(false, std::memory_order_release);
 		g_lastActiveMode = 0; ResetClocks();
 		if (inner) inner(param);
 		++g_idleRechainCount; InstallIdleHook(); --g_inHookedIdle;
@@ -1072,35 +1079,30 @@ void __cdecl HookedIdle(void *param)
 	const bool vehicle = GetLocalOrContactVeh(GetLocalPlayerPed()) != nullptr;
 	const uint32_t effPedHz = (vehicle || IsLocalPedSwimmingOnFoot()) ? (std::min)(pedTickHz, 100u) : pedTickHz;
 	const float measHz = DecoupledLoop::Instance().MeasuredSimHz();
-	if (effPedHz > 0u) {
-		const float refHz = static_cast<float>((std::min)(effPedHz, effBaseHz));
-		if (measHz > 1.0f && measHz < refHz * 0.85f) g_cpuBoundPed = true;
-		else if (measHz >= refHz * 0.95f) g_cpuBoundPed = false;
-	} else { g_cpuBoundPed = false; }
-	if (g_lastFullIdleDurQpc > (g_qpcFreq * 12LL) / 1000LL) {
-		g_fastIdleStreak = 0u; if (g_slowIdleStreak < 255u && ++g_slowIdleStreak >= 3u) g_slowIdleLatch = true;
-	} else if (g_lastFullIdleDurQpc > 0 && g_lastFullIdleDurQpc < (g_qpcFreq * 9500LL) / 1000000LL) {
-		g_slowIdleStreak = 0u; if (g_fastIdleStreak < 255u && ++g_fastIdleStreak >= 15u) g_slowIdleLatch = false;
-	}
 	const bool streamGrace = CheckTeleportOrAreaStreamGrace(now0);
 	const bool canSubDown  = wantDown && !streamGrace && CanRunSubtickNow(false);
 	const bool canSubPed   = !streamGrace && CanRunSubtickNow(true);
-	if (!canSubPed) { g_slowIdleLatch = false; g_slowIdleStreak = 0u; g_cpuBoundPed = false; }
+	if (!canSubPed) g_cpuPedLatch.Reset();
+	const bool cpuBoundPed = canSubPed && g_cpuPedLatch.Update(
+		now0, g_qpcFreq, g_lastFullIdleDurQpc, effBaseHz, effPedHz, measHz, WasWorldBudgetClampedRecently());
 	const bool forcedLowTick = (effPedHz > 0u) && (simHz > 0u) && (simHz < effPedHz);
-	const bool wantSubForCpu = (measHz > 1.0f) ? (measHz < static_cast<float>(effPedHz) * 0.90f) : (effPedHz >= effBaseHz);
-	const bool worldSlow = forcedLowTick || (effPedHz > effBaseHz) || (wantSubForCpu && (g_cpuBoundPed || WasWorldBudgetClampedRecently() || g_slowIdleLatch));
+	const bool worldSlow = forcedLowTick || (effPedHz > effBaseHz) || cpuBoundPed;
 	const bool modeDown    = wantDown && canSubDown;
 	const bool modePedTick = !modeDown && g_cfg.cameraInterp && (param != nullptr) && (effPedHz > 0u) && worldSlow && canSubPed;
 	// A 100/100 drive still has a render list and a script drain, even with zero intermediate ticks.
 	const bool batch = vehicle && canSubPed && !modeDown && param && g_cfg.decoupledTick && g_cfg.cameraInterp &&
 	                   VehicleStreamingRate(simHz, effPedHz);
 	if (!modeDown && !modePedTick) {
-		const bool wasActive = (InterlockedCompareExchange(&g_subtickActive, 0, 0) != 0);
-		if (wasActive) InterlockedExchange(&g_subtickExiting, 1);
-		InterlockedExchange(&g_subtickDownsample, 0); InterlockedExchange(&g_subtickClampDuck, 0);
-		g_lastActiveMode = 0; ResetClocks(); RunWorldIdle(origIdle, param, batch); SubtickScrollObserveSlot(false);
-		if (InterlockedExchange(&g_subtickExiting, 0) != 0 || !wasActive) {
-			InterlockedExchange(&g_subtickActive, 0);
+		const bool wasActive = g_subtickActive.load(std::memory_order_acquire);
+		if (wasActive) g_subtickExiting.store(true, std::memory_order_release);
+		g_subtickDownsample.store(false, std::memory_order_release); g_subtickClampDuck.store(false, std::memory_order_release);
+		g_lastActiveMode = 0; ResetClocks();
+		const int64_t tIdle0 = QpcNow();
+		RunWorldIdle(origIdle, param, batch);
+		g_lastFullIdleDurQpc = QpcNow() - tIdle0;
+		SubtickScrollObserveSlot(false);
+		if (g_subtickExiting.exchange(false, std::memory_order_acq_rel) || !wasActive) {
+			g_subtickActive.store(false, std::memory_order_release);
 			if (wasActive) mc::retained::DeactivateLocalLivePose();
 		}
 		--g_inHookedIdle; return;
@@ -1110,14 +1112,17 @@ void __cdecl HookedIdle(void *param)
 		? ((capFps > 0u) ? (std::min)(capFps, simHz) : simHz)
 		: ((capFps > 0u) ? (std::min)(capFps, (std::max)(effBaseHz, 60u)) : (std::max)(effBaseHz, 60u));
 	const uint32_t renderSubmitHz = modeDown ? capFps : pedRenderHz;
-	if (activeMode != g_lastActiveMode || targetSimHz != g_lastTargetSimHz || renderSubmitHz != g_lastRenderSubmitHz) {
-		g_lastActiveMode = activeMode; g_lastTargetSimHz = targetSimHz; g_lastRenderSubmitHz = renderSubmitHz; ResetClocks();
+	if (activeMode != g_lastActiveMode || targetSimHz != g_lastTargetSimHz.load(std::memory_order_relaxed) || renderSubmitHz != g_lastRenderSubmitHz.load(std::memory_order_relaxed)) {
+		g_lastActiveMode = activeMode;
+		g_lastTargetSimHz.store(targetSimHz, std::memory_order_release);
+		g_lastRenderSubmitHz.store(renderSubmitHz, std::memory_order_release);
+		ResetClocks();
 	}
 
-	InterlockedExchange(&g_subtickExiting, 0);
-	InterlockedExchange(&g_subtickActive, 1);
-	InterlockedExchange(&g_subtickDownsample, modeDown ? 1 : 0);
-	InterlockedExchange(&g_subtickClampDuck, (modeDown || (modePedTick && targetSimHz > 100u)) ? 1 : 0);
+	g_subtickExiting.store(false, std::memory_order_release);
+	g_subtickActive.store(true, std::memory_order_release);
+	g_subtickDownsample.store(modeDown, std::memory_order_release);
+	g_subtickClampDuck.store(modeDown || (modePedTick && targetSimHz > 100u), std::memory_order_release);
 	if (g_gpEventRechainCount < kMaxRechains || !g_eventWarnings.exhausted) {
 		const uintptr_t curGp = ReadRel32Target(kCallGameProcessEvent, 0xE8u);
 		if (curGp && curGp != reinterpret_cast<uintptr_t>(&GuardGameProcessEvent)) {
@@ -1316,20 +1321,20 @@ void ShutdownSubtickEngine()
 	if (g_streamStep.observe) SetStreamObserver(false);
 	g_streamStep = {};
 	mc::retained::ResetLocalLivePose();
-	InterlockedExchange(&g_subtickActive, 0); InterlockedExchange(&g_subtickDownsample, 0); InterlockedExchange(&g_subtickClampDuck, 0);
+	g_subtickActive.store(false, std::memory_order_release); g_subtickDownsample.store(false, std::memory_order_release); g_subtickClampDuck.store(false, std::memory_order_release);
 	if (g_waitTimer) { CloseHandle(g_waitTimer); g_waitTimer = nullptr; }
 	if (g_ntTimerBoosted && g_ntSetTimerRes) { ULONG cur = 0; g_ntSetTimerRes(5000, FALSE, &cur); g_ntTimerBoosted = false; }
 	if (g_timerBoosted) { timeEndPeriod(1); g_timerBoosted = false; }
 	g_subtickPaceSleepQpc = 0; g_installed = false;
 }
-bool IsSubtickEngineActive() { return g_subtickActive != 0; }
-bool IsSubtickDownsampleActive() { return g_subtickDownsample != 0; }
-uint32_t GetSubtickRenderHz() { return (g_subtickActive != 0) ? g_lastRenderSubmitHz : 0u; }
-uint32_t GetSubtickTargetHz() { return (g_subtickActive != 0) ? g_lastTargetSimHz : 0u; }
-bool IsInSimOnlyTick() { return g_inSimOnlyTick != 0; }
+bool IsSubtickEngineActive() { return g_subtickActive.load(std::memory_order_acquire); }
+bool IsSubtickDownsampleActive() { return g_subtickDownsample.load(std::memory_order_acquire); }
+uint32_t GetSubtickRenderHz() { return g_subtickActive.load(std::memory_order_acquire) ? g_lastRenderSubmitHz.load(std::memory_order_acquire) : 0u; }
+uint32_t GetSubtickTargetHz() { return g_subtickActive.load(std::memory_order_acquire) ? g_lastTargetSimHz.load(std::memory_order_acquire) : 0u; }
+bool IsInSimOnlyTick() { return g_inSimOnlyTick.load(std::memory_order_acquire); }
 int64_t ConsumeSubtickPaceSleepQpc() { const int64_t v = g_subtickPaceSleepQpc; g_subtickPaceSleepQpc = 0; return v; }
-bool IsSubtickExiting() { return InterlockedCompareExchange(&g_subtickExiting, 0, 0) != 0; }
-bool ConsumeSubtickExit() { return InterlockedExchange(&g_subtickExiting, 0) != 0; }
-void FinishSubtickExit() { InterlockedExchange(&g_subtickActive, 0); }
+bool IsSubtickExiting() { return g_subtickExiting.load(std::memory_order_acquire); }
+bool ConsumeSubtickExit() { return g_subtickExiting.exchange(false, std::memory_order_acq_rel); }
+void FinishSubtickExit() { g_subtickActive.store(false, std::memory_order_release); }
 
 } // namespace mc::sim

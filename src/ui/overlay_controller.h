@@ -21,10 +21,6 @@ bool HandleOverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 void SetHudTgLinkRect(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t sw, int32_t sh);
 bool IsHudTgLinkHovered();
 
-// Extended 3-line diagnostic HUD toggle (for /mc debug overlay inspection).
-bool UiIsDebugHud();
-void UiSetDebugHud(bool on);
-
 // Internal hooks between overlay_controller.cpp and overlay_commands.cpp.
 bool TryRegisterMcCommand();
 bool IsMcCommandRegistered();

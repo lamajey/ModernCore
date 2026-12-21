@@ -5,6 +5,7 @@
 #include "../core/config.h"
 #include "../core/debug_diag.h"
 #include "../core/debug_session.h"
+#include "../core/gta_addrs.h"
 #include "../core/issue_reporter.h"
 #include "../core/log.h"
 #include "../core/patch.h"
@@ -29,7 +30,7 @@ static constexpr const char *const kSocialUrls[4] = {
 	"https://t.me/softik_inquisitor",
 	"https://www.youtube.com/@softikq",
 	"https://www.tiktok.com/@softik_inquisitor",
-	"https://discord.gg/jhhMMRGEu",
+	"https://discord.gg/a9tQ66UfpX",
 };
 
 using D3DCursorVisFn = bool (*)();
@@ -49,6 +50,7 @@ bool                   g_f12PollWasDown    = false;
 // Balanced, CEF/SA-MP-safe cursor & GTA mouse lock state (MainThread only).
 bool                   g_cursorLocked      = false;
 bool                   g_patchedGtaMouse   = false;
+bool                   g_patched6194A0     = false;
 int                    g_cursorShowAdds    = 0;
 int                    g_hideCursorFrames  = 0;
 uint8_t                g_orig541DF5[5]     = {};
@@ -59,12 +61,11 @@ uint8_t                g_orig6194A0[1]     = {};
 std::atomic<int32_t>   g_hudTgX0{ 0 }, g_hudTgY0{ 0 }, g_hudTgX1{ 0 }, g_hudTgY1{ 0 }, g_hudTgSw{ 0 }, g_hudTgSh{ 0 };
 std::atomic<bool>      g_hudTgHovered{ false };
 std::atomic<ULONGLONG> g_lastTgOpenMs{ 0 };
-std::atomic<bool>      g_debugHud{ false };
 
 void PublishState()
 {
 	g_st.hudVisible = UiIsHudVisible();
-	g_st.debugHud   = g_debugHud.load(std::memory_order_relaxed);
+	strcpy_s(g_st.hudToggleKeyName, g_cfg.hudToggleKeyName);
 	strcpy_s(g_st.chatCommandName, g_cfg.chatCommandName);
 	PublishDrawerRenderState(g_st);
 }
@@ -95,8 +96,9 @@ bool IsCursorVisibleNow()
 
 void SetDiMouseAcquired(bool acquire)
 {
+	if (!IsGta10US()) return;
 	__try {
-		auto *psGlobal = *reinterpret_cast<uint8_t *const *>(0x00C17054u);
+		auto *psGlobal = *reinterpret_cast<uint8_t *const *>(gta::kPsGlobalPtr);
 		if (!psGlobal) return;
 		void *mouse = *reinterpret_cast<void *const *>(psGlobal + 0x1Cu);
 		if (!mouse) return;
@@ -168,14 +170,17 @@ void RestoreGtaMousePatches()
 	static constexpr uint8_t kSkip4[4] = { 0x33, 0xC0, 0x0F, 0x84 };
 	static constexpr uint8_t kRet1[1]  = { 0xC3 };
 	// Only overwrite sites that still hold our injected bytes (never clobber SA-MP/CEF patches).
-	PatchBytes(0x00541DF5u, kNop5, g_orig541DF5, 5);
-	PatchBytes(0x0053F417u, kNop5, g_orig53F417, 5);
-	PatchBytes(0x0053F41Fu, kSkip4, g_orig53F41F, 4);
-	PatchBytes(0x006194A0u, kRet1, g_orig6194A0, 1);
+	PatchBytes(gta::kPadMouseLock3, kNop5, g_orig541DF5, 5);
+	PatchBytes(gta::kPadMouseLock1, kNop5, g_orig53F417, 5);
+	PatchBytes(gta::kPadMouseLock2, kSkip4, g_orig53F41F, 4);
+	if (g_patched6194A0) {
+		PatchBytes(gta::kRsMouseSetPos, kRet1, g_orig6194A0, 1);
+		g_patched6194A0 = false;
+	}
 	__try {
-		*reinterpret_cast<uint32_t *>(0x00B73424u) = 0;
-		*reinterpret_cast<uint32_t *>(0x00B73428u) = 0;
-		reinterpret_cast<void(__cdecl *)()>(0x00541BD0u)();
+		*reinterpret_cast<uint32_t *>(gta::kPadMouseDeltaX) = 0;
+		*reinterpret_cast<uint32_t *>(gta::kPadMouseDeltaY) = 0;
+		reinterpret_cast<void(__cdecl *)()>(gta::kPadClearMouseHistory)();
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
 	SetDiMouseAcquired(true);
@@ -208,10 +213,10 @@ void ApplyMenuCursorLock(bool lock)
 		const bool extUiNow = IsExternalUiActive();
 		if (!g_patchedGtaMouse && IsGta10US() && !extUiNow) {
 			uint8_t cur541DF5[5]{}, cur53F417[5]{}, cur53F41F[4]{}, cur6194A0[1]{};
-			if (SafeReadBytes(reinterpret_cast<const void *>(0x00541DF5u), cur541DF5, 5) &&
-			    SafeReadBytes(reinterpret_cast<const void *>(0x0053F417u), cur53F417, 5) &&
-			    SafeReadBytes(reinterpret_cast<const void *>(0x0053F41Fu), cur53F41F, 4) &&
-			    SafeReadBytes(reinterpret_cast<const void *>(0x006194A0u), cur6194A0, 1)) {
+			if (SafeReadBytes(reinterpret_cast<const void *>(gta::kPadMouseLock3), cur541DF5, 5) &&
+			    SafeReadBytes(reinterpret_cast<const void *>(gta::kPadMouseLock1), cur53F417, 5) &&
+			    SafeReadBytes(reinterpret_cast<const void *>(gta::kPadMouseLock2), cur53F41F, 4) &&
+			    SafeReadBytes(reinterpret_cast<const void *>(gta::kRsMouseSetPos), cur6194A0, 1)) {
 				// Only patch GTA mouse lock when SA-MP / CEF hasn't already NOPed 0x53F417.
 				const bool alreadyLockedByMod = (cur53F417[0] == 0x90u || cur541DF5[0] == 0x90u);
 				if (!alreadyLockedByMod) {
@@ -223,14 +228,18 @@ void ApplyMenuCursorLock(bool lock)
 					static constexpr uint8_t kNop5[5]  = { 0x90, 0x90, 0x90, 0x90, 0x90 };
 					static constexpr uint8_t kSkip4[4] = { 0x33, 0xC0, 0x0F, 0x84 };
 					static constexpr uint8_t kRet1[1]  = { 0xC3 };
-					PatchBytes(0x00541DF5u, nullptr, kNop5, 5);
-					PatchBytes(0x0053F417u, nullptr, kNop5, 5);
-					PatchBytes(0x0053F41Fu, nullptr, kSkip4, 4);
-					PatchBytes(0x006194A0u, nullptr, kRet1, 1);
+					PatchBytes(gta::kPadMouseLock3, cur541DF5, kNop5, 5);
+					PatchBytes(gta::kPadMouseLock1, cur53F417, kNop5, 5);
+					PatchBytes(gta::kPadMouseLock2, cur53F41F, kSkip4, 4);
+					// Vanilla GTA:SA 1.0 US RsMouseSetPos (0x006194A0) is a 5-byte tail-jump `E9 4B BF 12 00`
+					// (`jmp psMouseSetPos`). Replacing only byte 0 (`E9 -> C3`) matches SA-MP's own cursor lock
+					// and preserves bytes 1..4 (vanilla target or external detour rel32) intact on restore.
+					g_patched6194A0 = (cur6194A0[0] != 0xC3u) &&
+					                  PatchBytes(gta::kRsMouseSetPos, cur6194A0, kRet1, 1);
 					__try {
-						*reinterpret_cast<uint32_t *>(0x00B73424u) = 0;
-						*reinterpret_cast<uint32_t *>(0x00B73428u) = 0;
-						reinterpret_cast<void(__cdecl *)()>(0x00541BD0u)(); // CPad::ClearMouseHistory
+						*reinterpret_cast<uint32_t *>(gta::kPadMouseDeltaX) = 0;
+						*reinterpret_cast<uint32_t *>(gta::kPadMouseDeltaY) = 0;
+						reinterpret_cast<void(__cdecl *)()>(gta::kPadClearMouseHistory)(); // CPad::ClearMouseHistory
 					} __except (EXCEPTION_EXECUTE_HANDLER) {
 					}
 					SetDiMouseAcquired(false);
@@ -257,10 +266,10 @@ bool IsLocalPlayerSpawned()
 {
 	if (!IsGta10US()) return true;
 	__try {
-		if (*reinterpret_cast<const int *>(0x00C8D4C0u) != 9 || *reinterpret_cast<const uint8_t *>(0x00BA67A4u) != 0) return false;
-		const auto *ped = *reinterpret_cast<const uint8_t *const *>(0x00B7CD98u);
+		if (*reinterpret_cast<const int *>(gta::kGameState) != 9 || *reinterpret_cast<const uint8_t *>(gta::kFrontEndMenuActive) != 0) return false;
+		const auto *ped = *reinterpret_cast<const uint8_t *const *>(gta::kPlayersArrayPed);
 		if (!ped || *reinterpret_cast<const float *>(ped + 0x540u) <= 0.0f) return false;
-		const auto *cObj = reinterpret_cast<const uint8_t *>(0x00B6F028u);
+		const auto *cObj = reinterpret_cast<const uint8_t *>(gta::kTheCamera);
 		if (cObj[0x03Du] != 0) return false;
 		const uint8_t *cam = cObj + 0x174u + static_cast<size_t>((cObj[0x059u] < 3u) ? cObj[0x059u] : 0u) * 0x238u;
 		const int16_t mode = *reinterpret_cast<const int16_t *>(cam + 0x00Cu);
@@ -311,7 +320,7 @@ bool BuildCurrentLayout(uint32_t sw, uint32_t sh, DrawerLayout &lo)
 
 bool HitTestHudTg(HWND hwnd, int32_t cx, int32_t cy)
 {
-	if (!UiIsHudVisible() && !g_debugHud.load(std::memory_order_relaxed)) return false;
+	if (!UiIsHudVisible()) return false;
 	const int32_t x0 = g_hudTgX0.load(std::memory_order_relaxed);
 	const int32_t y0 = g_hudTgY0.load(std::memory_order_relaxed);
 	const int32_t x1 = g_hudTgX1.load(std::memory_order_relaxed);
@@ -458,8 +467,8 @@ void UpdateHoverAt(const DrawerLayout &lo, float mx, float my)
 			g_st.hoverInputRow = i;
 			return;
 		}
-		if (d.kind == ControlKind::Segment3 || d.kind == ControlKind::Segment2) {
-			const int32_t cnt = (d.kind == ControlKind::Segment3) ? 3 : 2;
+		if (d.kind == ControlKind::Segment3) {
+			constexpr int32_t cnt = 3;
 			for (int32_t k = 0; k < cnt; ++k) {
 				if (rl.segRect[k].Contains(mx, my)) {
 					g_st.hoverSegIdx = k;
@@ -578,8 +587,8 @@ bool HandleMenuMouseMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 					SetCapture(hwnd);
 					ApplySliderAtX(i, lo, mx, false);
 				}
-			} else if (d.kind == ControlKind::Segment3 || d.kind == ControlKind::Segment2) {
-				const int32_t cnt = (d.kind == ControlKind::Segment3) ? 3 : 2;
+			} else if (d.kind == ControlKind::Segment3) {
+				constexpr int32_t cnt = 3;
 				int32_t picked = -1;
 				for (int32_t k = 0; k < cnt; ++k) {
 					if (rl.segRect[k].Contains(mx, my)) { picked = k; break; }
@@ -634,7 +643,8 @@ bool HandleMenuMouseMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 bool HandleMenuKeyMsg(UINT msg, WPARAM wp, LPARAM lp)
 {
 	const bool open = UiIsMenuOpen();
-	const bool editingCommand = open && g_st.editRow == static_cast<int32_t>(SettingId::ChatCommand);
+	const bool editingAnyField = open && g_st.editRow >= 0;
+	const bool editingCommand = editingAnyField && g_st.editRow == static_cast<int32_t>(SettingId::ChatCommand);
 	const ULONGLONG now = GetTickCount64();
 
 	if (g_swallowEscUntilMs > now && wp == VK_ESCAPE &&
@@ -661,7 +671,7 @@ bool HandleMenuKeyMsg(UINT msg, WPARAM wp, LPARAM lp)
 			}
 			return true;
 		}
-		if (!editingCommand && g_cfg.hudToggleVk != 0u &&
+		if (!editingAnyField && g_cfg.hudToggleVk != 0u &&
 		    wp == static_cast<WPARAM>(g_cfg.hudToggleVk) && !(lp & (1 << 29))) {
 			if (!(lp & (1 << 30)) && (now - g_lastToggleMs) >= 180u) {
 				SetMenuOpen(!open);
@@ -767,11 +777,11 @@ bool FilterQueuedInputMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		if (UiIsMenuOpen())
 			return HandleMenuMouseMsg(hwnd, msg, wp, lp);
 		if (msg == WM_MOUSEMOVE) {
-			const bool hit = (UiIsHudVisible() || g_debugHud.load(std::memory_order_relaxed)) &&
+			const bool hit = UiIsHudVisible() &&
 			                 HitTestHudTg(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
 			g_hudTgHovered.store(hit && IsCursorVisibleNow(), std::memory_order_relaxed);
 		} else if (msg == WM_LBUTTONDOWN) {
-			if ((UiIsHudVisible() || g_debugHud.load(std::memory_order_relaxed)) &&
+			if (UiIsHudVisible() &&
 			    HitTestHudTg(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp)) && IsCursorVisibleNow()) {
 				TryOpenTgUrl();
 				return true;
@@ -874,8 +884,7 @@ void TickOverlayController()
 		const bool nowF12 = !altDn && (g_cfg.hudToggleVk != 0u) &&
 		                    ((GetAsyncKeyState(static_cast<int>(g_cfg.hudToggleVk)) & 0x8000) != 0);
 
-		if (nowF12 && !g_f12PollWasDown && fgOk && !g_st.bindingKey &&
-		    g_st.editRow != static_cast<int32_t>(SettingId::ChatCommand)) {
+		if (nowF12 && !g_f12PollWasDown && fgOk && !g_st.bindingKey && g_st.editRow < 0) {
 			const ULONGLONG now64 = GetTickCount64();
 			if ((now64 - g_lastToggleMs) >= 180u) {
 				SetMenuOpen(!UiIsMenuOpen());
@@ -978,16 +987,6 @@ void SetHudTgLinkRect(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t sw
 bool IsHudTgLinkHovered()
 {
 	return g_hudTgHovered.load(std::memory_order_relaxed);
-}
-
-bool UiIsDebugHud()
-{
-	return g_debugHud.load(std::memory_order_relaxed);
-}
-
-void UiSetDebugHud(bool on)
-{
-	g_debugHud.store(on, std::memory_order_relaxed);
 }
 
 } // namespace mc::ui

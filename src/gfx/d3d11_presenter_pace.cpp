@@ -9,6 +9,7 @@
 #include "../core/frame_spikes.h"
 #include "../core/issue_reporter.h"
 #include "../core/log.h"
+#include "../core/local_live_pose_iface.h"
 #include "../core/sentinel.h"
 #include "../core/telemetry.h"
 
@@ -236,8 +237,11 @@ bool D3D11Presenter::ExecuteDecoupledReplay(bool sleepIfIdle, bool awaitingShade
 		DebugSessionRecordReplaySkip(7u);
 		return false;
 	}
-	const bool hasLive = g_cfg.cameraInterp && m_liveViewFn &&
-	                     m_liveViewFn(liveView, subTickAlpha, projScale, radarDYaw, replaySchedule.lastEvalQpc, m_replayFrameId);
+	const auto liveFn = m_liveViewFn.load(std::memory_order_acquire);
+	if (g_cfg.cameraInterp && liveFn && m_replaySlot >= 0)
+		mc::retained::BeginRtLocalLivePoseFrame(replaySchedule.lastEvalQpc, m_cmdBufs[m_replaySlot].FrameSeq());
+	const bool hasLive = g_cfg.cameraInterp && liveFn &&
+	                     liveFn(liveView, subTickAlpha, projScale, radarDYaw, replaySchedule.lastEvalQpc, m_replayFrameId);
 	if (!hasLive) {
 		DebugSessionRecordReplaySkip(4u);
 		if (sleepIfIdle) WaitForSingleObject(m_evWake, 8);
@@ -325,7 +329,7 @@ HRESULT D3D11Presenter::PresentSwapChain(UINT flags, bool fromReplay, bool recor
 	if (hr == DXGI_ERROR_INVALID_CALL) {
 		const bool isFs = m_isExclusiveFs.load(std::memory_order_acquire);
 		if (isFs) m_fseSyncDue.store(true, std::memory_order_release);
-		if (flags & DXGI_PRESENT_ALLOW_TEARING) m_noTearFrames.store(3, std::memory_order_release);
+		if (flags & DXGI_PRESENT_ALLOW_TEARING) ArmNoTearWindow();
 		Diag().dxgiErr.fetch_add(1u, std::memory_order_relaxed);
 		static uint32_t s_presWarn = 0u;
 		if (s_presWarn < 8u) {
@@ -345,7 +349,7 @@ HRESULT D3D11Presenter::PresentSwapChain(UINT flags, bool fromReplay, bool recor
 			BOOL actualFs = FALSE;
 			if (m_cachedFocused && SUCCEEDED(m_swapChain->GetFullscreenState(&actualFs, nullptr)) && !actualFs) {
 				m_isExclusiveFs.store(false, std::memory_order_release);
-				m_noTearFrames.store(4, std::memory_order_release);
+				ArmNoTearWindow();
 				m_fseExternalDrop.store(true, std::memory_order_release);
 				m_fseOverlayActive.store(true, std::memory_order_release);
 			}
@@ -358,7 +362,7 @@ HRESULT D3D11Presenter::PresentSwapChain(UINT flags, bool fromReplay, bool recor
 				if (SUCCEEDED(m_swapChain->GetFullscreenState(&actualFs, nullptr)) && !actualFs) {
 					if (m_cachedFocused) {
 						m_isExclusiveFs.store(false, std::memory_order_release);
-						m_noTearFrames.store(4, std::memory_order_release);
+						ArmNoTearWindow();
 						m_fseExternalDrop.store(true, std::memory_order_release);
 						m_fseOverlayActive.store(true, std::memory_order_release);
 					}
@@ -669,7 +673,7 @@ bool D3D11Presenter::EnqueueStaticTexUpload(D11Surface9 *owner, ID3D11Texture2D 
 	owner->AddRefPrivate();
 	StaticTexUpload op{ owner, tex, bufPtr, sharedBlk, subres, x, y, w, h, rowPitch, bytes, isBC, ownsData };
 	AcquireSRWLockExclusive(&m_staticUpLock);
-	m_staticUpQ.push_back(op);
+	PushStaticUploadLocked(op);
 	m_staticUpBytes.fetch_add(bytes, std::memory_order_relaxed);
 	m_hasStaticUploads.store(true, std::memory_order_release);
 	ReleaseSRWLockExclusive(&m_staticUpLock);
@@ -695,7 +699,7 @@ bool D3D11Presenter::EnqueueStaticTexUploadConverted(D11Surface9 *owner, ID3D11T
 	owner->AddRefPrivate();
 	StaticTexUpload op{ owner, tex, copy, nullptr, subres, x, y, w, h, rowPitch, bytes, false, true };
 	AcquireSRWLockExclusive(&m_staticUpLock);
-	m_staticUpQ.push_back(op);
+	PushStaticUploadLocked(op);
 	m_staticUpBytes.fetch_add(bytes, std::memory_order_relaxed);
 	m_hasStaticUploads.store(true, std::memory_order_release);
 	ReleaseSRWLockExclusive(&m_staticUpLock);
@@ -714,14 +718,12 @@ void D3D11Presenter::DrainStaticTexUploads(int64_t budgetQpc, bool interleaveRep
 	for (;;) {
 		StaticTexUpload op{};
 		AcquireSRWLockExclusive(&m_staticUpLock);
-		if (m_staticUpQ.empty()) {
+		if (!PopStaticUploadLocked(op)) {
 			m_hasStaticUploads.store(false, std::memory_order_release);
 			ReleaseSRWLockExclusive(&m_staticUpLock);
 			return;
 		}
-		op = m_staticUpQ.front();
-		m_staticUpQ.pop_front();
-		if (m_staticUpQ.empty())
+		if (m_staticUpCount == 0u)
 			m_hasStaticUploads.store(false, std::memory_order_release);
 		ReleaseSRWLockExclusive(&m_staticUpLock);
 
@@ -758,13 +760,20 @@ void D3D11Presenter::DrainStaticTexUploads(int64_t budgetQpc, bool interleaveRep
 
 void D3D11Presenter::DiscardStaticTexUploads()
 {
-	std::deque<StaticTexUpload> local;
+	std::vector<StaticTexUpload> local;
+	size_t head = 0, count = 0;
 	AcquireSRWLockExclusive(&m_staticUpLock);
-	local.swap(m_staticUpQ);
+	local.swap(m_staticUpBuf);
+	head  = m_staticUpHead;
+	count = m_staticUpCount;
+	m_staticUpHead  = 0;
+	m_staticUpCount = 0;
 	m_hasStaticUploads.store(false, std::memory_order_release);
 	m_staticUpBytes.store(0, std::memory_order_relaxed);
 	ReleaseSRWLockExclusive(&m_staticUpLock);
-	for (auto &op : local) {
+	const size_t cap = local.size();
+	for (size_t i = 0; i < count && cap > 0u; ++i) {
+		auto &op = local[(head + i) % cap];
 		if (op.ownsData) delete[] op.data;
 		else { if (op.sharedBlk) op.sharedBlk->Release(); if (op.owner) op.owner->ReleaseInflightUpload(); }
 		if (op.owner) op.owner->ReleasePrivate();
@@ -817,7 +826,7 @@ void D3D11Presenter::FinishSwapResize(HRESULT hr, UINT width, UINT height)
 	if (SUCCEEDED(hr)) {
 		m_swapW = width;
 		m_swapH = height;
-		m_noTearFrames.store(4, std::memory_order_release);
+		ArmNoTearWindow();
 		RecordLifecycle(LifecycleEvent::Resize, width, height);
 		return;
 	}
@@ -937,11 +946,22 @@ void D3D11Presenter::SyncExclusiveFullscreenMain(bool forceCheck, bool forceExit
 		} else if (m_isExclusiveFs.load(std::memory_order_acquire)) {
 			// Stage 1 in FSE: exit & re-enter exclusive fullscreen + ResizeBuffers to reclaim hardware flip tearing.
 			if (PauseForMainThreadSwapOp()) {
-				m_swapChain->SetFullscreenState(FALSE, nullptr);
-				m_swapChain->ResizeBuffers(SwapBufferCount(), m_swapW, m_swapH, DXGI_FORMAT_B8G8R8A8_UNORM, m_swapChainFlags);
-				m_isExclusiveFs.store(false, std::memory_order_release);
+				UINT tw = m_swapW, th = m_swapH;
+				const auto ex = ExitExclusive(*m_swapChain, true, SwapBufferCount(), tw, th, m_swapChainFlags, m_swapChainFlags,
+				                              [](UINT &, UINT &) {});
+				if (ex.DeviceLost()) {
+					NoteSwapChainLoss("VsyncExitFSE", ex.LossHr());
+				} else if (ex.ModeInProgress()) {
+					m_fseSyncDue.store(true, std::memory_order_release);
+				} else if (ex.NeedsRecreate()) {
+					m_isExclusiveFs.store(false, std::memory_order_release);
+					m_needSwapRecreate.store(true, std::memory_order_release);
+					m_fseSyncDue.store(true, std::memory_order_release);
+				} else {
+					m_isExclusiveFs.store(false, std::memory_order_release);
+					forceCheck = true;
+				}
 				ResumeFromMainThreadSwapOp();
-				forceCheck = true;
 			}
 		} else {
 			// Stage 1 in Borderless Flip: re-assert exact full-monitor borderless rect + force ResizeBuffers to re-promote DWM Independent Flip.
@@ -1073,7 +1093,7 @@ void D3D11Presenter::SyncExclusiveFullscreenMain(bool forceCheck, bool forceExit
 		if (fseAct == FseSyncAction::kYieldExternalOverlay) {
 			const uint64_t backoffMs = m_fseDropState.OnExternalDrop(nowMs);
 			m_isExclusiveFs.store(false, std::memory_order_release);
-			m_noTearFrames.store(4, std::memory_order_release);
+			ArmNoTearWindow();
 			m_fseRetryAfterMs = nowMs + backoffMs;
 			m_fseOverlayActive.store(true, std::memory_order_release);
 			LogInfo("D3D11Presenter: external overlay dropped FSE while focused -> yielding to Borderless Flip for %llu ms",
@@ -1148,17 +1168,39 @@ void D3D11Presenter::SyncExclusiveFullscreenMain(bool forceCheck, bool forceExit
 			}
 		} else {
 			m_fseDropState.Reset(); m_fseOverlayActive.store(false, std::memory_order_release);
-			if (fseAct == FseSyncAction::kExitFse)
-				m_swapChain->SetFullscreenState(FALSE, nullptr);
 			const UINT noModeFlags = m_swapChainFlags & ~DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-			if (SUCCEEDED(m_swapChain->ResizeBuffers(SwapBufferCount(), m_swapW, m_swapH, DXGI_FORMAT_B8G8R8A8_UNORM, noModeFlags))) m_swapChainFlags = noModeFlags;
-			else m_swapChain->ResizeBuffers(SwapBufferCount(), m_swapW, m_swapH, DXGI_FORMAT_B8G8R8A8_UNORM, m_swapChainFlags);
-			RefreshDisplayHz();
-			m_isExclusiveFs.store(false, std::memory_order_release); m_noTearFrames.store(4, std::memory_order_release);
-			DebugSessionRecordSwapMeta(m_swapW, m_swapH, SwapBufferCount(), m_curMaxLatency, m_swapChainHasTearing, false, m_hasWaitableLatency, IsVirtualGpu(), !IsVirtualGpu());
-			DebugSessionRecordResetEvent(m_swapW, m_swapH, true, false, 0u, "ExitFSE");
-			m_fseRetryAfterMs = ComputeFseExitCooldownMs(forceExit, cfgFse, nowMs); exitedFse = true;
-			LogInfo("D3D11Presenter: exited True Exclusive Fullscreen -> Borderless Flip (MainThread)");
+			UINT exitW = m_swapW, exitH = m_swapH;
+			const auto ex = ExitExclusive(
+				*m_swapChain, fseAct == FseSyncAction::kExitFse, SwapBufferCount(), exitW, exitH,
+				m_swapChainFlags, noModeFlags, [&](UINT &rw, UINT &rh) {
+					RECT cr{};
+					if (m_hwnd && !IsIconic(m_hwnd) && GetClientRect(m_hwnd, &cr)) {
+						const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
+						if (cw >= 64 && ch >= 64) { rw = static_cast<UINT>(cw); rh = static_cast<UINT>(ch); }
+					}
+				});
+			if (ex.DeviceLost()) {
+				NoteSwapChainLoss("ExitFSE", ex.LossHr());
+			} else if (ex.ModeInProgress()) {
+				m_fseSyncDue.store(true, std::memory_order_release);
+				LogWarn("D3D11Presenter: ExitFSE deferred (DXGI_STATUS_MODE_CHANGE_IN_PROGRESS)");
+			} else {
+				if (ex.Succeeded()) {
+					m_swapW = exitW; m_swapH = exitH; m_swapChainFlags = ex.flags;
+				} else {
+					m_needSwapRecreate.store(true, std::memory_order_release);
+					m_fseSyncDue.store(true, std::memory_order_release);
+					LogWarn("D3D11Presenter: ExitFSE resize failed (mode=0x%08X resize=0x%08X) -> scheduling swapchain recreate",
+					        static_cast<unsigned>(ex.mode), static_cast<unsigned>(ex.resize));
+				}
+				RefreshDisplayHz();
+				m_isExclusiveFs.store(false, std::memory_order_release); ArmNoTearWindow();
+				DebugSessionRecordSwapMeta(m_swapW, m_swapH, SwapBufferCount(), m_curMaxLatency, m_swapChainHasTearing, false, m_hasWaitableLatency, IsVirtualGpu(), !IsVirtualGpu());
+				DebugSessionRecordResetEvent(m_swapW, m_swapH, true, false, static_cast<uint32_t>(ex.resize), "ExitFSE");
+				m_fseRetryAfterMs = ComputeFseExitCooldownMs(forceExit, cfgFse, nowMs); exitedFse = true;
+				LogInfo("D3D11Presenter: exited True Exclusive Fullscreen -> Borderless Flip (MainThread, %ux%u, rb=0x%08X)",
+				        m_swapW, m_swapH, static_cast<unsigned>(ex.resize));
+			}
 		}
 	}
 
@@ -1207,7 +1249,8 @@ void D3D11Presenter::ExecuteOffscreenCmdSync(FrameCmdBuffer &buf, ID3D11RenderTa
 
 bool D3D11Presenter::RefreshStaleSimPresent(const WorkItem &wi, bool simCanDirectBb, bool endGpuQ)
 {
-	if (!m_liveViewFn || !wi.mainRtv || !wi.colorSrv)
+	const auto liveFn = m_liveViewFn.load(std::memory_order_acquire);
+	if (!liveFn || !wi.mainRtv || !wi.colorSrv)
 		return false;
 	LARGE_INTEGER tFresh{};
 	QueryPerformanceCounter(&tFresh);
@@ -1218,7 +1261,7 @@ bool D3D11Presenter::RefreshStaleSimPresent(const WorkItem &wi, bool simCanDirec
 	m_presentSchedule.lastEvalQpc = evalQpc;
 	D3DMATRIX freshView{};
 	float freshAlpha = 1.0f, freshProj = 1.0f, freshRadar = 0.0f;
-	if (!m_liveViewFn(freshView, freshAlpha, freshProj, freshRadar, evalQpc, wi.frameId))
+	if (!liveFn(freshView, freshAlpha, freshProj, freshRadar, evalQpc, wi.frameId))
 		return false;
 	const bool repDirect = m_exec.Execute(m_cmdBufs[wi.slot], true, &freshView, wi.mainRtv,
 	                                      simCanDirectBb ? m_bbRtv : nullptr, simCanDirectBb ? m_bbTex : nullptr,

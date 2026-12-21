@@ -209,9 +209,13 @@ bool D3D11Executor::Init(ID3D11Device *dev, ID3D11DeviceContext *ctx, HybridChec
 
 	ResetDefaultState();
 	// On virtual WDDM GPUs (Parallels/VMware) and Apple Metal (DXMT), use safe 2-slot D3D11_USAGE_DEFAULT SRV rings;
-	// on Wine's legacy OpenGL wined3d.dll (when D3DMetal falls back for 32-bit), skip RetainedGpu (wined3d corrupts raw ByteAddressBuffer pulls).
-	const bool isLowEndIgpu = !m_isDiscreteGpu && (adVramMb > 0u && adVramMb < 512u); if (isLowEndIgpu) m_anisoTier = 0u;
-	m_retainedReady = !IsD3d11UsingWineD3d() && m_retained.Init(m_dev, m_ctx, m_isVirtualGpu || m_isAppleMetal, isLowEndIgpu);
+	// on Wine's legacy OpenGL wined3d.dll or legacy Intel HD FL 11.0 <=64MB (0x887A0020 TDR on 227MB Mega-VB/CS UAV),
+	// skip RetainedGpu while leaving discrete FL 11.0 hardware GPUs untouched.
+	m_isLowEndIgpu = !m_isDiscreteGpu && (adVid == 0x8086u || adVramMb < 512u);
+	if (m_isLowEndIgpu) m_anisoTier = 0u;
+	const bool skipRetainedLegacyIntel = (adVid == 0x8086u && m_dev->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_1 && adVramMb <= 64u);
+	m_retainedReady = !IsD3d11UsingWineD3d() && !skipRetainedLegacyIntel &&
+	                  m_retained.Init(m_dev, m_ctx, m_isVirtualGpu || m_isAppleMetal, m_isLowEndIgpu);
 	if (m_retainedReady) m_retained.SetMipGenPipeline(m_shaders.vsBlit, m_shaders.psBlit, m_blitPointSmp, m_blitBlend, m_blitDs, m_blitRast); m_worldText.Init(m_dev, m_isVirtualGpu || m_isAppleMetal);
 	m_hbao.Init(m_dev);
 	m_world2d.Init(m_dev);
@@ -926,9 +930,23 @@ D3D11Executor::MainTargetInfo D3D11Executor::AnalyzeMainTarget(const FrameCmdBuf
 			if (scanOnMain) noteMainWriteForCf();
 			bool flatUp2d = false;
 			if (scanOnMain && !scanStencilEn && IsRhwPosAtZero(scanDecl, scanFvf)) {
-				const uint32_t vOff = (hdr->op == CmdOp::DrawUP) ? static_cast<const CmdDrawUP *>(pay)->arenaOff : static_cast<const CmdDrawIndexedUP *>(pay)->vertArenaOff;
-				const uint32_t vLen = (hdr->op == CmdOp::DrawUP) ? static_cast<const CmdDrawUP *>(pay)->vertBytes : static_cast<const CmdDrawIndexedUP *>(pay)->vertBytes;
-				if (vLen >= 16u) if (const auto *vf = reinterpret_cast<const float *>(buf.ArenaPtr(vOff))) flatUp2d = (vf[2] <= 1e-4f || fabsf(vf[3] - 1.0f) < 1e-3f);
+				const bool isUp = (hdr->op == CmdOp::DrawUP);
+				const uint32_t vOff = isUp ? static_cast<const CmdDrawUP *>(pay)->arenaOff : static_cast<const CmdDrawIndexedUP *>(pay)->vertArenaOff;
+				const uint32_t vLen = isUp ? static_cast<const CmdDrawUP *>(pay)->vertBytes : static_cast<const CmdDrawIndexedUP *>(pay)->vertBytes;
+				const uint32_t vStr = isUp ? static_cast<const CmdDrawUP *>(pay)->stride : static_cast<const CmdDrawIndexedUP *>(pay)->stride;
+				if (vLen >= 16u && vStr >= 16u) {
+					const uint32_t vCnt = vLen / vStr;
+					if (vCnt > 0u && vCnt <= 64u) {
+						if (const uint8_t *vp = buf.ArenaPtr(vOff)) {
+							bool allFlatZ = true;
+							for (uint32_t vi = 0u; vi < vCnt; ++vi) {
+								const auto *vf = reinterpret_cast<const float *>(vp + vi * vStr);
+								if (!(vf[2] <= 1e-4f)) { allFlatZ = false; break; }
+							}
+							flatUp2d = allFlatZ;
+						}
+					}
+				}
 			}
 			noteMsaa2dDraw(cmdOff, false, flatUp2d); recordHudDraw(cmdOff, hdr->size, isHudDrawEligible());
 			if (!decidedFirst && scanOnMain) { if (sawMainZClear && sawOpaqueSkybox) info.overwritesMainFirst = true; decidedFirst = true; }

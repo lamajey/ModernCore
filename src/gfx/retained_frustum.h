@@ -32,6 +32,11 @@ public:
 		return !Outside(m_side, x, y, z, limit) && !Outside(m_depth, x, y, z, limit);
 	}
 
+	bool ContainsOrUnbounded(const float sphere[4]) const
+	{
+		return (sphere[3] <= 0.0f) || Contains(sphere);
+	}
+
 private:
 	struct Planes {
 		__m128 x, y, z, d;

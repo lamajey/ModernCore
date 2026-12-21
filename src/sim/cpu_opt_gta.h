@@ -10,7 +10,8 @@ bool InstallStaticShadowCache();
 bool InstallOcclusionOff();
 
 // Synchronizes day/night colors for retained and native building draws (0x5D6850).
-bool InstallBuildingDnVertColOpt(bool retainedGpuActive = true);
+using BuildingDnRetainedActiveFn = bool (*)();
+bool InstallBuildingDnVertColOpt(bool retainedGpuActive = true, BuildingDnRetainedActiveFn retainedActiveFn = nullptr);
 // True when an external lighting/color mod patched 0x5D6850 (UpdateAtomicVertCols).
 bool IsBuildingDnExternalMod();
 void RefreshBuildingDnExternalMod();

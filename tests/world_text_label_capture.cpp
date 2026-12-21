@@ -2,6 +2,7 @@
 #include "gfx/d3d11_device9.h"
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace mc::gfx {
 class WorldTextDevice {
@@ -40,6 +41,11 @@ public:
 #define ProxyD3D11Device9 WorldTextDevice
 #include "../src/retained/world_text_bridge.cpp"
 #undef ProxyD3D11Device9
+
+namespace mc::retained {
+MotionTracker::MotionTracker() = default;
+MotionTracker &MotionTracker::Instance() { static MotionTracker mt; return mt; }
+}
 
 namespace mc {
 Config g_cfg{};
@@ -141,5 +147,37 @@ int main()
 		return 1;
 	}
 	if (!CheckOptionalHooks(dev)) return 1;
+	// Behavioral Issue #19 verification: StageHealthBarSeh must stage 0.0f / -0.0f HP bars (alive player with 0 < HP < 1)
+	// and reject negative / NaN / Inf values without relying on source-text greps.
+	{
+		using namespace mc::retained;
+		g_dev = &dev;
+		g_hpStage.count = 0u;
+		const float p[3]{ 1.0f, 2.0f, 3.0f };
+		StageHealthBarSeh(p, 0.0f, 0.0f, 5.0f);
+		if (g_hpStage.count != 1u || g_hpStaged[0].health != 0.0f) {
+			std::fputs("StageHealthBarSeh dropped valid 0.0f HP bar\n", stderr);
+			return 1;
+		}
+		StageHealthBarSeh(p, -0.0f, 25.0f, 5.0f);
+		if (g_hpStage.count != 2u || g_hpStaged[1].armor != 25.0f) {
+			std::fputs("StageHealthBarSeh dropped valid -0.0f HP bar\n", stderr);
+			return 1;
+		}
+		const float badValues[] = {
+			-0.001f, -1.0f,
+			std::numeric_limits<float>::quiet_NaN(),
+			std::numeric_limits<float>::infinity(),
+			-std::numeric_limits<float>::infinity(),
+		};
+		for (float bad : badValues) {
+			StageHealthBarSeh(p, bad, 50.0f, 5.0f);
+			if (g_hpStage.count != 2u) {
+				std::fputs("StageHealthBarSeh accepted invalid negative/NaN/Inf HP bar\n", stderr);
+				return 1;
+			}
+		}
+		g_hpStage.count = 0u;
+	}
 	std::puts("world_text_label_capture: PASS");
 }

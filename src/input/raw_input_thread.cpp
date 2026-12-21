@@ -40,11 +40,12 @@ RawInputThread &RawInputThread::Instance()
 
 bool RawInputThread::Start(HWND gameHwnd)
 {
-	m_gameHwnd = gameHwnd;
+	m_gameHwnd.store(gameHwnd, std::memory_order_release);
 	LARGE_INTEGER fq{};
 	QueryPerformanceFrequency(&fq);
 	m_qpcFreq = fq.QuadPart;
-	if (InterlockedCompareExchange(&m_running, 1, 0) != 0)
+	bool expected = false;
+	if (!m_running.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
 		return true;
 
 	if (!g_origGetRawInputData) {
@@ -52,7 +53,7 @@ bool RawInputThread::Start(HWND gameHwnd)
 		if (!hUser32 || !PatchExportJump5(hUser32, "GetRawInputData",
 		                                  reinterpret_cast<void *>(&hkGetRawInputData),
 		                                  reinterpret_cast<void **>(&g_origGetRawInputData))) {
-			InterlockedExchange(&m_running, 0);
+			m_running.store(false, std::memory_order_release);
 			LogWarn("RawInputThread: user32!GetRawInputData hook failed -> sub-tick camera disabled");
 			return false;
 		}
@@ -63,14 +64,15 @@ bool RawInputThread::Start(HWND gameHwnd)
 
 void RawInputThread::Stop()
 {
-	InterlockedExchange(&m_running, 0);
+	m_running.store(false, std::memory_order_release);
 }
 
 bool RawInputThread::IsGameFocused() const
 {
-	if (!m_gameHwnd) return false;
+	HWND hwnd = m_gameHwnd.load(std::memory_order_acquire);
+	if (!hwnd) return false;
 	HWND fg = GetForegroundWindow();
-	return fg == m_gameHwnd && IsIconic(m_gameHwnd) == FALSE;
+	return fg == hwnd && IsIconic(hwnd) == FALSE;
 }
 
 bool RawInputThread::IsOsCursorVisible() const
@@ -90,7 +92,7 @@ bool RawInputThread::IsOsCursorVisible() const
 
 bool RawInputThread::IsAnyCursorVisible() const
 {
-	if (m_d3dCursorFn && m_d3dCursorFn())
+	if (auto fn = m_d3dCursorFn.load(std::memory_order_acquire); fn && fn())
 		return true;
 	return IsOsCursorVisible();
 }
@@ -127,8 +129,6 @@ void RawInputThread::ObserveRawInputPacket(const RAWINPUT *ri)
 	if (relMove) {
 		InterlockedExchangeAdd(&m_simDx, m.lLastX);
 		InterlockedExchangeAdd(&m_simDy, m.lLastY);
-		InterlockedExchangeAdd(&m_renderDx, m.lLastX);
-		InterlockedExchangeAdd(&m_renderDy, m.lLastY);
 		uint32_t seq = m_rawSeq.load(std::memory_order_relaxed);
 		for (;;) {
 			if (seq & 1u) {
@@ -248,18 +248,6 @@ void RawInputThread::DrainSimMouse(int32_t &dx, int32_t &dy, uint32_t &latchedBu
 	dx             = static_cast<int32_t>(InterlockedExchange(&m_simDx, 0));
 	dy             = static_cast<int32_t>(InterlockedExchange(&m_simDy, 0));
 	latchedButtons = static_cast<uint32_t>(InterlockedExchange(&m_latchMask, 0));
-}
-
-void RawInputThread::ResetRenderAccum()
-{
-	InterlockedExchange(&m_renderDx, 0);
-	InterlockedExchange(&m_renderDy, 0);
-}
-
-void RawInputThread::ReadRenderDelta(int32_t &dx, int32_t &dy) const
-{
-	dx = static_cast<int32_t>(InterlockedCompareExchange(const_cast<volatile long *>(&m_renderDx), 0, 0));
-	dy = static_cast<int32_t>(InterlockedCompareExchange(const_cast<volatile long *>(&m_renderDy), 0, 0));
 }
 
 } // namespace mc::input

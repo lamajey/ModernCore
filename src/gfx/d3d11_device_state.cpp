@@ -2,6 +2,7 @@
 #include "d3d11_device9.h"
 #include "d3d11_state_block.h"
 #include "../core/patch.h"
+#include "../core/util_inline.h"
 
 #include <algorithm>
 #include <intrin.h>
@@ -47,13 +48,6 @@ void MarkDirtyRange(uint64_t mask[4], uint32_t start, uint32_t cnt)
 		const uint32_t l = (w == w0) ? (start & 63u) : 0u, h = (w == wE) ? (((start + cnt - 1u) & 63u) + 1u) : 64u;
 		mask[w] |= (h - l >= 64u) ? ~0ull : (((1ull << (h - l)) - 1ull) << l);
 	}
-}
-
-uint32_t FloatBits(float f)
-{
-	uint32_t u = 0;
-	memcpy(&u, &f, 4);
-	return u;
 }
 
 void BuildFvfDeclElements(DWORD fvf, D3DVERTEXELEMENT9 out[16])
@@ -272,7 +266,10 @@ void ProxyD3D11Device9::ReplayAllStateToCmd()
 
 HRESULT STDMETHODCALLTYPE ProxyD3D11Device9::SetRenderTarget(DWORD idx, IDirect3DSurface9 *rt)
 {
-	if (idx != 0) return D3D_OK;
+	if (idx != 0) {
+		D3D9IgnoredCalls().Note(D3D9IgnoredCall::kSetRenderTargetMrt);
+		return D3DERR_INVALIDCALL;
+	}
 	FlushRetainedIfPending();
 	ApiLockGuard lock(&m_apiLock);
 	auto *s = static_cast<D11Surface9 *>(rt);
@@ -453,7 +450,7 @@ HRESULT STDMETHODCALLTYPE ProxyD3D11Device9::GetMaterial(D3DMATERIAL9 *mat)
 
 HRESULT STDMETHODCALLTYPE ProxyD3D11Device9::SetLight(DWORD idx, CONST D3DLIGHT9 *light)
 {
-	if (!light) return D3D_OK;
+	if (!light) return D3DERR_INVALIDCALL;
 	ApiLockGuard lock(&m_apiLock);
 	if (m_recordingSb) {
 		if (idx < 8u) {

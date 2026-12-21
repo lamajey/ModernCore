@@ -33,7 +33,6 @@
 #include "core/math_consts.h"
 #include "core/debug_session_cam_deep.h"
 #include "core/log.h"
-#include "core/render_debug.h"
 #include "gfx/d3d11_cmd_stream.h"
 #include "gfx/front_buffer.h"
 #include "gfx/d3d11_shaders.h"
@@ -46,6 +45,7 @@ namespace mc {
 Config g_cfg{};
 std::atomic<bool> g_debugSessionActive{ false };
 const char *PluginDir() { return ""; }
+const wchar_t *PluginDirW() { return L""; }
 void LogInfo(const char *, ...) {}
 void LogWarn(const char *fmt, ...)
 {
@@ -61,8 +61,6 @@ void LogError(const char *fmt, ...)
 }
 DiagCounters &Diag() { static DiagCounters d{}; return d; }
 
-bool IsRenderDebugRecording() { return false; }
-bool UiIsDebugHud() { return false; }
 bool ShouldLogAnomaly(std::atomic<uint32_t> &, uint32_t) { return false; }
 bool DebugDumpBeginRenderExec(uint32_t, bool) { return false; }
 void DebugDumpLine(const char *, ...) {}
@@ -85,6 +83,7 @@ Camera1000Hz &Camera1000Hz::Instance() { static Camera1000Hz s; return s; }
 
 namespace retained {
 bool HasLocalLivePose() { return false; }
+bool HasLocalLivePoseForFrame(uint32_t) { return false; }
 bool EvalLocalVehLiveDeltaForPoint(uint32_t, const float *, int64_t, float *) { return false; }
 bool EvalLocalPedLiveDeltaForPoint(uint32_t, uint32_t, const float *, int64_t, float *) { return false; }
 } // namespace retained
@@ -113,7 +112,7 @@ void RetainedGpuRenderer::UploadSkinnedIndices(uint32_t, const uint32_t *, uint3
 void RetainedGpuRenderer::UploadMotionDeltas(const GpuMotionDelta *, uint32_t) {}
 bool RetainedGpuRenderer::GetMotionDelta(uint32_t, GpuMotionDelta &) const { return false; }
 void RetainedGpuRenderer::EvictTexture(uint64_t) {}
-void RetainedGpuRenderer::TrimPools() {}
+void RetainedGpuRenderer::TrimPools(bool) {}
 void RetainedGpuRenderer::BeginFrame(uint32_t, bool, float, bool) {}
 void RetainedGpuRenderer::InvalidateCache() {}
 void RetainedGpuRenderer::ExecuteBatch(const RetainedFrameEnv &, const RetainedDrawSubmit *, uint32_t,
@@ -144,18 +143,14 @@ void HbaoPass::UpdateReplayClCbs(ID3D11DeviceContext *, float, bool, uint32_t *)
 #include "../src/gfx/d3d11_shaders.cpp"
 #include "../src/gfx/d3d11_shader_transpile.cpp"
 #include "../src/gfx/d3d11_cmd_buffer.cpp"
-#define ColorToFloat4 ColorToFloat4Stream
 #include "../src/gfx/d3d11_cmd_stream.cpp"
-#undef ColorToFloat4
 #include "../src/gfx/d3d11_exec_init.cpp"
 #include "../src/gfx/d3d11_exec_bind.cpp"
 #include "../src/gfx/d3d11_exec_retained.cpp"
 #include "../src/gfx/d3d11_hud_cache.cpp"
 #define kMaxFanTris kMaxFanTrisSnap
-#define MapTopology MapTopologySnap
 #include "../src/gfx/d3d11_buf_snapshot.cpp"
 #undef kMaxFanTris
-#undef MapTopology
 #include "../src/gfx/d3d11_replay_cl.cpp"
 // Deterministic in-game cursor state on desktops and headless CI.
 #define GetCursorInfo(info) ((info)->flags = 0u, TRUE)

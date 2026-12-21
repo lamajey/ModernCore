@@ -83,7 +83,7 @@ void __cdecl hkCmdMc(const char *arg)
 		const char *sub = (_strnicmp(arg, "ambient", 7) == 0) ? (arg + 7) : (arg + 2);
 		while (*sub == ' ' || *sub == '\t') ++sub;
 		auto aoLabel = [](uint32_t v) -> const char * {
-			if (g_cfg.english) return (v == 0u) ? "OFF (0)" : ((v == 1u) ? "MEDIUM (1)" : "HIGH / NVIDIA HQ (2)");
+			if (g_cfg.language != 0u) return (v == 0u) ? "OFF (0)" : ((v == 1u) ? "MEDIUM (1)" : "HIGH / NVIDIA HQ (2)");
 			return (v == 0u) ? "ВЫКЛ (0)" : ((v == 1u) ? "СРЕДНИЙ (1)" : "ВЫСОКИЙ / NVIDIA HQ (2)");
 		};
 		char msg[208]{};
@@ -273,7 +273,6 @@ void __cdecl hkCmdMc(const char *arg)
 			SendMcChatInfo("-> ModernCore /mc lang [ru|en|zh]");
 			return;
 		}
-		g_cfg.english = (g_cfg.language == 1u);
 		SaveConfig();
 		SendSampChatInfo(g_cfg.language == 2u
 			? "{FF6EC7}<ModernCore> {FFFFFF}Language: {A8FFB0}Chinese (ZH) {CCCCCC}(ModernCore.ini updated)"

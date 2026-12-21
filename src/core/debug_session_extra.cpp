@@ -4,7 +4,7 @@
 #include "debug_activity.h"
 #include "debug_frame_trace.h"
 #include "debug_breakdown.h"
-#include "../retained/local_live_pose.h"
+#include "local_live_pose_iface.h"
 #include "config.h"
 #include "debug_cpu_profiler.h"
 

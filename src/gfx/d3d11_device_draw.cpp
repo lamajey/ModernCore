@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "d3d11_device9.h"
+#include "d3d_util.h"
 #include "../input/camera_1000hz.h"
 #include "../core/debug_diag.h"
-#include "../core/gta_addrs.h"
 #include "../core/log.h"
 
 #include <math.h>
@@ -12,20 +12,7 @@
 namespace mc::gfx {
 
 namespace {
-
-uint32_t VertCountForPrims(D3DPRIMITIVETYPE pt, UINT primCnt)
-{
-	switch (pt) {
-	case D3DPT_POINTLIST:     return primCnt;
-	case D3DPT_LINELIST:      return primCnt * 2u;
-	case D3DPT_LINESTRIP:     return primCnt + 1u;
-	case D3DPT_TRIANGLELIST:  return primCnt * 3u;
-	case D3DPT_TRIANGLESTRIP: return primCnt + 2u;
-	case D3DPT_TRIANGLEFAN:   return primCnt + 2u;
-	default:                  return 0;
-	}
-}
-
+inline uint32_t VertCountForPrims(D3DPRIMITIVETYPE pt, UINT primCnt) { return PrimToVertCount(pt, primCnt); }
 } // namespace
 
 HRESULT STDMETHODCALLTYPE ProxyD3D11Device9::DrawPrimitive(D3DPRIMITIVETYPE pt, UINT startV, UINT primCnt)
@@ -158,28 +145,25 @@ HRESULT STDMETHODCALLTYPE ProxyD3D11Device9::DrawIndexedPrimitive(D3DPRIMITIVETY
 		const uint32_t elemSz = is32 ? 4u : 2u;
 		const uint32_t needSrc = (startI + primCnt + 2u) * elemSz;
 		if (needSrc <= m_ib->Desc().Size) {
-			if (is32) {
-				const auto *src = reinterpret_cast<const uint32_t *>(m_ib->CpuData()) + startI;
-				uint32_t stackTri[512 * 3];
-				std::vector<uint32_t> heapTri;
-				uint32_t *tri = stackTri;
-				if (primCnt > 512u) { heapTri.resize(primCnt * 3u); tri = heapTri.data(); }
-				for (UINT t = 0; t < primCnt; ++t) {
-					tri[t * 3 + 0] = src[0]; tri[t * 3 + 1] = src[t + 1]; tri[t * 3 + 2] = src[t + 2];
+			fanBytes = primCnt * elemSz * 3u;
+			fanOff   = cmd.AllocArena(nullptr, fanBytes);
+			uint8_t *dstRaw = (fanOff != FrameCmdBuffer::kInvalidArenaOff) ? cmd.ArenaPtrMut(fanOff) : nullptr;
+			if (dstRaw) {
+				if (is32) {
+					const auto *src = reinterpret_cast<const uint32_t *>(m_ib->CpuData()) + startI;
+					auto *tri = reinterpret_cast<uint32_t *>(dstRaw);
+					for (UINT t = 0; t < primCnt; ++t) {
+						tri[t * 3 + 0] = src[0]; tri[t * 3 + 1] = src[t + 1]; tri[t * 3 + 2] = src[t + 2];
+					}
+				} else {
+					const auto *src = reinterpret_cast<const uint16_t *>(m_ib->CpuData()) + startI;
+					auto *tri = reinterpret_cast<uint16_t *>(dstRaw);
+					for (UINT t = 0; t < primCnt; ++t) {
+						tri[t * 3 + 0] = src[0]; tri[t * 3 + 1] = src[t + 1]; tri[t * 3 + 2] = src[t + 2];
+					}
 				}
-				fanBytes = primCnt * 12u;
-				fanOff   = cmd.AllocArena(tri, fanBytes);
 			} else {
-				const auto *src = reinterpret_cast<const uint16_t *>(m_ib->CpuData()) + startI;
-				uint16_t stackTri[512 * 3];
-				std::vector<uint16_t> heapTri;
-				uint16_t *tri = stackTri;
-				if (primCnt > 512u) { heapTri.resize(primCnt * 3u); tri = heapTri.data(); }
-				for (UINT t = 0; t < primCnt; ++t) {
-					tri[t * 3 + 0] = src[0]; tri[t * 3 + 1] = src[t + 1]; tri[t * 3 + 2] = src[t + 2];
-				}
-				fanBytes = primCnt * 6u;
-				fanOff   = cmd.AllocArena(tri, fanBytes);
+				fanBytes = 0u;
 			}
 		}
 	}
@@ -473,18 +457,15 @@ void ProxyD3D11Device9::RetainTextureInCmd(D11Texture9 *tex)
 	Cmd().Retain(tex);
 }
 
-static float DistSqToGtaCamPos(const D3DMATRIX &v)
+static float DistSqToGtaCamPos(ProxyD3D11Device9::GtaCamPosFn readCamPos, const D3DMATRIX &v)
 {
-	__try {
-		const float *ccP = reinterpret_cast<const float *>(gta::kTheCamera + 0x9A4u);
-		if (!isfinite(ccP[0]) || !isfinite(ccP[1]) || !isfinite(ccP[2])) return -1.0f;
-		float cam[3]{};
-		mc::input::ExtractViewCamPos(v, cam);
-		const float dx = cam[0] - ccP[0], dy = cam[1] - ccP[1], dz = cam[2] - ccP[2];
-		return dx * dx + dy * dy + dz * dz;
-	} __except (EXCEPTION_EXECUTE_HANDLER) {
-		return -1.0f;
-	}
+	if (!readCamPos) return -1.0f;
+	float ccP[3]{};
+	if (!readCamPos(ccP)) return -1.0f;
+	float cam[3]{};
+	mc::input::ExtractViewCamPos(v, cam);
+	const float dx = cam[0] - ccP[0], dy = cam[1] - ccP[1], dz = cam[2] - ccP[2];
+	return dx * dx + dy * dy + dz * dz;
 }
 
 void ProxyD3D11Device9::RecordLast3DViewIfPerspective()
@@ -501,9 +482,9 @@ void ProxyD3D11Device9::RecordLast3DViewIfPerspective()
 		                  fabsf(m_view._33 - 1.0f) < 1e-4f && fabsf(m_view._41) < 1e-4f &&
 		                  fabsf(m_view._42) < 1e-4f && fabsf(m_view._43) < 1e-4f;
 		if (!isId) {
-			const float dNew = DistSqToGtaCamPos(m_view);
+			const float dNew = DistSqToGtaCamPos(m_gtaCamPosFn, m_view);
 			if (m_last3DViewFromThisFrame && m_hasLast3DView) {
-				const float dOld = DistSqToGtaCamPos(m_last3DView);
+				const float dOld = DistSqToGtaCamPos(m_gtaCamPosFn, m_last3DView);
 				if (dOld >= 0.0f && dNew >= 0.0f && dOld <= 0.01f && dNew > dOld + 0.01f)
 					return;
 			} else if (dNew > 0.05f) {
@@ -689,12 +670,6 @@ void ProxyD3D11Device9::SubmitRetainedIm3DBatch(const RetainedFrameEnv &env, con
 	}
 }
 
-void ProxyD3D11Device9::SubmitRetainedMotionDeltas(const GpuMotionDelta *deltas, uint32_t count)
-{
-	if (!deltas || count == 0) return;
-	Cmd().SetMotionDeltas(deltas, count);
-}
-
 void ProxyD3D11Device9::PatchSubmittedMotionDeltas(const GpuMotionDelta *deltas, uint32_t count)
 {
 	if (!deltas || count == 0 || !m_curCmd) return;
@@ -716,16 +691,6 @@ uint32_t ProxyD3D11Device9::PushPassthroughMotionId(uint32_t motionId)
 		Cmd().Emit(CmdOp::SetPassthroughMotion, CmdSetPassthroughMotion{ motionId });
 	}
 	return prev;
-}
-
-void ProxyD3D11Device9::SetPassthroughBounds(const float sphere[4], uint32_t boundFlags)
-{
-	CmdSetPassthroughBounds pay{};
-	if ((boundFlags & kPassBoundValid) != 0u && sphere) {
-		memcpy(pay.sphere, sphere, sizeof(pay.sphere));
-		pay.valid = boundFlags;
-	}
-	Cmd().Emit(CmdOp::SetPassthroughBounds, pay);
 }
 
 void ProxyD3D11Device9::SetRadarTransform(float cx, float cy, float rx, float ry, uint32_t mode)
@@ -844,6 +809,7 @@ bool ProxyD3D11Device9::TryGpuLoadSurfaceFromSurface(IDirect3DSurface9 *dst, con
 				ID3D11ShaderResourceView *srcSrv = srcSurf->Srv() ? srcSurf->Srv() : (srcSurf->OwnerTex() ? srcSurf->OwnerTex()->Srv() : nullptr);
 				if (dev && srcSrv) {
 					FlushRetainedIfPending();
+					if (!DrainAsyncUploads()) return false;
 					ApiLockGuard lock(&m_apiLock);
 					D3D11_TEXTURE2D_DESC dstDesc{};
 					dstSurf->D3DTex()->GetDesc(&dstDesc);
@@ -872,10 +838,12 @@ bool ProxyD3D11Device9::TryGpuLoadSurfaceFromSurface(IDirect3DSurface9 *dst, con
 						}
 					}
 					if (m_blitTmpTex && m_blitTmpRtv && m_blitTmpW == tw && m_blitTmpH == th && m_blitTmpFmt == dstDesc.Format) {
-						auto &cmd = Cmd();
+						FrameCmdBuffer *pCmd = nullptr;
+						const bool inOffBlit = CheckOffscreenStretchRect(srcSurf, dstSurf, pCmd);
+						auto &cmd = *pCmd;
 						cmd.Retain(srcSurf);
 						cmd.Retain(dstSurf);
-						MarkRtWritten(dstSurf);
+						if (!inOffBlit) MarkRtWritten(dstSurf);
 						CmdStretchRect c1{};
 						c1.srcTex       = srcSurf->D3DTex();
 						c1.srcSrv       = srcSrv;
@@ -911,7 +879,8 @@ bool ProxyD3D11Device9::TryGpuLoadSurfaceFromSurface(IDirect3DSurface9 *dst, con
 						c2.forceBlit    = 0u;
 						cmd.Emit(CmdOp::StretchRect, c2);
 						if (dstSurf->Subresource() == 0 && dstSurf->OwnerTex() && dstSurf->OwnerTex()->HasAutoGenMips() && dstSurf->OwnerTex()->FullSrv()) {
-							RecordGenerateMips(dstSurf->OwnerTex(), dstSurf->OwnerTex()->FullSrv());
+							cmd.Retain(dstSurf->OwnerTex());
+							cmd.Emit(CmdOp::GenerateMips, CmdGenerateMips{ dstSurf->OwnerTex()->FullSrv() });
 							dstSurf->OwnerTex()->MarkAllMipsUploaded();
 						}
 						return true;
@@ -967,8 +936,10 @@ D11Surface9 *ProxyD3D11Device9::GetOrCreateScratchDsv(UINT w, UINT h, UINT sampl
 	D3DSURFACE_DESC sd{};
 	sd.Format = D3DFMT_D24S8; sd.Type = D3DRTYPE_SURFACE; sd.Usage = D3DUSAGE_DEPTHSTENCIL;
 	sd.Pool = D3DPOOL_DEFAULT; sd.Width = w; sd.Height = h;
-	auto *surf = new (std::nothrow) D11Surface9(this, nullptr, dTex, nullptr, dDsv, nullptr, 0, sd, false, false, false);
-	if (!surf) { dDsv->Release(); dTex->Release(); return nullptr; }
+	auto *surf = new (std::nothrow) D11Surface9(this, nullptr, dTex, nullptr, dDsv, nullptr, 0, sd, false, false, false, true);
+	dDsv->Release();
+	dTex->Release();
+	if (!surf) return nullptr;
 	surf->AddRefPrivate();
 	surf->Release();
 	if (m_scratchDsvCount < kScratchDsvPoolMax) {

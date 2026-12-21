@@ -12,6 +12,15 @@ struct ModelInfoTable {
 	bool     uint16Index = false;
 };
 
+struct GtaPoolLayout {
+	uintptr_t poolPtrAddr = 0u;
+	int32_t   stride      = 0;
+	bool      verified    = false;
+};
+
+GtaPoolLayout ProbePedPoolLayout();
+GtaPoolLayout ProbeObjectPoolLayout();
+
 bool IsReadableRange(const void *addr, size_t size);
 bool IsExecutableCodeAddr(uintptr_t addr);
 bool ValidateJumpChainExecutable(void *entry, uintptr_t *outBadAddr = nullptr);
@@ -45,6 +54,9 @@ void ShutdownSupersededPluginGuard();
 
 // Invalidates RenderWare's CPU-side LastVertexDeclaration (and optionally LastFVF) cache on GTA:SA 1.0 US.
 void InvalidateRwVertexCache(bool includeFvf, uintptr_t boundDecl = UINTPTR_MAX, uint32_t boundFvf = UINT32_MAX);
+
+// Returns true when Radmir clientside.dll's broken JMP patch at 0x00747FAA is present on GTA:SA 1.0 US.
+bool HasRadmirBadActivatePatch();
 
 inline void UpdateRwVertexCacheValues(uint32_t &lastDecl, uint32_t &lastFvf, bool includeFvf,
                                      uintptr_t boundDecl, uint32_t boundFvf)

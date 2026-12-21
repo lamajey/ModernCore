@@ -92,13 +92,29 @@ namespace mc {
 Config g_cfg{};
 uint32_t GetMaxFps() { return 0; }
 const char *LogPath() { return currentLog; }
+const wchar_t *LogPathW()
+{
+	static wchar_t w[MAX_PATH]{};
+	w[0] = L'\0';
+	MultiByteToWideChar(CP_UTF8, 0, currentLog, -1, w, MAX_PATH);
+	return w;
+}
 const char *IniPath() { return currentIni; }
+const wchar_t *IniPathW()
+{
+	static wchar_t w[MAX_PATH]{};
+	w[0] = L'\0';
+	MultiByteToWideChar(CP_UTF8, 0, currentIni, -1, w, MAX_PATH);
+	return w;
+}
 const char *PrevLogPath() { return ""; }
+const wchar_t *PrevLogPathW() { return L""; }
 const char *PendingCrashPath() { return g_pendingPath; }
 void TelemetryRead(TelemetrySnapshot &) {}
 DiagCounters &Diag() { static DiagCounters d{}; return d; }
 void RequestFrameDump() {}
 bool IsSimDumpActive() { return false; }
+void DebugDumpWaitComplete(uint32_t) {}
 void FlushPendingSampChatOnSimThread() {}
 void SendSampChatInfo(const char *s) { chat = s; }
 void LogInfo(const char *fmt, ...)

@@ -505,17 +505,23 @@ int32_t __cdecl ProcessColModelsSphereTriLoop(const uint8_t *colData, const void
 		}
 	};
 
-	if ((*reinterpret_cast<const uint8_t *>(colData + 0x07u) & 2u) != 0u) {
+	if (totalTris > 0 && (*reinterpret_cast<const uint8_t *>(colData + 0x07u) & 2u) != 0u) {
 		const auto *triBytes = reinterpret_cast<const uint8_t *>(tris);
 		const int32_t nGroups = *reinterpret_cast<const int32_t *>(triBytes - 4);
-		for (int32_t g = 0; g < nGroups && curCnt < 0x257; ++g) {
-			const uint8_t *fg = triBytes - 0x20u - static_cast<size_t>(g) * 0x1Cu;
-			const auto *fgF = reinterpret_cast<const float *>(fg);
-			const __m128 ok = _mm_and_ps(_mm_cmpge_ps(spPlusR, _mm_loadu_ps(fgF)), _mm_cmple_ps(spMinusR, _mm_loadu_ps(fgF + 3)));
-			if ((_mm_movemask_ps(ok) & 7) != 7) continue;
-			const int32_t sFace = *reinterpret_cast<const int16_t *>(fg + 0x18u);
-			const int32_t eFace = *reinterpret_cast<const int16_t *>(fg + 0x1Au);
-			if (sFace <= eFace) testTriRange(sFace, eFace);
+		if (nGroups > 0 && nGroups <= 4096) {
+			for (int32_t g = 0; g < nGroups && curCnt < 0x257; ++g) {
+				const uint8_t *fg = triBytes - 0x20u - static_cast<size_t>(g) * 0x1Cu;
+				const auto *fgF = reinterpret_cast<const float *>(fg);
+				const __m128 ok = _mm_and_ps(_mm_cmpge_ps(spPlusR, _mm_loadu_ps(fgF)), _mm_cmple_ps(spMinusR, _mm_loadu_ps(fgF + 3)));
+				if ((_mm_movemask_ps(ok) & 7) != 7) continue;
+				int32_t sFace = *reinterpret_cast<const int16_t *>(fg + 0x18u);
+				int32_t eFace = *reinterpret_cast<const int16_t *>(fg + 0x1Au);
+				if (sFace < 0) sFace = 0;
+				if (eFace >= totalTris) eFace = totalTris - 1;
+				if (sFace <= eFace) testTriRange(sFace, eFace);
+			}
+		} else {
+			testTriRange(0, totalTris - 1);
 		}
 	} else if (totalTris > 0) {
 		testTriRange(0, totalTris - 1);

@@ -102,6 +102,17 @@ inline bool ShouldMinimizeBeforeDisplayRelease(bool needsDisplayRelease, bool ex
 	return needsDisplayRelease && !exclusiveFullscreen;
 }
 
+// Amazing Online startup (#170): before the first Present (frame<=1) or when an in-process CEF/splash
+// window steals focus during early startup (frame<=60), suppress SW_MINIMIZE and CDS_FULLSCREEN release.
+inline bool ShouldSuppressAmazingStartupDeactivation(bool hasAmazing, bool fullscreenEmulated,
+                                                     bool exclusiveFullscreen, bool beforeFirstPresent,
+                                                     uint64_t currentFrameId, bool sameProcessForeground)
+{
+	if (!hasAmazing || !fullscreenEmulated || exclusiveFullscreen)
+		return false;
+	return beforeFirstPresent || currentFrameId <= 1u || (currentFrameId <= 60u && sameProcessForeground);
+}
+
 // Explicit user FSE toggles (/mc fse or F12 menu) take effect immediately rather than stalling 500 ms
 // behind focus-loss bounce cooldown (#76964), while focus-loss bounces & failed FSE retries stay throttled.
 inline bool ShouldThrottleFseEnter(bool want, bool curFs, bool forceCheck, bool cfgToggledOn,

@@ -298,7 +298,6 @@ struct DebugCamRenderSample {
 };
 
 void DebugSessionCamReset();
-void DebugSessionSetCamRenderDiagEnabled(bool en);
 void DebugSessionRecordCamSim(const DebugCamSimSample &s);
 void DebugSessionRecordCamRender(const DebugCamRenderSample &r);
 void DebugSessionCamAppendFlags(std::string &out, int &flags);

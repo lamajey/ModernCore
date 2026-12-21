@@ -45,8 +45,6 @@ public:
 	// Resets frame table on device reset.
 	void ResetAll();
 
-	// Resolves nearest moving entity's motionId within sqrt(maxDistSq) meters on the current frame (for unattached nitro/headlight coronas & additive FX).
-	uint32_t FindNearestMovingMotionId(float wx, float wy, float wz, float maxDistSq) const;
 	// Resolves nearest moving entity whose velocity aligns with (corDx, corDy, corDz): dot > 0 and |corDelta - vehDelta| < 0.6 m.
 	uint32_t FindNearestMovingMotionIdByVelocity(float wx, float wy, float wz,
 	                                             float corDx, float corDy, float corDz, float maxDistSq) const;

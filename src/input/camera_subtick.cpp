@@ -9,8 +9,8 @@
 #include "../core/patch.h"
 #include "../core/rw_types.h"
 #include "../core/samp_detect.h"
-#include "../retained/local_live_pose.h"
-#include "../sim/subtick_engine.h"
+#include "../core/local_live_pose_iface.h"
+#include "../core/subtick_state.h"
 
 #include <algorithm>
 #include <math.h>
@@ -207,62 +207,30 @@ void ProbeSubtickCameraSeh(SubCamProbe &out, const void *expectedTargetEnt, floa
 // Caller must invoke inside SEH __try with validated camBase/cam pointers.
 float Camera1000Hz::ComputeTransitionMouseGain(const uint8_t *camBase, const uint8_t *cam, float stepMs, float *outPitchGain)
 {
-	if (outPitchGain) *outPitchGain = 1.0f;
-	if (camBase[kOffTransitionState] == 0)
+	TransitionGainInput in{};
+	in.active = (camBase[kOffTransitionState] != 0);
+	if (!in.active) {
+		if (outPitchGain) *outPitchGain = 1.0f;
 		return 1.0f;
-	const uint32_t nowMs   = *reinterpret_cast<const uint32_t *>(gta::kTimerTimeMs);
-	const uint32_t startMs = *reinterpret_cast<const uint32_t *>(camBase + kOffTimeTransStart);
-	const uint32_t durMs   = *reinterpret_cast<const uint32_t *>(camBase + kOffTransDuration);
-	const float stopMove   = *reinterpret_cast<const float *>(camBase + kOffFracStopMoving);
-	const float stopCatch  = *reinterpret_cast<const float *>(camBase + kOffFracStopCatchUp);
-	if (durMs == 0u || !isfinite(stopMove) || !isfinite(stopCatch) || stopCatch <= 1e-4f || nowMs < startMs) {
-		if (outPitchGain) *outPitchGain = 0.0f;
-		return 0.0f;
 	}
-	const float elapsedNext = static_cast<float>(nowMs - startMs) + (std::clamp)(stepMs, 0.0f, 55.0f);
-	if (elapsedNext >= static_cast<float>(durMs))
-		return 1.0f;
-	const float frac = elapsedNext / static_cast<float>(durMs);
-	if (frac <= stopMove) {
-		if (outPitchGain) *outPitchGain = 0.0f;
-		return 0.0f;
-	}
-	const float u = (std::clamp)((frac - stopMove) / stopCatch, 0.0f, 1.0f);
-	const float w = 0.5f - 0.5f * cosf(u * kPi);
-
-	float wTgt = w;
-	const uint32_t durTgtMs  = *reinterpret_cast<const uint32_t *>(camBase + kOffTransDurTarget);
-	const float stopMoveTgt  = *reinterpret_cast<const float *>(camBase + kOffFracStopMovingTgt);
-	const float stopCatchTgt = *reinterpret_cast<const float *>(camBase + kOffFracStopCatchUpTgt);
-	if (durTgtMs > 0u && isfinite(stopMoveTgt) && isfinite(stopCatchTgt) && stopCatchTgt > 1e-4f) {
-		if (elapsedNext >= static_cast<float>(durTgtMs)) {
-			wTgt = 1.0f;
-		} else {
-			const float fracT = elapsedNext / static_cast<float>(durTgtMs);
-			wTgt = (fracT <= stopMoveTgt) ? 0.0f : (0.5f - 0.5f * cosf((std::clamp)((fracT - stopMoveTgt) / stopCatchTgt, 0.0f, 1.0f) * kPi));
-		}
-	}
-
+	in.nowMs        = *reinterpret_cast<const uint32_t *>(gta::kTimerTimeMs);
+	in.startMs      = *reinterpret_cast<const uint32_t *>(camBase + kOffTimeTransStart);
+	in.durMs        = *reinterpret_cast<const uint32_t *>(camBase + kOffTransDuration);
+	in.stopMove     = *reinterpret_cast<const float *>(camBase + kOffFracStopMoving);
+	in.stopCatch    = *reinterpret_cast<const float *>(camBase + kOffFracStopCatchUp);
+	in.durTgtMs     = *reinterpret_cast<const uint32_t *>(camBase + kOffTransDurTarget);
+	in.stopMoveTgt  = *reinterpret_cast<const float *>(camBase + kOffFracStopMovingTgt);
+	in.stopCatchTgt = *reinterpret_cast<const float *>(camBase + kOffFracStopCatchUpTgt);
 	const float *src0 = reinterpret_cast<const float *>(camBase + kOffSrcWhenInterPol);
 	const float *tgt0 = reinterpret_cast<const float *>(camBase + kOffTgtWhenInterPol);
 	const float *src1 = reinterpret_cast<const float *>(cam + kCamOffSource);
 	const float *tgt1 = reinterpret_cast<const float *>(cam + kCamOffTgtFudgeInter);
-	float lever = 1.0f, leverP = 1.0f;
-	if (isfinite(src0[0]) && isfinite(src0[1]) && isfinite(tgt0[0]) && isfinite(tgt0[1]) &&
-	    isfinite(src1[0]) && isfinite(src1[1]) && isfinite(tgt1[0]) && isfinite(tgt1[1])) {
-		const float ax = src1[0] - tgt1[0], ay = src1[1] - tgt1[1];
-		const float nx = (src0[0] + w * (src1[0] - src0[0])) - (tgt0[0] + wTgt * (tgt1[0] - tgt0[0]));
-		const float ny = (src0[1] + w * (src1[1] - src0[1])) - (tgt0[1] + wTgt * (tgt1[1] - tgt0[1]));
-		const float dAct  = hypotf(ax, ay);
-		const float lNext = hypotf(nx, ny);
-		if (dAct > 0.25f && dAct < 50.0f && lNext > 0.25f && lNext < 50.0f) {
-			const float cosD = (std::clamp)((ax * nx + ay * ny) / (dAct * lNext), 0.25f, 1.0f);
-			lever  = (std::clamp)((dAct * cosD) / lNext, 0.45f, 1.80f);
-			leverP = (std::clamp)(dAct / lNext, 0.45f, 1.80f);
-		}
-	}
-	if (outPitchGain) *outPitchGain = w * leverP;
-	return w * lever;
+	in.src0[0] = src0[0]; in.src0[1] = src0[1];
+	in.tgt0[0] = tgt0[0]; in.tgt0[1] = tgt0[1];
+	in.src1[0] = src1[0]; in.src1[1] = src1[1];
+	in.tgt1[0] = tgt1[0]; in.tgt1[1] = tgt1[1];
+	in.stepMs  = stepMs;
+	return ComputeTransitionMouseGainPure(in, outPitchGain);
 }
 
 bool Camera1000Hz::EvalGtaTransition(const TransEvalParams &tr, float rawLiveDYaw, float rawLiveDPitch, float dtMs,
@@ -340,15 +308,22 @@ void Camera1000Hz::PublishSubtickCamera(int64_t subtickPeriodQpc, bool preRender
 	const SubCamState &prev = m_subLast;
 	// Adaptive velocity-consistent subtick period (eliminates 2x playback -> freeze -> snap under heavy scenes).
 	const int64_t onTargetHi = (nomPer * 27LL) / 25LL;
+	const int64_t minStepQpc = (freqLi.QuadPart > 0) ? (freqLi.QuadPart / 1000LL) : 1LL;
 	const int64_t maxValidDt = (std::max)(nomPer * 6LL, freqLi.QuadPart / 4LL);
 	int64_t realDt = nomPer;
 	if (prev.valid && prev.publishQpc > 0) {
 		const int64_t dt = nowLi.QuadPart - prev.publishQpc;
-		realDt = (std::clamp)(dt, nomPer / 2, maxValidDt);
-		if (!preRender && m_lastSubWasPreRender) {
-			// Measure exact Scene3D+HUD+Subtick#1 gap separately so it never pollutes normal subtick EMA.
+		realDt = (std::clamp)(dt, minStepQpc, maxValidDt);
+		if (m_lastSubWasPreRender) {
+			// Measure exact post-PreRender gap (Scene3D+HUD+Subtick#1 or back-to-back PreRender at 60-80 FPS)
+			// separately so it never pollutes normal subtick EMA and never freezes stale during 0-subtick cycles.
 			const int64_t gapCl = (std::clamp)(dt, nomPer, nomPer * 4LL);
-			m_preRenderGapEmaQpc = (m_preRenderGapEmaQpc > 0) ? ((m_preRenderGapEmaQpc * 3LL + gapCl) / 4LL) : gapCl;
+			// Decay quickly when recovering from a CPU spike so post-spike carry burns off in ~4 frames,
+			// while smoothing upward spikes with 3:1 EMA.
+			m_preRenderGapEmaQpc = (m_preRenderGapEmaQpc <= 0)
+				? gapCl
+				: ((gapCl < m_preRenderGapEmaQpc) ? ((m_preRenderGapEmaQpc + gapCl) / 2LL)
+				                                  : ((m_preRenderGapEmaQpc * 3LL + gapCl) / 4LL));
 		} else if (!preRender) {
 			if (dt >= nomPer / 2 && dt <= onTargetHi) {
 				m_subSlowStreak = 0;
@@ -387,19 +362,29 @@ void Camera1000Hz::PublishSubtickCamera(int64_t subtickPeriodQpc, bool preRender
 
 	float uPrev = 0.0f;
 	if (prev.valid && prev.publishQpc > 0 && prev.periodQpc > 0) {
-		const float prevA = MapSmoothAlpha(static_cast<float>(static_cast<double>(nowLi.QuadPart - prev.publishQpc) / static_cast<double>(prev.periodQpc)));
-		uPrev = (std::clamp)(1.0f - prevA, -0.35f, 0.98f);
+		const float rawA = static_cast<float>(static_cast<double>(nowLi.QuadPart - prev.publishQpc) / static_cast<double>(prev.periodQpc));
+		const float prevA = (rawA <= 0.0f) ? 0.0f : ((rawA >= 1.0f) ? 1.0f : rawA);
+		uPrev = (std::clamp)(1.0f - prevA, 0.0f, 0.98f);
 	}
+	const bool seededEntry = m_subSeededFromSim;
+	m_subSeededFromSim = false;
 	int64_t stepQpc = realDt;
 	if (prev.valid && m_subPrevTimeMs > 0u && p.timeMs > m_subPrevTimeMs && (p.timeMs - m_subPrevTimeMs) <= 250u && freqLi.QuadPart > 0) {
 		const int64_t dtGame      = (static_cast<int64_t>(p.timeMs - m_subPrevTimeMs) * freqLi.QuadPart) / 1000LL;
-		const int64_t maxGameStep = (std::max)((realDt * 5LL) / 4LL, nomPer);
-		stepQpc = (std::clamp)(dtGame, nomPer / 2, (std::min)(maxGameStep, maxValidDt));
+		// On entry from Sim Present, physics dtGame legitimately spans Scene3D+Game (~20ms) even when wall dt is ~1.5ms.
+		// Never floor stepQpc up to nomPer/2: a 1.5-2ms PRE step must contribute its real 1.5-2ms so SUB+PRE telescopes to 1.00x.
+		const int64_t maxGameStep = seededEntry ? maxValidDt : (std::max)((realDt * 5LL) / 4LL, nomPer);
+		stepQpc = (std::clamp)(dtGame, minStepQpc, (std::min)(maxGameStep, maxValidDt));
 	}
 	const int64_t prevSpan = (m_subPrevSpanQpc > 0) ? m_subPrevSpanQpc : ((prev.valid && prev.periodQpc > 0) ? prev.periodQpc : nomPer);
-	const int64_t maxSpan  = (std::min)(maxValidDt, (std::max)(usePer * 2LL, realDt * 2LL));
-	const int64_t spanQpc  = (std::clamp)(TargetTravelSpanQpc(prev.mode, stepQpc, uPrev, prevSpan), nomPer / 2, maxSpan);
-	if (usePer != nomPer || spanQpc > onTargetHi) {
+	const int64_t maxSpan  = (std::min)(maxValidDt, (std::max)((std::max)(usePer * 2LL, realDt * 2LL), stepQpc * 2LL));
+	const int64_t spanQpc  = (std::clamp)(TargetTravelSpanQpc(prev.mode, stepQpc, uPrev, prevSpan), minStepQpc, maxSpan);
+	const bool cpuBoundCycle = seededEntry ||
+		(!preRender && realDt > onTargetHi) ||
+		(preRender && !m_lastSubWasPreRender && m_preRenderGapEmaQpc > onTargetHi);
+	if (cpuBoundCycle) {
+		if (spanQpc > usePer) usePer = spanQpc;
+	} else if (usePer != nomPer || spanQpc > onTargetHi) {
 		const int64_t minP = static_cast<int64_t>(static_cast<double>(spanQpc) / 1.15);
 		if (minP > usePer) usePer = minP;
 	}
@@ -459,30 +444,50 @@ void Camera1000Hz::PublishSubtickCamera(int64_t subtickPeriodQpc, bool preRender
 			ds.subDx = subDx; ds.subDy = subDy; ds.actYDeg = actualDYaw * kR2D; ds.predYDeg = predDYaw * kR2D;
 			DebugDeepRecordSubtick(ds);
 		}
-		if (rejCode == 2u) {
-			// Re-anchor subtick camera to jumped pose (snapped, zero carry) so stale m_subLast never cascades rej=2 or pulls camera backwards.
+		if (rejCode == 2u || ((rejCode == 3u || rejCode == 4u) && armSq <= 400.0f)) {
+			// Re-anchor subtick camera to jumped pose so stale m_subLast never cascades rej=2/3/4 or freezes camera/LocalLivePose.
+			// On rej=3/4 (E/Q look-side, wall clip, fast camera swing), the vehicle/ped target did NOT teleport:
+			// snap angle & orbit arm cleanly while keeping target position C0-continuous.
+			const bool targetCut = (rejCode == 2u);
 			SubCamState anc{};
 			anc.baseFrameId = m_prevSnap.frameId; anc.publishQpc = nowLi.QuadPart; anc.periodQpc = usePer;
 			anc.currYaw = p.yaw; anc.currPitch = p.pitch; anc.currRoll = p.roll; anc.tr = p.tr;
 			anc.tr.entryYawOff = 0.0f; anc.tr.entryPitchOff = 0.0f; anc.pivotZ = p.pivotZ;
-			memcpy(anc.currTargetPos, p.targetPos, 12u); memcpy(anc.prevTargetPos, p.targetPos, 12u);
+			memcpy(anc.currTargetPos, p.targetPos, 12u);
+			if (targetCut || !prev.valid) memcpy(anc.prevTargetPos, p.targetPos, 12u);
+			else InterpolateCameraTarget(prev.mode, prev.prevTargetPos, prev.currTargetPos, uPrev, anc.prevTargetPos);
 			memcpy(anc.localOffCurr, p.localOff, 12u);   memcpy(anc.localOffPrev, p.localOff, 12u);
 			anc.scaleYaw = cal.scaleYaw; anc.scalePitch = cal.scalePitch; anc.fovScale = p.fovScale; anc.prevFovScale = p.fovScale;
 			anc.liveMouseGain = p.transMouseGain; anc.liveMouseGainPitch = p.transMouseGainPitch;
-			anc.baseRawX = m_tickBaseRawX; anc.baseRawY = m_tickBaseRawY; anc.mode = p.mode; anc.valid = true; anc.snapped = true;
+			anc.baseRawX = m_tickBaseRawX; anc.baseRawY = m_tickBaseRawY; anc.mode = p.mode; anc.valid = true; anc.snapped = targetCut;
 			anc.mouseIgnored = m_uiCursorActive.load(std::memory_order_relaxed) || m_padMouseBlocked.load(std::memory_order_relaxed) || mc::IsGtaInputLocked();
-			m_subLast = anc; m_subCamUsed = true; m_preRenderSubPub = preRender;
-			const uint32_t seq = m_subCamSeq.load(std::memory_order_relaxed);
-			m_subCamSeq.store(seq + 1u, std::memory_order_release);
-			std::atomic_thread_fence(std::memory_order_release);
-			m_subCam = anc;
-			m_subCamSeq.store(seq + 2u, std::memory_order_release);
+			m_subLast = anc;
+			if (rejCode == 4u) {
+				// Wide angle cut (>43 deg, e.g. Look-Behind / E/Q): update private m_subLast to stop cascade,
+				// but do NOT flip m_subCam onto the old forward-culled frameId; let Present switch atomically.
+				m_preRenderSubPub = false;
+			} else {
+				m_subCamUsed = true; m_preRenderSubPub = preRender;
+				const uint32_t seq = m_subCamSeq.load(std::memory_order_relaxed);
+				m_subCamSeq.store(seq + 1u, std::memory_order_release);
+				std::atomic_thread_fence(std::memory_order_release);
+				m_subCam = anc;
+				m_subCamSeq.store(seq + 2u, std::memory_order_release);
+			}
 		}
 		return;
 	}
 
-	const bool explLock    = m_uiCursorActive.load(std::memory_order_relaxed) || m_padMouseBlocked.load(std::memory_order_relaxed) || mc::IsGtaInputLocked();
-	const bool subCamMoved = (fabsf(actualDYaw) > 1e-4f || fabsf(actualDPitch) > 1e-4f);
+	const bool explLock = m_uiCursorActive.load(std::memory_order_relaxed) || m_padMouseBlocked.load(std::memory_order_relaxed) || mc::IsGtaInputLocked();
+	// Require correlation with predicted mouse delta when raw mouse moved meaningfully so tiny vehicle
+	// auto-follow yaw (~0.01 deg) does not mask GTA ignoring mouse input during Look-Behind / E/Q.
+	const bool yawResp = (fabsf(predDYaw) > 0.003f)
+		? ((actualDYaw * predDYaw > 0.0f) && (fabsf(actualDYaw) >= 0.15f * fabsf(predDYaw)))
+		: (fabsf(actualDYaw) > 1e-4f);
+	const bool pitResp = (fabsf(predDPitch) > 0.003f)
+		? ((actualDPitch * predDPitch > 0.0f) && (fabsf(actualDPitch) >= 0.15f * fabsf(predDPitch)))
+		: (fabsf(actualDPitch) > 1e-4f);
+	const bool subCamMoved = yawResp || pitResp;
 	const bool subRawMoved = (abs(subDx) + ((prev.pitchClampDir != 0 && abs(subDx) < 2) ? 0 : abs(subDy))) >= 4;
 	const bool nextIgnored = explLock || (!p.inTransition && prev.liveMouseGain >= 0.05f && subRawMoved && !subCamMoved);
 
@@ -689,7 +694,7 @@ void Camera1000Hz::FinalizeSubtickHandoff(Snapshot &next, uint64_t frameId, int6
 			}
 		}
 	}
-	const bool subExiting = mc::sim::IsSubtickExiting();
+	const bool subExiting = mc::IsSubtickExitingFlag();
 	const bool prePublished = m_preRenderSubPub;
 	m_preRenderSubPub = false;
 	if (!subExiting && prePublished && m_subCamUsed && !next.snapped && allow && m_subLast.valid && m_subLast.publishQpc > 0 && m_subLast.periodQpc > 0) {
@@ -715,8 +720,9 @@ void Camera1000Hz::FinalizeSubtickHandoff(Snapshot &next, uint64_t frameId, int6
 	int64_t handoffSubPeriod = 0;
 	if (m_subCamUsed && !next.snapped && m_subLast.valid && m_subLast.publishQpc > 0 && m_subLast.periodQpc > 0) {
 		const int64_t subDt = (std::max)(1LL, originQpc - m_subLast.publishQpc);
-		const float prevSA = MapSmoothAlpha(static_cast<float>(static_cast<double>(subDt) / static_cast<double>(m_subLast.periodQpc)));
-		const float uSub   = (std::clamp)(1.0f - prevSA, -0.35f, 0.98f);
+		const float rawSA  = static_cast<float>(static_cast<double>(subDt) / static_cast<double>(m_subLast.periodQpc));
+		const float prevSA = (rawSA <= 0.0f) ? 0.0f : ((rawSA >= 1.0f) ? 1.0f : rawSA);
+		const float uSub   = (std::clamp)(1.0f - prevSA, 0.0f, 0.98f);
 		prevSubFov = m_subLast.fovScale + (std::clamp)(uSub, 0.0f, 1.0f) * (m_subLast.prevFovScale - m_subLast.fovScale);
 		const int32_t sDx  = next.baseRawX - m_subLast.baseRawX, sDy = next.baseRawY - m_subLast.baseRawY;
 		const float sGainY = m_subLast.mouseIgnored ? 0.0f : (m_subLast.fovScale * m_subLast.liveMouseGain);
@@ -761,6 +767,10 @@ void Camera1000Hz::FinalizeSubtickHandoff(Snapshot &next, uint64_t frameId, int6
 		m_subNomLockStreak = m_subSlowStreak = 0;
 	}
 	const int64_t prevSubPeriod = (handoffSubPeriod > 0) ? handoffSubPeriod : ((m_subCamUsed && m_subLast.valid && m_subLast.periodQpc > 0) ? m_subLast.periodQpc : 0);
+	// On subExiting (e.g. opening SA-MP chat at 250 km/h #166), align next.simPeriodQpc with the handoff sub-period
+	// so camera & HandoffLocalLivePoseOnExit travel at the exact same speed across the transition tick.
+	if (subExiting && prevSubPeriod > 0 && prevSubPeriod < usePeriod && !next.snapped)
+		next.simPeriodQpc = prevSubPeriod;
 	const bool keepSubTimeline = !subExiting && (prevSubPeriod > 0 && prevSubPeriod < usePeriod && allow && !next.snapped);
 	m_subLast = SubCamState{};
 	m_subLast.baseFrameId = frameId; m_subLast.publishQpc = originQpc;
@@ -778,7 +788,15 @@ void Camera1000Hz::FinalizeSubtickHandoff(Snapshot &next, uint64_t frameId, int6
 	m_subLast.liveMouseGain = next.liveMouseGain; m_subLast.liveMouseGainPitch = next.liveMouseGainPitch;
 	m_subLast.baseRawX = next.baseRawX; m_subLast.baseRawY = next.baseRawY;
 	m_subLast.mode = next.mode; m_subLast.pitchClampDir = next.pitchClampDir; m_subLast.mouseIgnored = next.mouseIgnored; m_subLast.valid = !subExiting && allow && !next.snapped;
-	if (keepSubTimeline || subExiting) {
+	m_subSeededFromSim = !keepSubTimeline && m_subLast.valid;
+	if (m_subSeededFromSim) {
+		uint32_t simTimeMs = 0u;
+		if (SafeReadBytes(reinterpret_cast<const void *>(gta::kTimerTimeMs), &simTimeMs, sizeof(simTimeMs)) && simTimeMs > 0u)
+			m_subPrevTimeMs = simTimeMs;
+	}
+	// On subExiting, leave m_subCam intact while baseFrameId < frameId so RenderThread Replay frames of frameId-1
+	// never flip useSub true->false mid-frameId before SubmitSlot publishes frameId (zero backward camera snap!).
+	if (keepSubTimeline || (subExiting && m_subCam.valid && m_subCam.baseFrameId >= frameId)) {
 		const uint32_t seq = m_subCamSeq.load(std::memory_order_relaxed);
 		m_subCamSeq.store(seq + 1u, std::memory_order_release);
 		std::atomic_thread_fence(std::memory_order_release);

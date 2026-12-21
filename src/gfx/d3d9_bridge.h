@@ -21,6 +21,8 @@ void OnD3DX9ModuleLoaded(HMODULE hD3DX);
 // True if a dual-API DXGI/D3D9 capture or overlay hook (OBS, Discord, Steam, RTSS, etc.) has detoured `fn`;
 // skipping its D3D9 detour lets it capture ModernCore cleanly via our native D3D11/DXGI swapchain.
 bool IsExternalCaptureD3D9Detour(void *fn);
+// Resolves the first non-d3d9, non-capture, non-ModernCore plugin target along an inline jump chain (#173).
+void *ResolveExternalPluginDetour(void *fn);
 bool InvokeD3D9ResetDetourSafe(void *detourFn, void *dev, void *pPP, HRESULT &outHr);
 bool InvokeD3D9EndSceneDetourSafe(void *detourFn, void *dev, HRESULT &outHr);
 bool InvokeD3D9PresentDetourSafe(void *detourFn, void *dev, const void *pSrc, const void *pDst,

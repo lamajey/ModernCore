@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #pragma once
 
+#include "../core/local_live_pose_iface.h"
 #include "../core/rw_types.h"
 #include "../gfx/retained_gpu.h"
 
@@ -25,6 +26,7 @@ struct CachedSkinnedGeometry {
 	uint32_t                          totalIndices = 0;
 	uint16_t                          meshSerial   = 0;
 	uint32_t                          numBones     = 0;
+	uint64_t                          lastUsedFid  = 0;
 	bool                              hasNormals   = false;
 	std::vector<rw::RwMatrix>         invBind;
 	std::vector<CachedSkinnedSubmesh> submeshes;
@@ -40,7 +42,7 @@ public:
 	                          const rw::RpSkin *skin, const rw::RpHAnimHierarchy *hier);
 	void Flush(mc::gfx::ProxyD3D11Device9 *dev);
 	void PatchHandoffUPrev(mc::gfx::ProxyD3D11Device9 *dev, float uPrev);
-	void ClearLocalPedExitCarry(mc::gfx::ProxyD3D11Device9 *dev);
+	void HandoffLocalPedExitCarry(mc::gfx::ProxyD3D11Device9 *dev, const LiveRigidDelta *deltas = nullptr, uint32_t count = 0u);
 	void EvictGeometry(const rw::RpGeometry *geom);
 	void ClearCache();
 	void ResetFrame();
@@ -70,6 +72,7 @@ private:
 		rw::RwMatrix        atomicLtm;
 		bool                localSpace;
 		bool                isLocalPlayer;
+		const rw::RpHAnimHierarchy *hier = nullptr; // skeleton hierarchy pointer for modular-clump dedup (#175)
 	};
 
 	struct BonePose {
@@ -116,8 +119,8 @@ private:
 		bool                anyMoved;
 	};
 	struct GeomFastSlot {
-		const rw::RpGeometry        *geom = nullptr;
-		const CachedSkinnedGeometry *cg   = nullptr;
+		const rw::RpGeometry  *geom = nullptr;
+		CachedSkinnedGeometry *cg   = nullptr;
 	};
 	static constexpr uint32_t kGeomFastMask = 63u;
 

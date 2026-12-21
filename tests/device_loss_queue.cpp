@@ -53,14 +53,14 @@ struct Access {
 	{
 		auto *data = new uint8_t[4]{255, 255, 255, 255};
 		AcquireSRWLockExclusive(&(p.*Lock));
-		(p.*Uploads).push_back({nullptr, tex, data, nullptr, 0, 0, 0, 1, 1, 4, 4, false, true});
+		(p.*Uploads)({nullptr, tex, data, nullptr, 0, 0, 0, 1, 1, 4, 4, false, true});
 		(p.*Bytes).fetch_add(4);
 		(p.*Pending).store(true);
 		ReleaseSRWLockExclusive(&(p.*Lock));
 	}
 };
 template struct Access<&P::ThreadEntry, &P::m_thread, &P::m_dev, &P::m_ctx, &P::m_exec, &P::m_evWake,
-                       &P::m_evSyncDone, &P::m_slotEvents, &P::m_slotFree, &P::m_staticUpQ,
+                       &P::m_evSyncDone, &P::m_slotEvents, &P::m_slotFree, &P::PushStaticUploadLocked,
                        &P::m_staticUpBytes, &P::m_hasStaticUploads, &P::m_staticUpLock>;
 
 struct Removed {

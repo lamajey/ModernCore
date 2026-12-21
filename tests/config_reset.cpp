@@ -25,7 +25,6 @@ void MakeNonDefault(Config &c)
 	c.exclusiveFullscreen = !c.exclusiveFullscreen;
 	c.fontAtlas = !c.fontAtlas;
 	c.d3dxGpuCopy = !c.d3dxGpuCopy;
-	c.mouseMoveThrottle = !c.mouseMoveThrottle;
 	c.retainedStatic = !c.retainedStatic;
 	c.retainedDynamic = !c.retainedDynamic;
 	c.retainedIm3D = !c.retainedIm3D;
@@ -54,8 +53,6 @@ void MakeNonDefault(Config &c)
 	c.logEnabled = !c.logEnabled;
 	c.startupDiagnostics = !c.startupDiagnostics;
 	c.telemetry = !c.telemetry;
-	c.autoHitchReport = !c.autoHitchReport;
-	c.english = !c.english;
 	c.language = static_cast<uint8_t>((c.language + 1u) % 3u);
 }
 
@@ -75,7 +72,7 @@ int main()
 	Check(custom.enabled == defaults.enabled && custom.allowTearing == defaults.allowTearing &&
 	      custom.asyncPresent == defaults.asyncPresent && custom.borderless == defaults.borderless &&
 	      custom.exclusiveFullscreen == defaults.exclusiveFullscreen && custom.fontAtlas == defaults.fontAtlas &&
-	      custom.d3dxGpuCopy == defaults.d3dxGpuCopy && custom.mouseMoveThrottle == defaults.mouseMoveThrottle &&
+	      custom.d3dxGpuCopy == defaults.d3dxGpuCopy &&
 	      custom.retainedStatic == defaults.retainedStatic && custom.retainedDynamic == defaults.retainedDynamic &&
 	      custom.retainedIm3D == defaults.retainedIm3D && custom.hiZCulling == defaults.hiZCulling &&
 	      custom.ambientOcclusion == defaults.ambientOcclusion && custom.shaderFog == defaults.shaderFog &&
@@ -86,7 +83,6 @@ int main()
 	      custom.arizonaCpuOpt == defaults.arizonaCpuOpt && custom.hudEnabled == defaults.hudEnabled &&
 	      custom.hudToggleVk == defaults.hudToggleVk && custom.logEnabled == before.logEnabled &&
 	      custom.startupDiagnostics == defaults.startupDiagnostics && custom.telemetry == before.telemetry &&
-	      custom.autoHitchReport == defaults.autoHitchReport && custom.english == defaults.english &&
 	      custom.maxFps == defaults.maxFps && custom.simHz == defaults.simHz &&
 	      custom.pedTickHz == defaults.pedTickHz && custom.serverFps == defaults.serverFps &&
 	      custom.autoDumpFrame == defaults.autoDumpFrame && custom.language == defaults.language,

@@ -10,6 +10,7 @@ constexpr uintptr_t kRasterReadReturn         = 0x004CA151u;
 constexpr uintptr_t kExeCheckA                 = 0x0082457Cu;
 constexpr uintptr_t kExeCheckB                 = 0x008245BCu;
 constexpr uint16_t  kExeCheckVal               = 0x94BFu;
+constexpr uintptr_t kRadmirActivatePatchSite   = 0x00747FAAu;
 
 // Main loop & timing
 constexpr uintptr_t kIdle                      = 0x0053E920u;
@@ -44,6 +45,15 @@ constexpr uintptr_t kModelInfoMovzxOp          = 0x005343F7u; // 0xB7 = uint16 (
 constexpr uintptr_t kModelInfoPtrLoadImm       = 0x005343FDu; // imm32 pointer to CBaseModelInfo**
 constexpr uintptr_t kModelInfoCountCmpOp       = 0x004C5956u; // 81 F9 <imm32>
 constexpr uintptr_t kModelInfoCountImm         = 0x004C5958u;
+constexpr uintptr_t kModelInfoGetPtrsSite      = 0x00403DA4u; // 8B 04 85 <imm32> CModelInfo::GetModelInfo
+
+// Pool layout probe sites inside CEntity::RegisterReference (FLA-relocatable)
+constexpr uintptr_t kRefProbePedPoolLoad       = 0x00571BC3u; // 8B 3D <pool>
+constexpr uintptr_t kRefProbePedStrideImul     = 0x00571BD2u; // 69 DB <stride>
+constexpr uintptr_t kRefProbePedStrideSub      = 0x00571BE0u; // 81 EB <stride>
+constexpr uintptr_t kRefProbeObjPoolLoad       = 0x00571C51u; // 8B 1D <pool>
+constexpr uintptr_t kRefProbeObjStrideImul     = 0x00571C60u; // 69 FF <stride>
+constexpr uintptr_t kRefProbeObjStrideSub      = 0x00571C6Eu; // 81 EF <stride>
 
 // CStreaming::Update calls the incremental loader before checking collision streaming.
 constexpr uintptr_t kRequestModel              = 0x004087E0u;
@@ -53,6 +63,7 @@ constexpr uintptr_t kLoadRequestedModels       = 0x0040E3A0u;
 constexpr uintptr_t kRequestedModelsBody       = 0x015670A0u;
 constexpr uintptr_t kLoadAllCountRead          = 0x0040EA2Eu;
 constexpr uintptr_t kNumModelsRequested        = 0x008E4CB8u;
+constexpr uintptr_t kCurrArea                  = 0x00B72914u;
 constexpr uintptr_t kStreamingDisabled         = 0x009654B0u;
 constexpr uintptr_t kStreamingScene            = 0x009654BDu;
 constexpr uintptr_t kStreamingLoadAll          = 0x00965538u;
@@ -83,7 +94,49 @@ constexpr uintptr_t kMousePointerXInvert       = 0x00BA6744u;
 constexpr uintptr_t kMousePointerYInvert       = 0x00BA6745u;
 constexpr uintptr_t kPadUpdateMouse            = 0x0053F3C0u;
 constexpr uintptr_t kNewMouseState             = 0x00B73418u;
+constexpr uintptr_t kPadMouseDeltaX            = 0x00B73424u;
+constexpr uintptr_t kPadMouseDeltaY            = 0x00B73428u;
+constexpr uintptr_t kPadActiveState            = 0x00B73458u; // CPad::Pads[0] (+0x10E = bDisablePlayerControls)
+constexpr uintptr_t kPadMouseLock1             = 0x0053F417u;
+constexpr uintptr_t kPadMouseLock2             = 0x0053F41Fu;
+constexpr uintptr_t kPadMouseLock3             = 0x00541DF5u;
+constexpr uintptr_t kPadClearMouseHistory      = 0x00541BD0u;
+constexpr uintptr_t kRsMouseSetPos             = 0x006194A0u;
+constexpr uintptr_t kPsGlobalPtr               = 0x00C17054u;
+constexpr uintptr_t kGameState                 = 0x00C8D4C0u;
+constexpr uintptr_t kPlayersArrayPed           = 0x00B7CD98u;
+constexpr uintptr_t kLocalPedPtr               = 0x00B6F5F0u;
+constexpr uintptr_t kLocalVehPtr               = 0x00BA18FCu;
 constexpr uintptr_t kWeaponFireInstantHit      = 0x0073FB10u;
+
+// World physics & entity priority budget hooks
+constexpr uintptr_t kGameProcessWorldCall      = 0x0053C095u; // E8 -> CWorld::Process
+constexpr uintptr_t kWorldProcessFn            = 0x005684A0u;
+constexpr uintptr_t kAutoSkipPhysicsCall       = 0x006B2108u; // E8 -> CPhysical::SkipPhysics
+constexpr uintptr_t kPhysicalSkipPhysicsFn     = 0x005433B0u;
+constexpr uintptr_t kAutoProcessControlFn      = 0x006B1880u;
+constexpr uintptr_t kPhysProcessColFn          = 0x0054DFB0u;
+constexpr uintptr_t kPhysProcessShiftFn        = 0x0054DB10u;
+constexpr uintptr_t kEntityUpdateRwMatFn       = 0x00446F90u;
+constexpr uintptr_t kEntityUpdateRwFrameFn     = 0x00532B00u;
+
+// SSE2 CMatrix / Transform / HAnim hooks
+constexpr uintptr_t kMatrixUpdateRw            = 0x0059AD70u;
+constexpr uintptr_t kMatrixSetRotateXOnly      = 0x0059AFA0u;
+constexpr uintptr_t kMatrixSetRotateYOnly      = 0x0059AFE0u;
+constexpr uintptr_t kMatrixSetRotateZOnly      = 0x0059B020u;
+constexpr uintptr_t kMatrixSetRotateX          = 0x0059B060u;
+constexpr uintptr_t kMatrixSetRotateY          = 0x0059B0A0u;
+constexpr uintptr_t kMatrixSetRotateZ          = 0x0059B0E0u;
+constexpr uintptr_t kMatrixInvert              = 0x0059B920u;
+constexpr uintptr_t kMatrixMul                 = 0x0059BE30u;
+constexpr uintptr_t kQuatSlerp                 = 0x0059C300u;
+constexpr uintptr_t kCrossProduct              = 0x0059C730u;
+constexpr uintptr_t kMatrixMulVec              = 0x0059C890u;
+constexpr uintptr_t kTransformPoint            = 0x0054ECE0u;
+constexpr uintptr_t kTransformPoints           = 0x0054ED20u;
+constexpr uintptr_t kHAnimIDGetIndex           = 0x007C51A0u;
+constexpr uintptr_t kHAnimStdKeyFrameToMatrix  = 0x007C5B80u;
 
 // RenderWare global lighting (gtasa-pc-matching: src/Game/RwStuff/lights.cpp, verified in exe)
 constexpr uintptr_t kLightAmbient              = 0x00C886E8u; // RpLight *pAmbient

@@ -3,10 +3,28 @@
 
 #include <d3d9.h>
 #include <d3d11.h>
+#include <math.h>
 #include <stdint.h>
 #include <vector>
 
 namespace mc::gfx {
+
+inline bool ProjectWorldToScreen(const float w[3], const D3DMATRIX &view, const D3DMATRIX &proj,
+                                 float vpW, float vpH, float &outSx, float &outSy)
+{
+	const float vx = w[0] * view._11 + w[1] * view._21 + w[2] * view._31 + view._41;
+	const float vy = w[0] * view._12 + w[1] * view._22 + w[2] * view._32 + view._42;
+	const float vz = w[0] * view._13 + w[1] * view._23 + w[2] * view._33 + view._43;
+	const float vw = w[0] * view._14 + w[1] * view._24 + w[2] * view._34 + view._44;
+	const float cx = vx * proj._11 + vy * proj._21 + vz * proj._31 + vw * proj._41;
+	const float cy = vx * proj._12 + vy * proj._22 + vz * proj._32 + vw * proj._42;
+	const float cw = vx * proj._14 + vy * proj._24 + vz * proj._34 + vw * proj._44;
+	if (!isfinite(cx) || !isfinite(cy) || !isfinite(cw) || cw <= 0.05f)
+		return false;
+	outSx = ((cx / cw) * 0.5f + 0.5f) * vpW;
+	outSy = (0.5f - (cy / cw) * 0.5f) * vpH;
+	return true;
+}
 
 class FrameCmdBuffer;
 
@@ -173,6 +191,7 @@ private:
 	D3DMATRIX     m_prevSimProj{};
 	float         m_simCamPos[3]    = {};
 	float         m_prevCamPos[3]   = {};
+	float         m_deltaBuf[512u * 4u] = {};
 	uint32_t      m_vpW             = 0;
 	uint32_t      m_vpH             = 0;
 	MoonLayers    m_moonLayers{}; // [RenderThread] Valid only for the current sim command buffer.

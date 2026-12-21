@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #pragma once
 
+#include "arena_trim_policy.h"
 #include "d3d11_buf_snapshot.h"
 #include "d3d11_resources.h"
 #include "d3d11_shaders.h"
@@ -63,7 +64,6 @@ enum class CmdOp : uint8_t {
 	RetainedTrimPools,
 	RetainedUploadMotion,
 	SetPassthroughMotion,
-	SetPassthroughBounds,
 	WorldTextBatch,
 	SetRadarTransform, World2DAnchors,
 };
@@ -166,6 +166,7 @@ public:
 	const uint8_t *CmdData() const { return m_cmdData; }
 	size_t         CmdBytes() const { return m_cmdBytes; }
 	size_t         ArenaBytes() const { return m_arenaBytes; }
+	size_t         ArenaCap() const { return m_arenaCap; }
 	MoonProjection moon{}; // [SimThread -> RenderThread] First command after the projected center.
 	uint32_t       FrameSeq() const { return m_frameSeq; }
 	void           SetMotionDeltas(const GpuMotionDelta *d, uint32_t n) { if (d && n) m_motionDeltas.assign(d, d + n); else m_motionDeltas.clear(); }
@@ -182,6 +183,9 @@ public:
 	{
 		return const_cast<uint8_t *>(ArenaPtr(off));
 	}
+
+	// 32-bit VA pressure: hand back the storage of a slot that holds no commands. Returns bytes freed.
+	size_t ReleaseIdleMemory(bool slotFree);
 
 private:
 	struct RetainedRef {
@@ -508,15 +512,6 @@ struct CmdSetPassthroughMotion {
 	uint32_t motionId;
 };
 
-static constexpr uint32_t kPassBoundValid   = 1u;
-static constexpr uint32_t kPassBoundStatic  = 2u;
-static constexpr uint32_t kPassBoundDynamic = 4u;
-
-struct CmdSetPassthroughBounds {
-	float    sphere[4];
-	uint32_t valid; // bitmask: kPassBoundValid | kPassBoundStatic | kPassBoundDynamic
-};
-
 struct CmdSetRadarTransform {
 	float    cx, cy, rx, ry;
 	uint32_t mode; // 0 = off, 1 = rotate 2D HUD radar map/blips around (cx, cy) by live delta yaw
@@ -597,7 +592,7 @@ public:
 	void BlitCursorOverlay(ID3D11RenderTargetView *dstRtv, UINT dstW, UINT dstH,
 	                       ID3D11ShaderResourceView *cursorSrv, int dstX, int dstY, UINT curW, UINT curH);
 	void GetGpuBreakdownMs(float outMs[5]) const;
-	bool IsVirtualGpu() const { return m_isVirtualGpu; } bool IsHybridGpu() const { return m_isHybridGpu.load(std::memory_order_relaxed); } bool IsDiscreteGpu() const { return m_isDiscreteGpu; }
+	bool IsVirtualGpu() const { return m_isVirtualGpu; } bool IsHybridGpu() const { return m_isHybridGpu.load(std::memory_order_relaxed); } bool IsDiscreteGpu() const { return m_isDiscreteGpu; } bool IsLowEndIgpu() const { return m_isLowEndIgpu; }
 	void SetHybridGpu(bool hybrid) { m_isHybridGpu.store(hybrid, std::memory_order_relaxed); }
 	LUID AdapterLuid() const { return m_adapterLuid; } bool AdapterHasOutputs() const { return m_adapterHasOutputs; }
 	uint32_t AdapterVendorId() const { return m_adapterVid; } uint32_t AdapterVramMb() const { return m_adapterVramMb; }
@@ -625,7 +620,6 @@ private:
 	bool ExecuteRetainedOp(CmdOp op, const void *pay, const FrameCmdBuffer &buf,
 	                       bool isReplay, bool skipOffscreen, bool dumping,
 	                       const D3DMATRIX *liveViewOverride, uint32_t cmdOff);
-	bool IsPassthroughDrawCulled(bool isReplay);
 	void UploadUpVerts(const uint8_t *data, uint32_t bytes, uint32_t stride, uint32_t &outBaseVert);
 	void UploadUpIndices(const uint8_t *data, uint32_t bytes, DXGI_FORMAT fmt, uint32_t &outStartIdx, uint32_t rebaseSub = 0u);
 	ID3D11BlendState        *GetBlendState();
@@ -729,7 +723,7 @@ private:
 	WorldTextGpuRenderer  m_worldText;
 	HbaoPass              m_hbao;
 	World2DReproj         m_world2d;
-	bool                  m_retainedReady = false, m_isVirtualGpu = false, m_isAppleMetal = false, m_isDiscreteGpu = false, m_adapterHasOutputs = false;
+	bool                  m_retainedReady = false, m_isVirtualGpu = false, m_isAppleMetal = false, m_isDiscreteGpu = false, m_isLowEndIgpu = false, m_adapterHasOutputs = false;
 	std::atomic<bool>     m_isHybridGpu{false};
 	LUID                  m_adapterLuid{};
 	uint32_t              m_adapterVid = 0u, m_adapterVramMb = 0u;
@@ -797,7 +791,12 @@ private:
 
 	PodExecState              m_simStartPod{};
 	PodExecState              m_simEndPod{};
+	PodExecState              m_savedIsoEndPod{};
 	bool                      m_hasSimPod      = false;
+	float                     m_tmpVsCb[256 * 4] = {};
+	float                     m_tmpPsCb[256 * 4] = {};
+	std::vector<Im3DDrawSubmit> m_patchedImDraws;
+	std::vector<uint32_t>       m_fanIdxScratch;
 	void CapturePodState(PodExecState &out) const;
 	void RestorePodState(const PodExecState &in, bool skipConstF = false);
 
@@ -954,7 +953,6 @@ private:
 	uint32_t                  m_psConstB          = 0;
 	const D3DMATRIX          *m_replayLiveView        = nullptr;
 	ID3D11RenderTargetView   *m_execMainRtv           = nullptr;
-	void FillRadarCb(float &outMode, float outCenter[4], float outTrig[4]) const;
 	uint32_t                  m_curPassthroughMotionId = 0;
 	float                     m_subTickBackAlpha       = 0.0f;
 	float                     m_replayProjScale        = 1.0f;
@@ -962,15 +960,9 @@ private:
 	float                     m_radarCx = 0.0f, m_radarCy = 0.0f, m_radarRx = 1.0f, m_radarRy = 1.0f;
 	uint32_t                  m_radarMode = 0u;
 	bool                      m_radarScissorActive = false, m_w2dSuppress = false;
-	float                     m_passBoundSphere[4]     = {};
-	uint32_t                  m_passBoundFlags         = 0;
 	uint32_t                  m_curFrameSeq            = 0;
-	float                     m_simFrustum[6][4]       = {};
-	bool                      m_simFrustumDirty        = true;
 	bool                      m_simHiZSafe             = false;
 	float                     m_simHiZDCam             = 0.0f;
-	float                     m_liveFrustum[6][4]      = {};
-	bool                      m_liveFrustumDirty       = true;
 	bool                      m_liveHiZSafe            = false;
 	float                     m_liveHiZDCam            = 0.0f;
 
@@ -1102,6 +1094,10 @@ private:
 	ID3D11Buffer             *m_lastRepVsFrameCb = nullptr;
 	bool                      m_lastRepVsFrameIsRhw = false, m_lastRepVsFrameUseLive = false, m_lastRepVsFrameRadar = false, m_lastRepVsFrameValid = false, m_cachedSimCamValid = false;
 	float                     m_cachedSimCamPos[3] = {};
+	float                     m_prevWeatherCamPos[3] = {};
+	float                     m_prevWeatherWorld[3] = {};
+	uint32_t                  m_prevWeatherSeq = 0u;
+	bool                      m_hasPrevWeather = false;
 
 	std::unordered_map<uint64_t, ID3D11BlendState *>        m_blendCache;
 	std::unordered_map<uint64_t, ID3D11DepthStencilState *> m_dsCache;
@@ -1121,7 +1117,9 @@ private:
 
 inline uint8_t ComputeAdaptiveAnisoTarget(uint8_t curTier, float emaMs, bool isDiscreteGpu, uint32_t vramMb)
 {
-	if (isDiscreteGpu && vramMb >= 2048u) { if (curTier >= 2u && emaMs > 10.0f) return 1u; if (curTier == 1u && emaMs < 7.0f) return 2u; return (curTier == 0u) ? 1u : curTier; }
+	if (isDiscreteGpu && vramMb >= 3072u) { if (curTier >= 2u && emaMs > 10.0f) return 1u; if (curTier == 1u && emaMs < 7.0f) return 2u; return (curTier == 0u) ? 1u : curTier; }
+	// 2 GB entry-level discrete GPUs (e.g. GT 1030 / GTX 750 Ti): step down from 8x/16x AF above 4.5 ms to keep 1080p fillrate smooth.
+	if (isDiscreteGpu && vramMb >= 2048u) { if (curTier == 2u && emaMs > 4.5f) return 1u; if (curTier == 1u && emaMs > 8.5f) return 0u; if (curTier == 0u && emaMs < 6.0f) return 1u; if (curTier == 1u && emaMs < 3.0f) return 2u; return curTier; }
 	if (isDiscreteGpu) { if (curTier == 2u && emaMs > 5.0f) return 1u; if (curTier == 1u && emaMs > 10.0f) return 0u; if (curTier == 0u && emaMs < 7.0f) return 1u; if (curTier == 1u && emaMs < 3.5f) return 2u; return curTier; }
 	if (emaMs > 5.0f) return 0u; if (curTier == 2u && emaMs > 3.5f) return 1u; if (curTier == 0u && emaMs < 3.5f) return 1u; if (curTier == 1u && emaMs < 2.0f) return 2u; return curTier;
 }

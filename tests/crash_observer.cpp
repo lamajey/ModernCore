@@ -39,6 +39,8 @@ const char *LogPath()          { return g_testLogPath; }
 const char *PrevLogPath()      { return g_testPrevPath; }
 const char *CrashLogPath()     { return g_testLogPath; }
 const char *PendingCrashPath() { return g_testPendingPath; }
+const wchar_t *LogPathW()      { return L""; }
+const wchar_t *PrevLogPathW()  { return L""; }
 
 void IssueReportNotifyCrashImmediate(const char *summary)
 {

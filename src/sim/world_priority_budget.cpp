@@ -3,26 +3,28 @@
 #include "../core/debug_activity.h"
 #include "sim/subtick_engine.h"
 
+#include "core/gta_addrs.h"
 #include "core/log.h"
 #include "core/patch.h"
+#include "core/util_inline.h"
 
 #include <windows.h>
 
 namespace mc::sim {
 namespace {
 
-// Verified GTA:SA 1.0 US addresses (checked directly against gta_sa.exe)
-constexpr uintptr_t kGameProcessWorldCall  = 0x0053C095u; // E8 06 C4 02 00 -> CWorld::Process (0x005684A0)
-constexpr uintptr_t kWorldProcessFn        = 0x005684A0u;
-constexpr uintptr_t kAutoSkipPhysicsCall   = 0x006B2108u; // E8 A3 12 E9 FF -> CPhysical::SkipPhysics (0x005433B0)
-constexpr uintptr_t kPhysicalSkipPhysicsFn = 0x005433B0u;
-constexpr uintptr_t kAutoProcessControlFn  = 0x006B1880u; // 81 EC D8 00 00 00 (6 bytes)
-constexpr uintptr_t kPhysProcessColFn      = 0x0054DFB0u; // 6A FF 64 A1 00 00 00 00 (8 bytes)
-constexpr uintptr_t kPhysProcessShiftFn    = 0x0054DB10u; // 55 8B EC 83 E4 F8 (6 bytes)
-constexpr uintptr_t kLocalPedPtrAddr       = 0x00B6F5F0u; // CWorld::Players[0].m_pPed (FindPlayerPed)
-constexpr uintptr_t kLocalVehPtrAddr       = 0x00BA18FCu; // FindPlayerVehicle cache (or ped+0x58C)
-constexpr uintptr_t kEntityUpdateRwMatFn   = 0x00446F90u; // CEntity::UpdateRwMatrix
-constexpr uintptr_t kEntityUpdateRwFrameFn = 0x00532B00u; // CEntity::UpdateRwFrame (marks root dirty for RwFrameGetLTM)
+// Verified GTA:SA 1.0 US addresses (centralized in core/gta_addrs.h)
+constexpr uintptr_t kGameProcessWorldCall  = gta::kGameProcessWorldCall;
+constexpr uintptr_t kWorldProcessFn        = gta::kWorldProcessFn;
+constexpr uintptr_t kAutoSkipPhysicsCall   = gta::kAutoSkipPhysicsCall;
+constexpr uintptr_t kPhysicalSkipPhysicsFn = gta::kPhysicalSkipPhysicsFn;
+constexpr uintptr_t kAutoProcessControlFn  = gta::kAutoProcessControlFn;
+constexpr uintptr_t kPhysProcessColFn      = gta::kPhysProcessColFn;
+constexpr uintptr_t kPhysProcessShiftFn    = gta::kPhysProcessShiftFn;
+constexpr uintptr_t kLocalPedPtrAddr       = gta::kLocalPedPtr;
+constexpr uintptr_t kLocalVehPtrAddr       = gta::kLocalVehPtr;
+constexpr uintptr_t kEntityUpdateRwMatFn   = gta::kEntityUpdateRwMatFn;
+constexpr uintptr_t kEntityUpdateRwFrameFn = gta::kEntityUpdateRwFrameFn;
 
 // Verified GTA:SA 1.0 US struct offsets (sa_modern + gta_sa.exe)
 constexpr size_t   kOffEntityMatrix       = 0x14u;
@@ -91,14 +93,7 @@ bool         g_ctrlOverBudget    = false;
 bool         g_colOverBudget     = false;
 bool         g_shiftOverBudget   = false;
 uint32_t     g_qpcPollCounter    = 0;
-volatile LONG g_clampedGraceTicks = 0;
-
-inline int64_t QpcNow()
-{
-	LARGE_INTEGER li{};
-	QueryPerformanceCounter(&li);
-	return li.QuadPart;
-}
+int64_t      g_clampedGraceUntilQpc = 0; // [SimThread] fixed 300ms wall-time deadline (tickrate-independent)
 
 inline uintptr_t ReadRel32Target(uintptr_t callAddr)
 {
@@ -236,11 +231,15 @@ void __cdecl HkWorldProcess()
 	g_localPed = *reinterpret_cast<void *const *>(kLocalPedPtrAddr);
 	g_localVeh = nullptr;
 	if (g_localPed) {
-		const auto *lp = reinterpret_cast<const uint8_t *>(g_localPed);
-		g_localVeh = *reinterpret_cast<void *const *>(lp + kOffPedVehPtr);
-		if (!g_localVeh) {
-			auto *c = *reinterpret_cast<uint8_t *const *>(lp + 0x584u);
-			if (c && reinterpret_cast<uintptr_t>(c) >= 0x10000u && (c[0x36u] & 7u) == 2u) g_localVeh = c;
+		__try {
+			const auto *lp = reinterpret_cast<const uint8_t *>(g_localPed);
+			g_localVeh = *reinterpret_cast<void *const *>(lp + kOffPedVehPtr);
+			if (!g_localVeh) {
+				auto *c = *reinterpret_cast<uint8_t *const *>(lp + 0x584u);
+				if (c && reinterpret_cast<uintptr_t>(c) >= 0x10000u && (c[0x36u] & 7u) == 2u) g_localVeh = c;
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			g_localVeh = nullptr;
 		}
 	}
 	if (!g_localVeh)
@@ -253,14 +252,11 @@ void __cdecl HkWorldProcess()
 	} __finally {
 		g_inWorldProcess = false;
 		if (!inSub) {
-			const int64_t worldDur = QpcNow() - g_worldStartQpc;
+			const int64_t nowQpc   = QpcNow();
+			const int64_t worldDur = nowQpc - g_worldStartQpc;
 			if (g_manualTrace.load(std::memory_order_relaxed)) g_tickTimers.Add(TickActivity::World, worldDur);
-			if ((g_ctrlOverBudget || g_colOverBudget || g_shiftOverBudget) && worldDur >= (g_qpcFreq * 5500LL) / 1000000LL) {
-				InterlockedExchange(&g_clampedGraceTicks, 30);
-			} else {
-				const LONG cur = InterlockedCompareExchange(&g_clampedGraceTicks, 0, 0);
-				if (cur > 0) InterlockedDecrement(&g_clampedGraceTicks);
-			}
+			if ((g_ctrlOverBudget || g_colOverBudget || g_shiftOverBudget) && worldDur >= (g_qpcFreq * 5500LL) / 1000000LL)
+				g_clampedGraceUntilQpc = nowQpc + (g_qpcFreq * 300LL) / 1000LL;
 		}
 	}
 }
@@ -420,13 +416,13 @@ void InstallWorldPriorityBudget()
 
 void ShutdownWorldPriorityBudget()
 {
-	g_inWorldProcess = false;
-	InterlockedExchange(&g_clampedGraceTicks, 0);
+	g_inWorldProcess       = false;
+	g_clampedGraceUntilQpc = 0;
 }
 
 bool WasWorldBudgetClampedRecently()
 {
-	return InterlockedCompareExchange(&g_clampedGraceTicks, 0, 0) > 0;
+	return g_clampedGraceUntilQpc > 0 && QpcNow() < g_clampedGraceUntilQpc;
 }
 
 } // namespace mc::sim

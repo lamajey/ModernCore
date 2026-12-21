@@ -97,9 +97,11 @@ constexpr uintptr_t kFnIsOccluded         = 0x71FAE0u;
 // Dynamically captured live operands (FLA / core.asi / arizona.asi / vorbisfile.dll safe).
 uintptr_t        g_modelInfoPtrsOnScreen = 0xA9B0C8u;
 bool             g_unsignedIdOnScreen    = false;
+int32_t          g_modelInfoMaxCount     = 0;
 
 uintptr_t        g_modelInfoPtrsBig      = 0xA9B0C8u;
 bool             g_unsignedIdBig         = false;
+bool             g_unsignedOtherTimeBig  = false;
 SetupMapEntityVisFn g_fnSetupMapVis      = reinterpret_cast<SetupMapEntityVisFn>(0x553F60u);
 GetIsOnScreenFn  g_fnIsVisibleBig        = reinterpret_cast<GetIsOnScreenFn>(0x536BC0u);
 
@@ -295,7 +297,9 @@ __forceinline uintptr_t LiveModelInfoPtrs(uintptr_t &cached) noexcept
 
 bool __fastcall HkEntityGetIsOnScreen(const uint8_t *ent, void *)
 {
+	if (reinterpret_cast<uintptr_t>(ent) < 0x10000u) return false;
 	const int modelId = ReadModelId(ent, g_unsignedIdOnScreen);
+	if (modelId < 0 || (g_modelInfoMaxCount > 0 && modelId >= g_modelInfoMaxCount)) return false;
 	const auto *const *miTable = reinterpret_cast<const uint8_t *const *>(LiveModelInfoPtrs(g_modelInfoPtrsOnScreen));
 	const uint8_t *mi = miTable[modelId];
 	if (reinterpret_cast<uintptr_t>(mi) < 0x10000u) return false;
@@ -344,6 +348,8 @@ int __cdecl HkSetupBigBuildingVisibility(uint8_t *ent, float *outDist)
 {
 	const int32_t currArea = *reinterpret_cast<const int32_t *>(kCurrArea);
 	const int modelId = ReadModelId(ent, g_unsignedIdBig);
+	if (modelId < 0 || (g_modelInfoMaxCount > 0 && modelId >= g_modelInfoMaxCount))
+		return 0;
 	auto *const *miTable = reinterpret_cast<uint8_t *const *>(LiveModelInfoPtrs(g_modelInfoPtrsBig));
 	uint8_t *mi = miTable[modelId];
 	if (reinterpret_cast<uintptr_t>(mi) < 0x10000u)
@@ -358,13 +364,20 @@ int __cdecl HkSetupBigBuildingVisibility(uint8_t *ent, float *outDist)
 	const uint8_t modelType = reinterpret_cast<ModelGetTypeFn>(miVt[4])(mi, nullptr);
 	if (modelType == 3u) {
 		const uint8_t *ti = reinterpret_cast<ModelGetTimeInfoFn>(miVt[5])(mi, nullptr);
-		const int16_t otherTimeModel = *reinterpret_cast<const int16_t *>(ti + 2);
-		uint8_t *otherMi = (otherTimeModel != -1) ? miTable[otherTimeModel] : nullptr;
+		if (reinterpret_cast<uintptr_t>(ti) < 0x10000u)
+			return 0;
+		const int32_t otherTimeModel = g_unsignedOtherTimeBig
+			? static_cast<int32_t>(*reinterpret_cast<const uint16_t *>(ti + 2))
+			: static_cast<int32_t>(*reinterpret_cast<const int16_t *>(ti + 2));
+		const bool otherIsNone = g_unsignedOtherTimeBig ? (otherTimeModel == 0xFFFF) : (otherTimeModel == -1);
+		const bool otherInRange = !otherIsNone && otherTimeModel >= 0 &&
+		                          (g_modelInfoMaxCount <= 0 || otherTimeModel < g_modelInfoMaxCount);
+		uint8_t *otherMi = otherInRange ? miTable[otherTimeModel] : nullptr;
 		const bool otherLoaded = (reinterpret_cast<uintptr_t>(otherMi) >= 0x10000u) &&
 		                         (*reinterpret_cast<void **>(otherMi + 0x1C) != nullptr);
 		const bool inRange = reinterpret_cast<IsInTimeRangeFn>(kFnIsInTimeRange)(ti[0], ti[1]);
 		if (!inRange) {
-			if (otherTimeModel == -1 || otherLoaded) {
+			if (otherIsNone || otherLoaded) {
 				void **entVt = *reinterpret_cast<void ***>(ent);
 				reinterpret_cast<EntityDeleteRwFn>(entVt[8])(ent, nullptr);
 				return 0;
@@ -523,6 +536,7 @@ void __cdecl HkScanSectorList(int sx, int sy)
 				if ((*(ent + 0x36) & 7u) != 4u)
 					break;
 				const int mid = ReadModelId(ent, g_unsignedIdObj);
+				if (mid < 0 || (g_modelInfoMaxCount > 0 && mid >= g_modelInfoMaxCount)) break;
 				uint8_t *mi = miTable[mid];
 				if (reinterpret_cast<uintptr_t>(mi) < 0x10000u) break;
 				void **miVt = *reinterpret_cast<void ***>(mi);
@@ -874,16 +888,22 @@ void InstallRendererOpt(bool retainedReady)
 		0x00, 0x56, 0x8B, 0x74, 0x24, 0x18, 0x0F
 	};
 	static constexpr uint8_t kSigBigVisB[6] = { 0x46, 0x22, 0x57, 0x8B, 0x3C, 0x85 };
+	static constexpr uint8_t kSigOtherTimeTail[2] = { 0x68, 0x02 };
 	bool okBigVis = false;
 	if (SafeMatch(kSetupBigBuildingVis, kSigBigVisA, sizeof(kSigBigVisA)) &&
 	    SafeMatch(kSetupBigBuildingVis + 16u, kSigBigVisB, sizeof(kSigBigVisB)) &&
+	    IsReadableRange(reinterpret_cast<const void *>(0x554699u), 4) &&
+	    *reinterpret_cast<const uint8_t *>(0x554699u) == 0x0Fu &&
+	    SafeMatch(0x55469Bu, kSigOtherTimeTail, sizeof(kSigOtherTimeTail)) &&
 	    IsReadableRange(reinterpret_cast<const void *>(0x554714u), 5) &&
 	    IsReadableRange(reinterpret_cast<const void *>(0x55480Au), 5) &&
 	    *reinterpret_cast<const uint8_t *>(0x554714u) == 0xE8u &&
 	    *reinterpret_cast<const uint8_t *>(0x55480Au) == 0xE8u) {
 		const uint8_t op = *reinterpret_cast<const uint8_t *>(kSetupBigBuildingVis + 15u);
-		if (op == 0xBFu || op == 0xB7u) {
-			g_unsignedIdBig  = (op == 0xB7u);
+		const uint8_t opOther = *reinterpret_cast<const uint8_t *>(0x55469Au);
+		if ((op == 0xBFu || op == 0xB7u) && (opOther == 0xBFu || opOther == 0xB7u)) {
+			g_unsignedIdBig        = (op == 0xB7u);
+			g_unsignedOtherTimeBig = (opOther == 0xB7u);
 			memcpy(&g_modelInfoPtrsBig, reinterpret_cast<const void *>(kSetupBigBuildingVis + 22u), 4);
 			g_fnIsVisibleBig = reinterpret_cast<GetIsOnScreenFn>(ResolveCallTarget(0x554714u));
 			g_fnSetupMapVis  = reinterpret_cast<SetupMapEntityVisFn>(ResolveCallTarget(0x55480Au));
@@ -966,6 +986,7 @@ void InstallRendererOpt(bool retainedReady)
 	if (okInsert) ++hooked;
 
 	// 7. Full CRenderer::PreRender (0x553910) + non-CObject InsertEntityIntoSortedList fast path.
+	g_modelInfoMaxCount = ProbeModelInfoTable().count;
 	uintptr_t preMiPtrs = g_modelInfoPtrsOnScreen;
 	bool      preUnsId  = g_unsignedIdOnScreen;
 	if (preMiPtrs == 0xA9B0C8u && okBigVis && g_modelInfoPtrsBig != 0xA9B0C8u) {

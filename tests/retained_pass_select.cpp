@@ -1,10 +1,9 @@
 
 #include "retained/draw_pass.h"
+#include "retained/vertex_alpha.h"
 
-#include <fstream>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 using namespace mc::retained;
 
@@ -61,17 +60,6 @@ void ExpectTranslucent(DrawPassInputs in, bool want, const char *what)
 	}
 }
 
-
-bool ReadFile(const char *path, char *out, size_t cap)
-{
-	std::ifstream f(path, std::ios::binary);
-	if (!f) return false;
-	f.read(out, static_cast<std::streamsize>(cap - 1u));
-	const auto n = static_cast<size_t>(f.gcount());
-	out[n] = '\0';
-	return n > 0u;
-}
-
 } // namespace
 
 int main()
@@ -107,28 +95,21 @@ int main()
 	ExpectPass(Make(false, true, true, true, true, true, 255u), DrawPassKind::Cutout,
 	           "car pipe vertex alpha blends with prelighting");
 
-	uint8_t minAlpha = 255u;
-	for (int blend = 0; blend < 2; ++blend) {
-		for (int va = 0; va < 2; ++va) {
-			DrawPassInputs in = Make(false, va != 0, blend != 0, true, true, false, minAlpha);
-			ExpectTranslucent(in, (va != 0 && blend != 0),
+	// Merged vertex_alpha_policy truth-table check: VertAlphaBlends == (hasVertexAlpha && hasPrelit).
+	Check(VertAlphaBlends(true, true), "vertex alpha with prelighting blends");
+	Check(!VertAlphaBlends(true, false), "vertex alpha without prelighting stays opaque");
+	Check(!VertAlphaBlends(false, true), "no vertex alpha never blends because of the prelit flag");
+	Check(!VertAlphaBlends(false, false), "nothing to blend");
+	for (int va = 0; va < 2; ++va) {
+		for (int prelit = 0; prelit < 2; ++prelit) {
+			Check(VertAlphaBlends(va != 0, prelit != 0) == (va != 0 && prelit != 0),
+			      "VertAlphaBlends predicate is exact conjunction");
+			DrawPassInputs in = Make(false, va != 0, prelit != 0, true, true, false, 255u);
+			Check(BlendsVertexAlpha(in) == (va != 0 && prelit != 0),
+			      "BlendsVertexAlpha tracks VertAlphaBlends");
+			ExpectTranslucent(in, (va != 0 && prelit != 0),
 			                  "translucency tracks vertex alpha AND prelit only");
 		}
-	}
-
-
-	static char src[1 << 20];
-	if (ReadFile("src/gfx/retained_shaders.cpp", src, sizeof(src))) {
-		Check(strstr(src, "saturate(mCol.rgb * lit + extraPrelit), vCol.a * mCol.a") != nullptr,
-		      "rigid lit VS keeps prelit vertex alpha");
-		Check(strstr(src, "saturate(mCol.rgb * (aCol * aProp + sCol * (dProp * ndotl) + prelitAdd)), vCol.a * mCol.a") != nullptr,
-		      "merged-opaque lit VS keeps prelit vertex alpha");
-		static char cap[1 << 20];
-		Check(ReadFile("src/retained/leaf_capture.cpp", cap, sizeof(cap)), "missing capture source");
-			Check(strstr(cap, "DebugSessionRecordVertexAlphaDraw(BlendsVertexAlpha(passIn) ? 1u : 2u)") != nullptr,
-			      "leaf capture reports the vertex-alpha blend split");
-	} else {
-		Check(false, "missing shader source");
 	}
 
 	if (g_failures) {

@@ -205,6 +205,13 @@ bool RequiresUnsupportedSampledTextureDecoding(D3DFORMAT fmt)
 	case D3DFMT_UYVY:
 		// Palette indices and packed video pixels cannot be sampled using BGRA storage.
 		return true;
+	case D3DFMT_L6V5U5:
+	case D3DFMT_Q16W16V16U16:
+		// Two-stage bump-map normals. The compatibility fallback stores them as 4-byte BGRA, but they
+		// are 2 and 8 bytes per texel: L6V5U5 loses half of the data and Q16W16V16U16 runs past the
+		// end of the texture. isKnown and the fallback size math stay as they are for the other paths
+		// (render targets, depth, CPU surfaces), only sampled use is refused.
+		return true;
 	default:
 		return false;
 	}

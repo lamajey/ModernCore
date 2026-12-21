@@ -20,7 +20,6 @@
 #include "../core/gta_addrs.h"
 #include "../core/log.h"
 #include "../core/patch.h"
-#include "../core/render_debug.h"
 #include "../core/rw_types.h"
 #include "../core/sentinel.h"
 #include "../sim/cpu_opt_gta.h"
@@ -87,61 +86,31 @@ RwLightSnap g_pendingLights{};
 DayNightBatch g_pendingDn; // [SimThread]
 InstancePrelightCache g_instancePrelight; // [SimThread]
 uint32_t    g_sortSeq = 0;
-uint64_t    g_dbgLastSimFrame = 0;
-uint32_t    g_dbgBatchIdx = 0;
 bool        g_installed = false;
 int         g_sehFaults = 0;
-
-void CopyRwTexNameSafe(const rw::RpMaterial *mat, char out[24])
-{
-	out[0] = '\0';
-	if (!mat || !mat->texture) return;
-	for (int i = 0; i < 23; ++i) {
-		const char ch = mat->texture->name[i];
-		if (ch == '\0') break;
-		out[i] = (ch >= 32 && ch < 127) ? ch : '?';
-		out[i + 1] = '\0';
-	}
-}
-
-void RecordDebugReject(rw::RpAtomic *atomic, const rw::RpGeometry *geom, uint8_t reason,
-                       bool isDnPipe, bool isBuildingPipe, bool isCarPipe,
-                       uint32_t extraCode, const rw::RpMaterial *mat,
-                       const mc::gfx::ProxyD3D11Device9::RetainedRenderStates *rs,
-                       const rw::RwMatrix *ltm)
-{
-	if (!mc::IsRenderDebugRecording() || !g_dev) return;
-	mc::RndDbgRejectedItem r{};
-	r.simFrameId = g_dev->CurrentFrameId();
-	r.atomicLow  = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(atomic));
-	r.numMeshes  = (geom && geom->mesh) ? geom->mesh->numMeshes : 0u;
-	r.extraCode  = extraCode;
-	r.reason     = reason;
-	r.pipe       = isCarPipe ? 3u : (isDnPipe ? 2u : (isBuildingPipe ? 1u : 0u));
-	if (rs) {
-		r.zWrite     = rs->zWrite ? 1u : 0u;
-		r.alphaBlend = rs->alphaBlend ? 1u : 0u;
-		r.cullMode   = static_cast<uint8_t>(rs->cullMode & 0xFFu);
-		r.alphaRef   = static_cast<uint8_t>(rs->alphaRef & 0xFFu);
-	}
-	if (ltm) {
-		r.worldPos[0] = ltm->pos.x; r.worldPos[1] = ltm->pos.y; r.worldPos[2] = ltm->pos.z;
-	}
-	CopyRwTexNameSafe(mat, r.texName);
-	mc::RenderDebugRecordRejected(r);
-}
 
 void SampleRwLightsNoSeh(RwLightSnap &out)
 {
 	out = RwLightSnap{};
+	auto fnGetLtm = reinterpret_cast<FrameGetLtmFn>(gta::kRwFrameGetLtm);
+	bool ambActive = false;
 	const rw::RpLight *pAmb = *reinterpret_cast<const rw::RpLight *const *>(gta::kLightAmbient);
 	if (pAmb && reinterpret_cast<uintptr_t>(pAmb) >= 0x10000u) {
 		if (pAmb->object.object.flags & rw::kRpLightAtomicsFlag) {
 			out.amb[0] = pAmb->color.r;
 			out.amb[1] = pAmb->color.g;
 			out.amb[2] = pAmb->color.b;
+			ambActive = true;
 		} else {
 			out.amb[0] = out.amb[1] = out.amb[2] = 0.0f;
+		}
+	}
+	if (!ambActive && g_dev) {
+		const DWORD d3dAmb = g_dev->AmbientColor();
+		if ((d3dAmb & 0x00FFFFFFu) != 0u) {
+			out.amb[0] = static_cast<float>((d3dAmb >> 16u) & 0xFFu) * (1.0f / 255.0f);
+			out.amb[1] = static_cast<float>((d3dAmb >>  8u) & 0xFFu) * (1.0f / 255.0f);
+			out.amb[2] = static_cast<float>((d3dAmb >>  0u) & 0xFFu) * (1.0f / 255.0f);
 		}
 	}
 	const rw::RpLight *pDir = *reinterpret_cast<const rw::RpLight *const *>(gta::kLightDirect);
@@ -152,13 +121,46 @@ void SampleRwLightsNoSeh(RwLightSnap &out)
 			out.sun[2] = pDir->color.b;
 		}
 		if (pDir->object.object.parent) {
-			static uint64_t s_sunFid = UINT64_MAX; static const void *s_sunParent = nullptr; static float s_sunDir[3] = { 0.0f, 0.0f, -1.0f };
-			const uint64_t fid = g_dev ? g_dev->CurrentFrameId() : 0u;
-			if (fid != s_sunFid || pDir->object.object.parent != s_sunParent) {
-				if (const rw::RwMatrix *lLtm = reinterpret_cast<FrameGetLtmFn>(gta::kRwFrameGetLtm)(static_cast<rw::RwFrame *>(pDir->object.object.parent))) { s_sunDir[0] = lLtm->at.x; s_sunDir[1] = lLtm->at.y; s_sunDir[2] = lLtm->at.z; }
-				s_sunFid = fid; s_sunParent = pDir->object.object.parent;
+			auto *lFr = static_cast<rw::RwFrame *>(pDir->object.object.parent);
+			const rw::RwMatrix *lLtm = ((lFr->object.privateFlags & 0x03u) == 0u) ? &lFr->ltm : fnGetLtm(lFr);
+			if (lLtm) {
+				out.dir[0] = lLtm->at.x;
+				out.dir[1] = lLtm->at.y;
+				out.dir[2] = lLtm->at.z;
 			}
-			out.dir[0] = s_sunDir[0]; out.dir[1] = s_sunDir[1]; out.dir[2] = s_sunDir[2];
+		}
+	}
+	// Sample up to 6 extra directional RpLights (CPointLights::GenerateLightsAffectingObject -> streetlamps/point lights
+	// affecting SA-MP Attach Objects & dynamic props, matching PedSkinBatcher, #174).
+	const rw::RpLight *const *pEx = reinterpret_cast<const rw::RpLight *const *>(gta::kLightExtraDirs);
+	float sumDir[3] = { 0.0f, 0.0f, 0.0f }, sumCol[3] = { 0.0f, 0.0f, 0.0f }, wSum = 0.0f;
+	for (int i = 0; i < 6; ++i) {
+		const rw::RpLight *l = pEx[i];
+		if (!l || reinterpret_cast<uintptr_t>(l) < 0x10000u ||
+		    !(l->object.object.flags & rw::kRpLightAtomicsFlag) || !l->object.object.parent)
+			continue;
+		auto *fr = static_cast<rw::RwFrame *>(l->object.object.parent);
+		const rw::RwMatrix *lm = ((fr->object.privateFlags & 0x03u) == 0u) ? &fr->ltm : fnGetLtm(fr);
+		const float w = (std::max)((std::max)(l->color.r, l->color.g), l->color.b);
+		if (!lm || !(w > 0.0f)) continue;
+		sumDir[0] += w * lm->at.x; sumDir[1] += w * lm->at.y; sumDir[2] += w * lm->at.z; wSum += w;
+		sumCol[0] += l->color.r;   sumCol[1] += l->color.g;   sumCol[2] += l->color.b;
+	}
+	if (wSum > 0.0f) {
+		const float sunMax = (std::max)(out.sun[0], (std::max)(out.sun[1], out.sun[2]));
+		const float len = sqrtf(sumDir[0] * sumDir[0] + sumDir[1] * sumDir[1] + sumDir[2] * sumDir[2]);
+		if (sunMax < 0.05f && len > 1e-4f) {
+			const float k = (std::min)(len / wSum, 1.0f);
+			out.dir[0] = sumDir[0] / len; out.dir[1] = sumDir[1] / len; out.dir[2] = sumDir[2] / len;
+			out.sun[0] += sumCol[0] * k;  out.sun[1] += sumCol[1] * k;  out.sun[2] += sumCol[2] * k;
+			out.amb[0] += sumCol[0] * (1.0f - k) * 0.5f;
+			out.amb[1] += sumCol[1] * (1.0f - k) * 0.5f;
+			out.amb[2] += sumCol[2] * (1.0f - k) * 0.5f;
+		} else {
+			// When primary directional sun is already active, fold nearby point-light energy into ambient fill.
+			out.amb[0] += sumCol[0] * 0.45f;
+			out.amb[1] += sumCol[1] * 0.45f;
+			out.amb[2] += sumCol[2] * 0.45f;
 		}
 	}
 	out.valid = true;
@@ -320,11 +322,6 @@ bool TryCaptureBuildingAtomic(rw::RpAtomic *atomic, uint32_t geomFlags, bool isD
 	    (rs.zFunc != D3DCMP_LESSEQUAL && rs.zFunc != D3DCMP_LESS && rs.zFunc != 0u) ||
 	    (rs.alphaBlend && (rs.srcBlend != D3DBLEND_SRCALPHA || rs.dstBlend != D3DBLEND_INVSRCALPHA ||
 	                       (rs.blendOp != D3DBLENDOP_ADD && rs.blendOp != 0u)))) {
-		if (mc::IsRenderDebugRecording()) {
-			const uint32_t code = (rs.stage1ColorOp & 0xFFu) | ((rs.srcBlend & 0xFu) << 8u) | ((rs.dstBlend & 0xFu) << 12u) |
-			                      (rs.alphaFuncUnsupported ? 0x10000u : 0u) | (rs.zEnable ? 0u : 0x20000u);
-			RecordDebugReject(atomic, geom, 4u, isDnPipe, isBuildingPipe, isCarPipe, code, rwMeshes[0].material, &rs, ltm);
-		}
 		if (IsDebugSessionActive()) DebugDeepRecordLeafReject(2u);
 		FlushLeafCaptureRigidAndSkinned();
 		return false;
@@ -398,8 +395,6 @@ bool TryCaptureBuildingAtomic(rw::RpAtomic *atomic, uint32_t geomFlags, bool isD
 				              (mat && reinterpret_cast<uintptr_t>(mat) >= 0x10000u) ? static_cast<void *>(mat->pipeline) : nullptr, pm, numMeshes);
 			}
 			if (IsDebugSessionActive()) DebugDeepRecordLeafReject(5u);
-			if (mc::IsRenderDebugRecording())
-				RecordDebugReject(atomic, geom, 1u, isDnPipe, isBuildingPipe, isCarPipe, pm, mat, nullptr, nullptr);
 			return false;
 		}
 		const auto &cs = cg->submeshes[m];
@@ -416,8 +411,6 @@ bool TryCaptureBuildingAtomic(rw::RpAtomic *atomic, uint32_t geomFlags, bool isD
 			if (IsSimDumpActive())
 				DebugDumpLine("  LEAF_REJ tex pipe=%d bld=%d swapped=%d pTex=%p meshes=%u",
 				              isDnPipe ? 1 : 0, isBuildingPipe ? 1 : 0, swapped ? 1 : 0, static_cast<void *>(pTex), numMeshes);
-			if (mc::IsRenderDebugRecording())
-				RecordDebugReject(atomic, geom, 5u, isDnPipe, isBuildingPipe, isCarPipe, swapped ? 1u : 2u, mat, &rs, ltm);
 			return false;
 		}
 
@@ -476,7 +469,8 @@ bool TryCaptureBuildingAtomic(rw::RpAtomic *atomic, uint32_t geomFlags, bool isD
 			DebugSessionRecordVertexAlphaDraw(BlendsVertexAlpha(passIn) ? 1u : 2u);
 		}
 		const bool isTranslucent = IsTranslucentDraw(passIn);
-		const bool rwAlphaTest   = isTranslucent && rs.alphaFuncActive;
+		// Respect D3DRS_ALPHATESTENABLE so smooth vertex-alpha gradients don't hit hard discard on stale ALPHAREF (#169).
+		const bool rwAlphaTest   = isTranslucent && rs.alphaTest;
 
 		if (pTex) flags |= 1u;
 		if (hasPrelit) {
@@ -511,25 +505,6 @@ bool TryCaptureBuildingAtomic(rw::RpAtomic *atomic, uint32_t geomFlags, bool isD
 		}
 
 		if ((item.flags & 4u) != 0u) atomicHasLit = true;
-		if (mc::IsRenderDebugRecording()) {
-			const uint64_t fid = g_dev->CurrentFrameId();
-			if (fid != g_dbgLastSimFrame) { g_dbgLastSimFrame = fid; g_dbgBatchIdx = 0u; }
-			mc::RndDbgCapturedItem dc{};
-			dc.simFrameId = fid; dc.batchIdx = g_dbgBatchIdx; dc.sortOrder = item.sortOrder;
-			dc.flags = item.flags; dc.matColor = item.matColor; dc.baseVertex = item.baseVertex;
-			dc.indexStart = item.indexStart; dc.indexCount = item.indexCount; dc.motionId = item.motionId;
-			dc.persistSlot = item.persistSlot; dc.atomicLow = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(atomic));
-			dc.texKey = item.texKey; dc.texRev = item.texRev; dc.alphaRef = item.alphaRef;
-			memcpy(dc.sphere, item.boundSphere, 16);
-			dc.worldPos[0] = ltm->pos.x; dc.worldPos[1] = ltm->pos.y; dc.worldPos[2] = ltm->pos.z;
-			dc.pass = static_cast<uint8_t>(item.pass);
-			dc.pipe = isCarPipe ? 3u : (isDnPipe ? 2u : (isBuildingPipe ? 1u : 0u));
-			dc.cullMode = item.cullMode; dc.texMips = item.texValidMips;
-			dc.rsBits = (rs.zWrite ? 1u : 0u) | (rs.alphaBlend ? 2u : 0u) | (texHasAlpha ? 4u : 0u) |
-			            (cs.hasVertexAlpha ? 8u : 0u) | (cg->hasDayNight ? 16u : 0u) | (cg->hasNormals ? 32u : 0u);
-			CopyRwTexNameSafe(mat, dc.texName);
-			mc::RenderDebugRecordCaptured(dc);
-		}
 	}
 	rollback.armed = false;
 	if (usesDn && draws.size() > startCount) g_pendingDn.Capture(dn);
@@ -784,15 +759,51 @@ bool TryCaptureSkinnedSeh(rw::RpAtomic *atomic)
 	}
 }
 
+// A stale prelight stream we decline to rebuild is what leaves GTA's COLOR0 scan without a write
+// base, so both ways of declining get one line each instead of silence.
+void ReportPrelightSkip(PrelightSkip reason, uintptr_t cb0, uintptr_t cb1,
+                        uint32_t entrySize, uint32_t expectSize, uint32_t entrySerial, uint32_t meshSerial)
+{
+	static bool seenCallbacks = false, seenEntry = false; // [SimThread]
+	bool &seen = (reason == PrelightSkip::ForeignCallbacks) ? seenCallbacks : seenEntry;
+	if (seen) return;
+	seen = true;
+	if (reason == PrelightSkip::ForeignCallbacks)
+		LogWarn("Prelight: instance pipeline is not stock (0x%08X/0x%08X), stale prelight stays with its owner",
+		        static_cast<unsigned>(cb0), static_cast<unsigned>(cb1));
+	else
+		LogWarn("Prelight: repEntry is not the stock D3D9 entry (size %u vs %u, serial %u vs %u), stale prelight stays",
+		        static_cast<unsigned>(entrySize), static_cast<unsigned>(expectSize),
+		        static_cast<unsigned>(entrySerial), static_cast<unsigned>(meshSerial));
+}
+
 void ValidatePrelightInstanceSeh(const void *node, const rw::RpGeometry &geom)
 {
+	PrelightSkip reason = PrelightSkip::NothingStale;
+	uintptr_t cb0 = 0u, cb1 = 0u;
+	uint32_t entrySize = 0u, expectSize = 0u, entrySerial = 0u, meshSerial = 0u;
 	__try {
 		const auto *callbacks = *reinterpret_cast<const uintptr_t *const *>(static_cast<const uint8_t *>(node) + 0x14);
-		if (!InvalidateStalePrelight(geom, callbacks)) return;
+		if (callbacks) { cb0 = callbacks[0]; cb1 = callbacks[1]; }
+		reason = ClassifyStalePrelight(geom, callbacks);
+		if (reason == PrelightSkip::Rebuilt) {
+			InvalidateStalePrelight(geom, callbacks);
+		} else if (reason == PrelightSkip::ForeignEntry) {
+			const auto *entry = static_cast<const rw::D3D9GeometryEntry *>(geom.repEntry);
+			entrySize    = entry->size;
+			entrySerial  = entry->serialNumber;
+			expectSize   = 0x40u + 0x24u * geom.mesh->numMeshes;
+			meshSerial   = geom.mesh->serialNum;
+		}
 	} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
 		if (++g_sehFaults == 3) SentinelStepDown("Invalid native prelight entries -> L2 passthrough");
 		return;
 	}
+	if (reason == PrelightSkip::ForeignCallbacks || reason == PrelightSkip::ForeignEntry) {
+		ReportPrelightSkip(reason, cb0, cb1, entrySize, expectSize, entrySerial, meshSerial);
+		return;
+	}
+	if (reason != PrelightSkip::Rebuilt) return;
 	static bool reported = false; // [SimThread]
 	if (!reported) {
 		reported = true;
@@ -994,12 +1005,6 @@ void FlushLeafCaptureRigidAndSkinned()
 				memcpy(env.ambientColor, g_pendingLights.amb, 12);
 				memcpy(env.sunColor,     g_pendingLights.sun, 12);
 				memcpy(env.sunDir,       g_pendingLights.dir, 12);
-			}
-			if (mc::IsRenderDebugRecording()) {
-				const uint64_t fid = g_dev->CurrentFrameId();
-				if (fid != g_dbgLastSimFrame) { g_dbgLastSimFrame = fid; g_dbgBatchIdx = 0u; }
-				mc::RenderDebugNotifyBatchFlush(fid, g_dbgBatchIdx, cnt, env.dnBalance, env.fogStart, env.fogEnd);
-				++g_dbgBatchIdx;
 			}
 			if (hasSkin) {
 				g_pendingAlphaDraws.clear();

@@ -11,6 +11,34 @@ namespace mc::sim {
 // QPC jitter still service every tick, while 500-1000 Hz PedTick never hammers DirectSound at 5-10x).
 constexpr int64_t kSubtickAudioMinIntervalUs = 9000LL;
 
+// Pacer sleep/spin split (single source of truth shared between PacerWaitUntil() and regression tests):
+// Keeps spinGuard=600/1400 us and minSleep=1000/2000 us so kernel timer overshoots never drop SimHz.
+struct PacerWaitPlan {
+	int64_t spinGuardQpc = 0;
+	int64_t minSleepQpc  = 0;
+	int64_t sleep100ns   = 0;
+	bool    shouldSleep  = false;
+};
+
+inline PacerWaitPlan ComputePacerWaitPlan(int64_t remQpc, int64_t qpcFreq, bool fineWake)
+{
+	PacerWaitPlan p{};
+	if (qpcFreq <= 0 || remQpc <= 0) return p;
+	p.spinGuardQpc = (qpcFreq * (fineWake ? 600LL : 1400LL)) / 1000000LL;
+	p.minSleepQpc  = (qpcFreq * (fineWake ? 1000LL : 2000LL)) / 1000000LL;
+	if (remQpc > p.minSleepQpc) {
+		const int64_t sleepTicks = remQpc - p.spinGuardQpc;
+		const int64_t s100 = (qpcFreq == 10000000LL)
+			? sleepTicks
+			: ((sleepTicks / qpcFreq) * 10000000LL + ((sleepTicks % qpcFreq) * 10000000LL) / qpcFreq);
+		if (s100 >= 1000LL) {
+			p.sleep100ns  = s100;
+			p.shouldSleep = true;
+		}
+	}
+	return p;
+}
+
 inline bool ShouldRunSubtickAudioService(int64_t nowQpc, int64_t lastAudioQpc, int64_t qpcFreq)
 {
 	if (qpcFreq <= 0 || lastAudioQpc <= 0)
@@ -134,5 +162,60 @@ inline void AdvanceSubtickAfterFullIdle(bool modePedTick, uint32_t targetSimHz, 
 		nextSimQpc    = (tStart - nextSimQpc > gridInterval / 2LL) ? (tStart + gridInterval) : (nextSimQpc + gridInterval);
 	}
 }
+
+// Single hysteretic state machine deciding when CPU-bound scenes engage PedTick subticking
+// (targetSimHz <= effBaseHz). Prevents every-second HUD/mode flapping and mid-stall aborts
+// from lagged 500 ms MeasuredSimHz windows by combining per-frame full-idle duration with a
+// minimum dwell hold after each slow observation.
+struct CpuBoundPedLatch {
+	bool    active       = false;
+	uint8_t slowStreak   = 0u;
+	uint8_t fastStreak   = 0u;
+	int64_t holdUntilQpc = 0;
+
+	void Reset()
+	{
+		active       = false;
+		slowStreak   = 0u;
+		fastStreak   = 0u;
+		holdUntilQpc = 0;
+	}
+
+	bool Update(int64_t nowQpc, int64_t qpcFreq, int64_t lastFullIdleDurQpc,
+	            uint32_t effBaseHz, uint32_t effPedHz, float measHz, bool budgetClamped)
+	{
+		if (effPedHz == 0u || effBaseHz == 0u || qpcFreq <= 0) {
+			Reset();
+			return false;
+		}
+		const int64_t basePer = qpcFreq / static_cast<int64_t>(effBaseHz);
+		const int64_t slowThr = (basePer * 6LL) / 5LL;   // 1.20 * basePeriod (12.0 ms @ 100 Hz)
+		const int64_t fastThr = (basePer * 19LL) / 20LL; // 0.95 * basePeriod (9.5 ms @ 100 Hz)
+		const float   refHz   = static_cast<float>((std::min)(effPedHz, effBaseHz));
+		const bool    durSlow = (lastFullIdleDurQpc > slowThr);
+		const bool    durFast = (lastFullIdleDurQpc > 0 && lastFullIdleDurQpc < fastThr);
+		const bool    hzSlow  = (measHz > 1.0f && measHz < refHz * 0.85f);
+		const bool    hzOk    = (measHz <= 1.0f || measHz >= refHz * 0.95f);
+
+		if (durSlow) {
+			fastStreak = 0u;
+			if (slowStreak < 255u) ++slowStreak;
+		} else if (durFast) {
+			slowStreak = 0u;
+			if (fastStreak < 255u) ++fastStreak;
+		}
+
+		const bool slowSignal = (slowStreak >= 3u) || hzSlow || budgetClamped;
+		if (slowSignal || (active && durSlow)) {
+			active       = true;
+			fastStreak   = 0u;
+			holdUntilQpc = nowQpc + (qpcFreq * 2500LL) / 1000LL; // 2.5 s hold prevents periodic lap flapping
+		} else if (active && nowQpc >= holdUntilQpc && fastStreak >= 30u && hzOk) {
+			active     = false;
+			slowStreak = 0u;
+		}
+		return active;
+	}
+};
 
 } // namespace mc::sim

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 #include "gfx/nv13_pass.h"
@@ -151,6 +152,15 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 		std::vector<Rgba8> immediate;
 		if (!ReadbackTex2D(device.Get(), ctx.Get(), resolved ? resolved.Get() : color.Get(), width, height, immediate))
 			return false;
+		D3DMATRIX invalid = projection;
+		invalid._33 = std::numeric_limits<float>::quiet_NaN();
+		bool invalidUsed = false, invalidAborted = false;
+		pass.Apply(deferred.Get(), rtv.Get(), nullptr, depthSrv.Get(), vp, width, height, invalid, 1.0f, mode + 1,
+		           {}, true, &invalidUsed, &invalidAborted);
+		if (invalidUsed || invalidAborted) {
+			std::fprintf(stderr, "Invalid projection should skip NV13 without aborting replay\n");
+			return false;
+		}
 		ctx->ClearRenderTargetView(rtv.Get(), white);
 		bool used = false, aborted = false;
 		pass.Apply(deferred.Get(), rtv.Get(), nullptr, depthSrv.Get(), vp, width, height, projection, 1.0f, mode + 1,

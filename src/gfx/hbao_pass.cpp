@@ -763,6 +763,13 @@ void HbaoPass::Apply(ID3D11DeviceContext *ctx, ID3D11RenderTargetView *colorRtv,
 	if (fabsf(p11) < 0.1f || fabsf(p22) < 0.1f || fabsf(proj._43) < 1e-4f)
 		return;
 
+#ifdef MC_NV13_TEST
+	// An unusable frustum skips AO without invalidating the scene's replay command list.
+	if (!(proj._33 > 1.0f && proj._43 < 0.0f) || !std::isfinite(proj._33) || !std::isfinite(proj._43) ||
+	    !std::isfinite(p11) || !std::isfinite(p22) || !std::isfinite(proj._31) || !std::isfinite(proj._32))
+		return;
+#endif
+
 	const bool highQ = (quality >= 2u);
 	const uint32_t aoW = highQ ? rtW : (rtW + 1u) / 2u;
 	const uint32_t aoH = highQ ? rtH : (rtH + 1u) / 2u;

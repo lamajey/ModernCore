@@ -129,7 +129,6 @@ public:
 	           ID3D11SamplerState *point, ID3D11BlendState *opaque, ID3D11BlendState *multiply,
 	           ID3D11RasterizerState *rasterizer, ID3D11DepthStencilState *depthOff, bool recording = false)
 	{
-		if (proj._33 <= 1.0f || proj._43 >= 0.0f) return false;
 		if (recording) {
 			if (!m_vs || width != m_width || height != m_height || high != m_high) return false;
 		} else {

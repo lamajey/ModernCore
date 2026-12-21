@@ -714,8 +714,8 @@ void __cdecl hkCarEnvMapRenderCB(void *repEntry, void *object, uint8_t type, uin
 {
 	// Vehicles (_ok/_dam/_vlo, paint/remap/lights/plates/dirt + crash deformation via lockedSinceLastInst).
 	auto *atomic = static_cast<rw::RpAtomic *>(object);
-	const bool extCar = ShouldRouteCurCarToPassthrough(g_dev ? g_dev->CurrentFrameId() : 0ull, reinterpret_cast<uintptr_t>(&hkCarEnvMapRenderCB), atomic);
-	if (!extCar && !g_inAllInOneFallback && g_cfg.retainedDynamic && type == 1u && TryCaptureSeh(atomic, flags, false, false, true)) { g_leafCapturedInNode = true; return; }
+	const bool passthrough = ShouldRouteCurCarToPassthrough(g_dev ? g_dev->CurrentFrameId() : 0ull, reinterpret_cast<uintptr_t>(&hkCarEnvMapRenderCB), atomic);
+	if (!passthrough && !g_inAllInOneFallback && g_cfg.retainedDynamic && type == 1u && TryCaptureSeh(atomic, flags, false, false, true)) { g_leafCapturedInNode = true; return; }
 	FlushLeafCaptureIfTransparent();
 	ScopedPassthroughMotion pm;
 	if (type == 1u) pm.TrackAtomicIf(atomic, false);

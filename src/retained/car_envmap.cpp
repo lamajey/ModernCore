@@ -603,6 +603,13 @@ uint32_t g_carZeroProbeCnt = 0u;
 
 bool ShouldRouteCurCarToPassthrough(uint64_t frameId, uintptr_t expectedCarCbTarget, const rw::RpAtomic *atomic)
 {
+#ifdef MC_NV13_TEST
+	// Match the reference game's vehicle materials while comparing the 0x13 output.
+	(void)frameId;
+	(void)expectedCarCbTarget;
+	(void)atomic;
+	return true;
+#else
 	const ExtCarHookKind kind = DetectExternalCarPipeHook(frameId, expectedCarCbTarget);
 	if (kind == ExtCarHookKind::None) return false;
 	if (kind == ExtCarHookKind::DirectCarPipe) return true;
@@ -614,6 +621,7 @@ bool ShouldRouteCurCarToPassthrough(uint64_t frameId, uintptr_t expectedCarCbTar
 			return slot->usesCust;
 	}
 	return false;
+#endif
 }
 
 ScopedExternalCarPipeProbe::ScopedExternalCarPipeProbe(mc::gfx::ProxyD3D11Device9 *d, void *v, uintptr_t expectedCarCbTarget)

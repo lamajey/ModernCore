@@ -5,6 +5,10 @@
 #include <d3d11.h>
 #include <stdint.h>
 
+#ifdef MC_NV13_TEST
+#include "nv13_pass.h"
+#endif
+
 namespace mc::gfx {
 
 // Native D3D11 Variance-Free GTAO/HBAO+ with a Linear-Z pyramid, plane-aware bilateral blur,
@@ -35,6 +39,11 @@ private:
 	bool EnsureShaders();
 	bool EnsureTargets(uint32_t aoW, uint32_t aoH);
 	void ReleaseTargets();
+
+#ifdef MC_NV13_TEST
+	nv13::Pass m_nv13;
+	bool m_nv13Reported = false;
+#endif
 
 	ID3D11Device             *m_dev       = nullptr;
 	bool                      m_shadersOk = false;

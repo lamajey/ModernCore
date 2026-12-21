@@ -487,6 +487,9 @@ bool HbaoPass::Init(ID3D11Device *dev)
 
 void HbaoPass::ReleaseTargets()
 {
+#ifdef MC_NV13_TEST
+	m_nv13.ReleaseTargets();
+#endif
 	auto rel = [](auto *&p) { if (p) { p->Release(); p = nullptr; } };
 	for (uint32_t m = 0; m < kLinZMips; ++m) { rel(m_linZMipRtv[m]); rel(m_linZMipSrv[m]); }
 	rel(m_linZFullSrv); rel(m_linZTex);
@@ -504,6 +507,11 @@ void HbaoPass::ReleaseTargets()
 void HbaoPass::Shutdown()
 {
 	ReleaseTargets();
+
+#ifdef MC_NV13_TEST
+	m_nv13 = {};
+	m_nv13Reported = false;
+#endif
 	auto rel = [](auto *&p) { if (p) { p->Release(); p = nullptr; } };
 	rel(m_rsNoCull); rel(m_dsOff); rel(m_blendMul); rel(m_blendOff);
 	rel(m_smpLinear); rel(m_smpPoint);
@@ -686,6 +694,15 @@ void HbaoPass::UpdateReplayClCbs(ID3D11DeviceContext *immCtx, float projScale, b
 	if (fabsf(p11) < 0.1f || fabsf(p22) < 0.1f || fabsf(m_clProj._43) < 1e-4f)
 		return;
 
+#ifdef MC_NV13_TEST
+	if (m_dev) {
+		m_nv13.Upload(immCtx, m_clProj, effScale, m_clRtW, m_clRtH);
+		m_clLastProjScale = projScale;
+		if (outMaps) ++(*outMaps);
+		return;
+	}
+#endif
+
 	const bool highQ   = (m_clQuality >= 2u);
 	const uint32_t aoW = highQ ? m_clRtW : (m_clRtW + 1u) / 2u;
 	const uint32_t aoH = highQ ? m_clRtH : (m_clRtH + 1u) / 2u;
@@ -742,6 +759,32 @@ void HbaoPass::Apply(ID3D11DeviceContext *ctx, ID3D11RenderTargetView *colorRtv,
 	D3D11_SHADER_RESOURCE_VIEW_DESC dSrvDesc{};
 	depthSrv->GetDesc(&dSrvDesc);
 	const bool isMsaa = (dSrvDesc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS);
+
+#ifdef MC_NV13_TEST
+	if (m_dev) {
+		if ((recordingCl ? m_shadersOk : EnsureShaders()) &&
+		    m_nv13.Apply(m_dev, ctx, colorRtv, curDsv, depthSrv, rtW, rtH, proj, fabsf(p22 / proj._22),
+		                 highQ, isMsaa, m_smpPoint, m_blendOff, m_blendMul, m_rsNoCull, m_dsOff, recordingCl)) {
+			if (recordingCl) {
+				m_clRtW = rtW;
+				m_clRtH = rtH;
+				m_clProj = proj;
+				m_clQuality = quality;
+				m_clLastProjScale = -1.0f;
+				if (outClUsed) *outClUsed = true;
+			} else if (!m_nv13Reported) {
+				LogInfo("HbaoPass: NVIDIA 0x13 test passes active");
+				m_nv13Reported = true;
+			}
+		} else if (recordingCl) {
+			if (outClAbort) *outClAbort = true;
+		} else if (!m_nv13Reported) {
+			LogError("HbaoPass: NVIDIA 0x13 test passes failed (q=%u, %ux%u, p33=%.7f, p43=%.7f)", quality, rtW, rtH, proj._33, proj._43);
+			m_nv13Reported = true;
+		}
+		return;
+	}
+#endif
 
 	if (recordingCl) {
 		if (!m_shadersOk || (isMsaa && (!m_psLinZMs || !m_psApplyMs)) || !m_aoTexA || !m_aoTexB || !m_linZTex || m_aoW != aoW || m_aoH != aoH) {

@@ -37,13 +37,20 @@ if /I "%~1"=="offline" (
 	set "OUT_DIR=build\offline"
 	set "NET_FLAGS="
 	set "MODE_FLAGS=/DMC_OFFLINE"
+) else if /I "%~1"=="nv13" (
+	set "OUT_DIR=build\nv13"
+	set "MODE_FLAGS=/DMC_NV13_TEST /Ibuild\nv13"
 ) else if not "%~1"=="" (
-	echo Usage: build.bat [offline]
+	echo Usage: build.bat [offline ^| nv13]
 	exit /b 1
 )
 set "OBJ_DIR=%OUT_DIR%\obj"
 set "OUT_ASI=%OUT_DIR%\ModernCore.asi"
 if not exist "%OBJ_DIR%" mkdir "%OBJ_DIR%"
+
+if /I "%~1"=="nv13" (
+	powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen_nv13_shaders.ps1 -OutDir "%OUT_DIR%" || exit /b 1
+)
 
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\write_msvc_sources.ps1 -RepoRoot . -OutputPath "%OUT_DIR%\compile_sources.rsp" -BuildInfoPath "%OUT_DIR%\build_identity.h" || exit /b 1
 

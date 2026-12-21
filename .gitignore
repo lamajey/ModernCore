@@ -18,6 +18,8 @@ LOG.md
 ModernCore_Architecture.png
 tools/*
 !tools/gen_shaders.cpp
+!tools/gen_nv13_shaders.ps1
+!tools/check_nv13.cpp
 !tools/check_pipeline.ps1
 !tools/write_msvc_sources.ps1
 !tools/inspect_report.py

@@ -214,6 +214,7 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 
 int main(int argc, char **argv)
 {
+	if (!CheckNv13DriverConstants()) return 1;
 	if (argc == 2 && std::strcmp(argv[1], "gpu") == 0)
 		return SmokeNv13(1920, 1080, 2, true) && SmokeNv13(1920, 1080, 4, true) &&
 		       SmokeNv13(1920, 1080, 8, true) && SmokeNv13(1920, 1080, 1, true, true) &&

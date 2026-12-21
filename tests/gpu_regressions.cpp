@@ -1105,6 +1105,30 @@ void TestSuiteG_SkinnedPointLights(ID3D11Device *dev, ID3D11DeviceContext *ctx,
 	rtv->Release(); rtTex->Release();
 }
 
+#ifdef MC_NV13_TEST
+bool CheckNv13DriverConstants()
+{
+	D3DMATRIX projection{};
+	projection._11 = projection._22 = projection._33 = 1.25f;
+	projection._43 = -0.875f;
+	const auto constants = mc::gfx::nv13::MakeConstants(projection, 1.0f, 1920, 1080, 1920, 1080);
+	uint32_t actual{};
+	std::memcpy(&actual, &constants[7][1], sizeof(actual));
+	// NVIDIA 32.0.16.2140, 0x100442A1–0x100442C2: divide by near Z before scaling.
+	constexpr uint32_t expected = 0x3FAFB502u;
+	if (actual != expected) {
+		std::fprintf(stderr, "NV13 packed-depth scale differs from NVIDIA: %08x != %08x\n", actual, expected);
+		return false;
+	}
+	// NVIDIA 32.0.16.2140, 0x11EFE4A0: the eighth phase copies its second jitter value unchanged.
+	std::memcpy(&actual, &constants[16 + 7][2], sizeof(actual));
+	constexpr uint32_t expectedJitter = 0x3F247981u;
+	if (actual == expectedJitter) return true;
+	std::fprintf(stderr, "NV13 jitter in phase 7 differs from NVIDIA: %08x != %08x\n", actual, expectedJitter);
+	return false;
+}
+#endif
+
 void TestSuiteH_AmbientOcclusion(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 {
 	constexpr UINT w = 193, h = 141;

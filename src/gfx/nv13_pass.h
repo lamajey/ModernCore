@@ -55,7 +55,8 @@ inline Constants MakeConstants(const D3DMATRIX &proj, float scale, UINT w, UINT 
 	c[4] = {0.5f * height * radius * p22, -1.0f / (radius * radius), atlasWidth - 1.0f, atlasHeight - 1.0f};
 	c[5] = {atlasWidth * 0.25f, atlasHeight * 0.25f, 4.0f / atlasWidth, 4.0f / atlasHeight};
 	c[6][1] = 1.0f / (depthFalloff * depthFalloff);
-	c[7][1] = 0.8f * 1.2011224f / nearZ;
+	// The driver rounds the quotient before scaling the depth packed into FP16.
+	c[7][1] = (0.8f / nearZ) * 1.2011224f;
 	c[8] = {atlasWidth, atlasHeight, 1.0f / atlasWidth, 1.0f / atlasHeight};
 	c[9] = {2.0f / p11, -2.0f / p22, (-1.0f - proj._31) / p11, (1.0f - proj._32) / p22};
 	c[12][0] = 1.0f;
@@ -63,7 +64,7 @@ inline Constants MakeConstants(const D3DMATRIX &proj, float scale, UINT w, UINT 
 		{.463937f, .340042f, .223035f}, {.468465f, .322224f, .979269f},
 		{.031798f, .973392f, .778313f}, {.456168f, .258593f, .330083f},
 		{.387332f, .380117f, .179842f}, {.910755f, .511623f, .092933f},
-		{.180794f, .620153f, .101348f}, {.556342f, .642480f, .442008f},
+		{.180794f, .620153f, .101348f}, {.556342f, .642479f, .442008f},
 		{.215115f, .475218f, .157357f}, {.568868f, .501241f, .629229f},
 		{.699218f, .707733f, .556725f}, {.005520f, .708315f, .583199f},
 		{.236644f, .992380f, .981091f}, {.119804f, .510866f, .560499f},

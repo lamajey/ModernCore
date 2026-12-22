@@ -751,6 +751,7 @@ private:
 			rt->m_offCmdWriteFrame = fid;
 		} else {
 			rt->m_mainCmdWriteFrame = fid;
+			rt->m_cmdWriteSeq = m_curCmd ? m_curCmd->FrameSeq() : 0u;
 			if (rt->OwnerTex()) rt->OwnerTex()->m_mainCmdWriteFrame = fid;
 			if (rt == m_mainColor) m_mainColorDirtyThisFrame = true;
 		}
@@ -778,6 +779,7 @@ private:
 	UINT                      m_blitTmpH   = 0;
 	DXGI_FORMAT               m_blitTmpFmt = DXGI_FORMAT_UNKNOWN;
 	FrameReadbacks            m_dbgReads{}; // [SimThread] Synchronous readbacks, including startup before manual recording.
+	uint64_t                  m_lastSyncedCmdSeq = 0; // [SimThread] Highest main slot sequence already executed for a synchronous readback.
 	int64_t                   m_dbgBeginSceneQpc  = 0;
 	int64_t                   m_dbgEndSceneQpc    = 0;
 	int64_t                   m_dbgPrevPresEndQpc = 0;

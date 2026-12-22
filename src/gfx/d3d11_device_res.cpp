@@ -1205,7 +1205,10 @@ bool ProxyD3D11Device9::ReadbackSurfaceToCpu(D11Surface9 *surf, const char *reas
 
 	const bool isMain = (surf == m_mainColor);
 	const bool curFrameWritten = (surf->m_mainCmdWriteFrame == m_frameId.load(std::memory_order_relaxed));
-	const bool needFlush = !frontBuffer && (isMain || surf->IsGpuWritten() || curFrameWritten) && m_curCmd && m_curCmd->CmdBytes() > 0 && m_curSlot >= 0;
+	// A previous synchronous readback already executed this surface's slot; later state-only commands need no flush.
+	const bool writePending = (surf->IsGpuWritten() || curFrameWritten) &&
+	                          (surf->m_cmdWriteSeq == 0u || surf->m_cmdWriteSeq > m_lastSyncedCmdSeq);
+	const bool needFlush = !frontBuffer && (isMain || writePending) && m_curCmd && m_curCmd->CmdBytes() > 0 && m_curSlot >= 0;
 	const bool canPreserve = !isMain && !m_mainColorDirtyThisFrame && !m_emittedRetainedThisFrame;
 	LARGE_INTEGER start{};
 	ReadbackTimes stamps{};
@@ -1236,12 +1239,13 @@ bool ProxyD3D11Device9::ReadbackSurfaceToCpu(D11Surface9 *surf, const char *reas
 		} else {
 			// An immediate CPU lock can read the original RT straight into staging. Any intervening
 			// command keeps the snapshot copy, as the source may already have changed.
-			if (readShadow && !m_savedMainCmd && canPreserve) {
+			if (readShadow && !m_savedMainCmd) {
 				if (auto *source = m_curCmd->TakeShadowSource(rctx.tex, rctx.subres)) {
 					rctx.shadow = rctx.tex;
 					rctx.tex = source;
 				}
 			}
+			const uint64_t submittedSeq = m_curCmd ? m_curCmd->FrameSeq() : 0u;
 			SyncHeldDeviceRefs();
 			m_presenter.BeginSubmitSlotWithSync(
 				m_curSlot, m_mainColor ? m_mainColor->Rtv() : nullptr, &m_deferQueue,
@@ -1260,6 +1264,12 @@ bool ProxyD3D11Device9::ReadbackSurfaceToCpu(D11Surface9 *surf, const char *reas
 			if (!canPreserve)
 				m_replayBlocks.current |= ReplayBlockTrace::Surface;
 			m_presenter.WaitSyncDone();
+			if (submittedSeq > m_lastSyncedCmdSeq) m_lastSyncedCmdSeq = submittedSeq;
+			if (!canPreserve && !isMain) {
+				// The synchronous submit presented the current frame, so later locks must not Present it again.
+				m_mainColorDirtyThisFrame = false;
+				m_emittedRetainedThisFrame = false;
+			}
 			ok = rctx.ok;
 			if (rctx.shadow) {
 				rctx.tex->Release();

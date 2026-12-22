@@ -392,6 +392,7 @@ public:
 	uint32_t m_lastRetainFrame   = 0;
 	uint64_t m_offCmdWriteFrame  = 0;
 	uint64_t m_mainCmdWriteFrame = 0;
+	uint64_t m_cmdWriteSeq       = 0; // [SimThread] Main command slot sequence that produced m_gpuWritten.
 	bool     m_noOffscreenIso    = false;
 
 private:

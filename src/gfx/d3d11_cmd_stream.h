@@ -659,7 +659,7 @@ private:
 		bool             reusesOffscreenRt = false, smallOffReuseOk = false;
 		bool             has3dAoWorld = false, mainIsMsaa = false;
 		uint32_t         last3dAoCmdOff = UINT32_MAX, msaa2dStartOff = UINT32_MAX;
-		D3DMATRIX        last3dProj{}; float last3dFogEnd = 0.0f;
+		D3DMATRIX        last3dProj{};
 		uint32_t         liveStretchOffs[16] = {}, liveStretchCount = 0; // 0xFFFFFFFFu = overflow
 		uint32_t         deadStretchOffs[16] = {}, deadStretchCount = 0;
 		ID3D11Resource  *smallOffRes[8] = {}; uint32_t smallOffCount = 0u;

@@ -89,8 +89,8 @@ Works like Minecraft or CS2:
 - Rewrote hot GTA:SA math (triangle/box/sphere/LOS collisions, `CMatrix`, trig, RenderWare vectors, `Slerp`/`HAnim`) in 4-wide **SSE2**.
 - Replaced linear model name lookups with an O(1) hash table, added static shadow caching, dynamic `CReferences` pool expansion, and `dsound` registry caching.
 
-### Built-in DX11 HBAO & adaptive filtering
-- Native D3D11 Ambient Occlusion (`/mc ao 0|1|2`) that works on **NVIDIA, AMD, and Intel** without NVIDIA Profile Inspector hacks, respects fog, and doesn't bleed through HUD.
+### Built-in D3D11 AO & adaptive filtering
+- Native D3D11 Ambient Occlusion (`/mc ao 0|1|2`) based on the NVIDIA 0x13 profile. It runs in D3D11 without NVIDIA Profile Inspector and applies before the HUD.
 - Adaptive anisotropic filtering holds 8x AF on fast GPUs and steps down automatically on low-VRAM / integrated cards.
 
 ---
@@ -113,7 +113,7 @@ On supported clients, change `/mc` in the **Chat command** field next to the men
 | `/mc fps <0 \| 10-10000>` | Render FPS limit (`0` = uncapped) |
 | `/mc tick <0 \| 20-1000>` | World sim tickrate (`100` default, `60-100` for PvP, `0` = classic 1:1) |
 | `/mc cbug <0 \| 100-1000>` | High-Hz +C input ticks on foot with a gun (`0` = off) |
-| `/mc ao <0 \| 1 \| 2>` | Built-in DX11 Ambient Occlusion (`0` off, `1` med, `2` high) |
+| `/mc ao <0 \| 1 \| 2>` | Built-in DX11 Ambient Occlusion (`0` off, `1` Performance, `2` High) |
 | `/mc cam [0 \| 1]` | Toggle 0 ms RawInput camera + GPU motion interpolation |
 | `/mc fse [0 \| 1]` | Toggle Exclusive Fullscreen |
 | `/mc hud` | Toggle overlay (`F12`) |
@@ -137,7 +137,7 @@ Built with `/W4 /WX /GR- /EHs-c-`.
 ```text
 src/
   core/      config, logging, boot sentinel, auto-degrade (L0-L5), SA-MP hooks, profiler
-  gfx/       D3D9Bridge, D3D11.1 executor, shader transpiler, Mega-Draw, Hi-Z, HBAO, HUD cache
+  gfx/       D3D9Bridge, D3D11.1 executor, shader transpiler, Mega-Draw, Hi-Z, AO, HUD cache
   input/     1000 Hz RawInput thread, camera orbit & aim transition math
   retained/  RenderWare leaf capture (buildings, cars, skinned peds, Im3D, World2D anchors)
   sim/       decoupled loop, subtick engine, SSE2 math, O(1) model hash, CPU optimizations

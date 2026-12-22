@@ -170,17 +170,11 @@ struct BindingExpect {
 	UINT        cbSize; // 0 if not a cbuffer or don't check exact size
 };
 
-void VerifyShaderReflection(const char *entry, const char *profile, const std::string &src,
-                            const std::vector<BindingExpect> &expects)
+void VerifyShaderBytecode(const char *entry, const char *profile, const void *bytes, size_t length,
+                         const std::vector<BindingExpect> &expects)
 {
-	std::vector<uint8_t> dxbc;
-	if (!mc::gfx::CompileHlsl(src.data(), src.size(), entry, profile, dxbc, false)) {
-		Check(false, "%s (%s): D3DCompile failed", entry, profile);
-		return;
-	}
-
 	ID3D11ShaderReflection *refl = nullptr;
-	const HRESULT hr = D3DReflect(dxbc.data(), dxbc.size(), IID_ID3D11ShaderReflection,
+	const HRESULT hr = D3DReflect(bytes, length, IID_ID3D11ShaderReflection,
 	                              reinterpret_cast<void **>(&refl));
 	if (FAILED(hr) || !refl) {
 		Check(false, "%s (%s): D3DReflect failed (hr=0x%08X)", entry, profile, static_cast<unsigned>(hr));
@@ -212,12 +206,22 @@ void VerifyShaderReflection(const char *entry, const char *profile, const std::s
 	}
 	refl->Release();
 }
+void VerifyShaderReflection(const char *entry, const char *profile, const std::string &src,
+                            const std::vector<BindingExpect> &expects)
+{
+	std::vector<uint8_t> dxbc;
+	if (!mc::gfx::CompileHlsl(src.data(), src.size(), entry, profile, dxbc, false)) {
+		Check(false, "%s (%s): D3DCompile failed", entry, profile);
+		return;
+	}
+
+	VerifyShaderBytecode(entry, profile, dxbc.data(), dxbc.size(), expects);
+}
 
 void TestAllBuiltinShaders()
 {
 	const std::string ffpFile  = ReadWholeFile("src\\gfx\\d3d11_shaders.cpp");
 	const std::string retFile  = ReadWholeFile("src\\gfx\\retained_shaders.cpp");
-	const std::string hbaoFile = ReadWholeFile("src\\gfx\\hbao_pass.cpp");
 	const std::string wtFile   = ReadWholeFile("src\\gfx\\world_text_gpu.cpp");
 	const std::string ovFile   = ReadWholeFile("src\\ui\\overlay_renderer.cpp");
 
@@ -227,14 +231,11 @@ void TestAllBuiltinShaders()
 	const std::string ret1B  = ExtractRaw(retFile,  "kRetainedHlslPart1B", "HLSL");
 	const std::string ret2   = ExtractRaw(retFile,  "kRetainedHlslPart2",  "HLSL");
 	const std::string retAll = ret1A + "\n" + ret1B + "\n" + ret2;
-	const std::string hbao   = ExtractRaw(hbaoFile, "kHbaoHlsl",           "HLSL");
-	const std::string hbaoMs = ExtractRaw(hbaoFile, "kHbaoMsHlsl",         "HLSL");
 	const std::string wtSrc  = ExtractRaw(wtFile,   "kWorldTextShaderSrc", "");
 	const std::string ovSrc  = ExtractRaw(ovFile,   "kUiSdfShaderSrc",     "");
 
 	Check(!ffpVs.empty() && !ffpPs.empty(), "Extract FFP HLSL");
 	Check(!ret1A.empty() && !ret1B.empty() && !ret2.empty(), "Extract Retained HLSL");
-	Check(!hbao.empty() && !hbaoMs.empty(), "Extract HBAO HLSL");
 	Check(!wtSrc.empty() && !ovSrc.empty(), "Extract WorldText/Overlay HLSL");
 	if (g_fails > 0) return;
 
@@ -316,30 +317,34 @@ void TestAllBuiltinShaders()
 		VerifyShaderReflection(e, "cs_5_0", retAll, kRetExpect);
 
 	const struct { const char *e; const char *p; const std::string *s; } kExtra[] = {
-		{ "VsFull",      "vs_4_0", &hbao },
-		{ "PsLinZ",      "ps_4_0", &hbao },
-		{ "PsDownZ",     "ps_4_0", &hbao },
-		{ "PsHbaoMed",   "ps_4_0", &hbao },
-		{ "PsHbaoHi",    "ps_4_0", &hbao },
-		{ "PsBlur",      "ps_4_0", &hbao },
-		{ "PsBlurApply", "ps_4_0", &hbao },
-		{ "PsApply",     "ps_4_0", &hbao },
-		{ "PsLinZMs",    "ps_4_1", &hbaoMs },
-		{ "PsApplyMs",   "ps_4_1", &hbaoMs },
 		{ "WtVSMain",    "vs_4_0", &wtSrc },
 		{ "WtPSOutline", "ps_4_0", &wtSrc },
 		{ "WtPSMain",    "ps_4_0", &wtSrc },
 		{ "OvVSMain",    "vs_4_0", &ovSrc },
 		{ "OvPSMain",    "ps_4_0", &ovSrc },
 	};
-	const std::vector<BindingExpect> hbaoBindings{
-		{"HbaoCb", 0, 112}, {"gDepth", 0, 0}, {"gDepthMs", 0, 0},
-		{"gAoIn", 1, 0}, {"gLinZ", 2, 0}, {"gPt", 0, 0}
+	for (const auto &it : kExtra)
+		VerifyShaderReflection(it.e, it.p, *it.s, {});
+
+	using namespace mc::gfx::nv13;
+	const auto verify = [](const char *name, const auto &code, const std::vector<BindingExpect> &bindings) {
+		VerifyShaderBytecode(name, "SM5", code, sizeof(code), bindings);
 	};
-	for (const auto &it : kExtra) {
-		if (it.s == &hbao || it.s == &hbaoMs) VerifyShaderReflection(it.e, it.p, *it.s, hbaoBindings);
-		else VerifyShaderReflection(it.e, it.p, *it.s, {});
-	}
+	verify("NV13 LinearizeDepth", kLinearizeDepth, {{"AoParams", 0, 16}, {"depth", 0, 0}, {"pointClamp", 0, 0}});
+	verify("NV13 LinearizeDepthMs", kLinearizeDepthMs, {{"AoParams", 0, 16}, {"depth", 0, 0}});
+	const std::vector<BindingExpect> ao{{"D3D9ConstF", 0, 256}, {"g_tex0", 0, 0}, {"g_tex1", 1, 0},
+	                                   {"g_smp0", 0, 0}, {"g_smp1", 1, 0}, {"filtered", 0, 0}, {"linearDepth", 0, 0}};
+	verify("NV13 Performance", kPerformance, ao);
+	verify("NV13 HighNormals", kHighNormals, ao);
+	verify("NV13 HighCoarse", kHighCoarse, {{"D3D9ConstF", 0, sizeof(Constants)}, {"g_tex0", 0, 0},
+	                                     {"g_tex1", 1, 0}, {"g_smp0", 0, 0}, {"g_smp1", 1, 0}});
+	verify("NV13 FilterX", kFilterX, ao);
+	verify("NV13 FilterY", kFilterY, ao);
+	verify("NV13 FilterXTiled", kFilterXTiled, ao);
+	verify("NV13 FilterXHighTiled", kFilterXHighTiled, ao);
+	const std::vector<BindingExpect> atlas{{"AoParams", 0, 256}, {"linearDepth", 0, 0}, {"coarse", 1, 0}};
+	verify("NV13 HighDepthAtlas", kHighDepthAtlas, atlas);
+	verify("NV13 HighReinterleave", kHighReinterleave, atlas);
 }
 
 bool CompileD3D9Bytecode(const char *hlsl, const char *profile, std::vector<DWORD> &outDwords)

@@ -956,9 +956,9 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 			if (m_gpuProfActive) SwitchGpuProfBucket(GpuProfBucket::Off);
 			bool hbaoUsed = false, hbaoAbort = false;
 			m_hbao.Apply(m_ctx, m_curRtv, m_curDsv, m_curDsSrv, m_vp, m_curRtW, m_curRtH, mtInfo.last3dProj,
-			             liveViewOverride ? m_replayProjScale : 1.0f, g_cfg.ambientOcclusion, mtInfo.last3dFogEnd,
+			             liveViewOverride ? m_replayProjScale : 1.0f, g_cfg.ambientOcclusion,
 			             m_recordingReplayCl, m_recordingReplayCl ? &hbaoUsed : nullptr,
-			             m_recordingReplayCl ? &hbaoAbort : nullptr, dumping && !isReplay);
+			             m_recordingReplayCl ? &hbaoAbort : nullptr);
 			if (m_recordingReplayCl) {
 				if (hbaoAbort) { AbortReplayCl("hbao"); break; }
 				if (hbaoUsed)  m_clUsesHbao = true;

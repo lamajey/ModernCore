@@ -197,7 +197,7 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 		invalid._33 = std::numeric_limits<float>::quiet_NaN();
 		bool invalidUsed = false, invalidAborted = false;
 		pass.Apply(deferred.Get(), rtv.Get(), nullptr, depthSrv.Get(), vp, width, height, invalid, 1.0f, mode + 1,
-		           {}, true, &invalidUsed, &invalidAborted);
+		           true, &invalidUsed, &invalidAborted);
 		if (invalidUsed || invalidAborted) {
 			std::fprintf(stderr, "Invalid projection should skip NV13 without aborting replay\n");
 			return false;
@@ -205,7 +205,7 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 		ctx->ClearRenderTargetView(rtv.Get(), white);
 		bool used = false, aborted = false;
 		pass.Apply(deferred.Get(), rtv.Get(), nullptr, depthSrv.Get(), vp, width, height, projection, 1.0f, mode + 1,
-		           {}, true, &used, &aborted);
+		           true, &used, &aborted);
 		ComPtr<ID3D11CommandList> replay;
 		if (!used || aborted || FAILED(deferred->FinishCommandList(FALSE, &replay))) return false;
 		unsigned maps = 0;

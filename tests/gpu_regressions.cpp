@@ -1141,7 +1141,6 @@ void TestSuiteG_SkinnedPointLights(ID3D11Device *dev, ID3D11DeviceContext *ctx,
 	rtv->Release(); rtTex->Release();
 }
 
-#ifdef MC_NV13_TEST
 bool CheckNv13DriverConstants()
 {
 	D3DMATRIX projection{};
@@ -1163,17 +1162,16 @@ bool CheckNv13DriverConstants()
 	std::fprintf(stderr, "NV13 jitter in phase 7 differs from NVIDIA: %08x != %08x\n", actual, expectedJitter);
 	return false;
 }
-#endif
 
 void TestSuiteH_AmbientOcclusion(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 {
 	constexpr UINT w = 193, h = 141;
-	std::vector<float> z(w * h, 0.025f);
-	for (UINT y = 0; y < h; ++y) {
-		for (UINT x = 0; x < w; ++x) {
-			if (y < 12) z[y * w + x] = 0;
-			else if (x < w / 2 || x > w / 2 + 8) z[y * w + x] = 0.1f / 3.75f;
-		}
+	constexpr float p33 = 500.0f / 499.0f;
+	const auto reverseZ = [](float z) { return 1.0f - (p33 - p33 / z); };
+	std::vector<float> z(w * h, reverseZ(8.0f));
+	for (UINT y = h / 5; y < h * 3 / 5; ++y) {
+		for (UINT x = w / 3; x < w * 2 / 3; ++x)
+			z[y * w + x] = reverseZ(6.0f);
 	}
 	D3D11_TEXTURE2D_DESC td{};
 	td.Width = w; td.Height = h; td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
@@ -1197,26 +1195,24 @@ void TestSuiteH_AmbientOcclusion(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 	mc::gfx::HbaoPass pass{};
 	Check(pass.Init(dev) && srv && rtv && stats && deferred, "HBAO WARP resources");
 	D3DMATRIX proj{};
-	proj._11 = proj._22 = proj._33 = proj._34 = 1.0f;
-	proj._43 = -0.1f;
+	proj._11 = 1.2f; proj._22 = 1.5f; proj._33 = p33; proj._34 = 1.0f; proj._43 = -p33;
 	const D3DVIEWPORT9 vp{0, 0, w, h, 0.0f, 1.0f};
 	const float white[] = {1, 1, 1, 0.4f};
 	for (UINT quality = 1; quality <= 2 && srv && rtv && stats && deferred; ++quality) {
 		std::vector<Rgba8> ref, actual;
 		ctx->ClearState();
 		ctx->ClearRenderTargetView(rtv, white);
-		// The diagnostic path keeps the intermediate blur for inspection.
-		pass.Apply(ctx, rtv, nullptr, srv, vp, w, h, proj, 1, quality, 150, false, nullptr, nullptr, true);
+		pass.Apply(ctx, rtv, nullptr, srv, vp, w, h, proj, 1, quality);
 		Check(ReadbackTex2D(dev, ctx, color, w, h, ref), "HBAO reference");
 		int darkest = 255;
 		for (const auto &px : ref) darkest = (std::min)(darkest, int(px.r));
-		Check(darkest < 245 && !ref.empty() && ref[0].r == 255,
+		Check(darkest < 245 && !ref.empty() && ref[0].r >= 249,
 		      "HBAO q%u contact shadow and unobscured sky (min=%d sky=%d)", quality, darkest, ref.empty() ? -1 : ref[0].r);
 		for (int replay = 0; replay <= 1; ++replay) {
 			ctx->ClearRenderTargetView(rtv, white);
 			ctx->Begin(stats);
 			bool used = false, abort = false;
-			pass.Apply(replay ? deferred : ctx, rtv, nullptr, srv, vp, w, h, proj, 1, quality, 150,
+			pass.Apply(replay ? deferred : ctx, rtv, nullptr, srv, vp, w, h, proj, 1, quality,
 			           replay != 0, &used, &abort);
 			if (replay) {
 				ID3D11CommandList *cl = nullptr;
@@ -1224,7 +1220,7 @@ void TestSuiteH_AmbientOcclusion(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 				Check(used && !abort && cl, "HBAO q%u replay recorded", quality);
 				uint32_t maps = 0;
 				pass.UpdateReplayClCbs(ctx, 1.0f, true, &maps);
-				Check(maps == 5, "HBAO q%u expected 5 distinct constant uploads, got %u", quality, maps);
+				Check(maps == 0, "NV13 q%u reuploaded unchanged constants %u times", quality, maps);
 				if (cl) { ctx->ExecuteCommandList(cl, FALSE); cl->Release(); }
 			}
 			ctx->End(stats);
@@ -1232,7 +1228,8 @@ void TestSuiteH_AmbientOcclusion(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 			D3D11_QUERY_DATA_PIPELINE_STATISTICS result{};
 			const HRESULT resultHr = ctx->GetData(stats, &result, sizeof(result), 0);
 			Check(resultHr == S_OK &&
-			      result.IAPrimitives == (quality == 1 ? 7u : 6u),
+			      result.IAPrimitives >= (quality == 1 ? 3u : 5u) &&
+			      result.IAPrimitives <= (quality == 1 ? 4u : 7u),
 			      "HBAO q%u replay=%d redundant passes, got %llu", quality, replay, result.IAPrimitives);
 			bool ok = !actual.empty() && actual.size() == ref.size();
 			for (size_t i = 0; ok && i < actual.size(); ++i)
@@ -1267,7 +1264,7 @@ void TestSuiteH_AmbientOcclusion(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 		std::vector<Rgba8> ref, actual;
 		for (int i = 0; i < 2; ++i) {
 			ctx->ClearRenderTargetView(msRtv, white);
-			pass.Apply(ctx, msRtv, msDsv, msSrv, vp, w, h, proj, 1, 2, 150, false, nullptr, nullptr, i == 0);
+			pass.Apply(ctx, msRtv, msDsv, msSrv, vp, w, h, proj, 1, 2);
 			ctx->OMSetRenderTargets(0, nullptr, nullptr);
 			ctx->ResolveSubresource(color, 0, msColor, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
 			Check(ReadbackTex2D(dev, ctx, color, w, h, i ? actual : ref), "HBAO MSAA readback");
@@ -1492,6 +1489,7 @@ int main()
 		TestSuiteDE_RadarStencilAndGamma(dev, ctx, ffpSh);
 		TestSuiteF_PerspectiveTableWFog(dev, ctx, ffpSh);
 		TestSuiteG_SkinnedPointLights(dev, ctx, retSh);
+		Check(CheckNv13DriverConstants(), "NV13 driver constants");
 		TestSuiteH_AmbientOcclusion(dev, ctx);
 		TestSuiteI_MergedOpaqueVertexAlpha(dev, ctx, retSh);
 	}

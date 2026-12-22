@@ -139,7 +139,7 @@ bool HbaoPass::Init(ID3D11Device *) { return false; }
 void HbaoPass::Shutdown() {}
 void HbaoPass::ReleaseTargets() {}
 void HbaoPass::Apply(ID3D11DeviceContext *, ID3D11RenderTargetView *, ID3D11DepthStencilView *, ID3D11ShaderResourceView *,
-                     const D3DVIEWPORT9 &, uint32_t, uint32_t, const D3DMATRIX &, float, uint32_t, float, bool, bool *, bool *, bool) {}
+                     const D3DVIEWPORT9 &, uint32_t, uint32_t, const D3DMATRIX &, float, uint32_t, bool, bool *, bool *) {}
 void HbaoPass::UpdateReplayClCbs(ID3D11DeviceContext *, float, bool, uint32_t *) {}
 
 } // namespace gfx

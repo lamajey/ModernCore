@@ -34,7 +34,7 @@ void SendMcCommandList()
 		SendMcChatInfo("{FF6EC7}/mc fps {FFFFFF}<0|10-10000> {CCCCCC}- FPS limit (0 = unlimited)");
 		SendMcChatInfo("{FF6EC7}/mc tick {FFFFFF}<0|20-1000> {CCCCCC}- Sim tickrate (100 default, 60-100 recommended for PvP)");
 		SendMcChatInfo("{FF6EC7}/mc pedtick {FFFFFF}<0|20-1000> {CCCCCC}- Local player & car physics tickrate (100 default, 0 = off; alias: /mc cbug)");
-		SendMcChatInfo("{FF6EC7}/mc ao {FFFFFF}<0|1|2> {CCCCCC}- Ambient Occlusion HBAO+ (0=off, 1=med, 2=high)");
+		SendMcChatInfo("{FF6EC7}/mc ao {FFFFFF}<0|1|2> {CCCCCC}- Ambient Occlusion 0x13 (0=off, 1=Performance, 2=High)");
 		SendMcChatInfo("{FF6EC7}/mc cam {FFFFFF}[0|1] {CCCCCC}- 0ms RawInput camera + GPU motion interp | {FF6EC7}/mc fse {FFFFFF}[0|1] {CCCCCC}- Exclusive Fullscreen");
 		SendMcChatInfo("{FF6EC7}/mc debug {FFFFFF}[rage] [sec] [note] {CCCCCC}- report + upload, rage saves frame history in ModernCore.log");
 		SendSampChatInfo("{FF6EC7}=== ModernCore 1.4 beta Commands {CCCCCC}(tg @softik_inquisitor) {FF6EC7}===");
@@ -45,7 +45,7 @@ void SendMcCommandList()
 		SendMcChatInfo("{FF6EC7}/mc fps {FFFFFF}<0|10-10000> {CCCCCC}- лимит FPS (0 = без лимита)");
 		SendMcChatInfo("{FF6EC7}/mc tick {FFFFFF}<0|20-1000> {CCCCCC}- тики мира (100 дефолт, 60-100 для PvP/каптов)");
 		SendMcChatInfo("{FF6EC7}/mc pedtick {FFFFFF}<0|20-1000> {CCCCCC}- тики физики персонажа/авто/стрельбы (100 дефолт, 0 = выкл; алиас: /mc cbug)");
-		SendMcChatInfo("{FF6EC7}/mc ao {FFFFFF}<0|1|2> {CCCCCC}- Ambient Occlusion HBAO+ (0=выкл, 1=средний, 2=высокий)");
+		SendMcChatInfo("{FF6EC7}/mc ao {FFFFFF}<0|1|2> {CCCCCC}- Ambient Occlusion 0x13 (0=выкл, 1=Performance, 2=High)");
 		SendMcChatInfo("{FF6EC7}/mc cam {FFFFFF}[0|1] {CCCCCC}- 0ms камера + GPU интерполяция | {FF6EC7}/mc fse {FFFFFF}[0|1] {CCCCCC}- Exclusive Fullscreen");
 		SendMcChatInfo("{FF6EC7}/mc debug {FFFFFF}[rage] [сек] [описание] {CCCCCC}- отправить отчёт, rage пишет кадры в ModernCore.log");
 		SendSampChatInfo("{FF6EC7}=== Команды ModernCore 1.4 beta {CCCCCC}(tg @softik_inquisitor) {FF6EC7}===");
@@ -83,8 +83,8 @@ void __cdecl hkCmdMc(const char *arg)
 		const char *sub = (_strnicmp(arg, "ambient", 7) == 0) ? (arg + 7) : (arg + 2);
 		while (*sub == ' ' || *sub == '\t') ++sub;
 		auto aoLabel = [](uint32_t v) -> const char * {
-			if (g_cfg.language != 0u) return (v == 0u) ? "OFF (0)" : ((v == 1u) ? "MEDIUM (1)" : "HIGH / NVIDIA HQ (2)");
-			return (v == 0u) ? "ВЫКЛ (0)" : ((v == 1u) ? "СРЕДНИЙ (1)" : "ВЫСОКИЙ / NVIDIA HQ (2)");
+			if (g_cfg.language != 0u) return (v == 0u) ? "OFF (0)" : ((v == 1u) ? "PERFORMANCE (1)" : "HIGH (2)");
+			return (v == 0u) ? "ВЫКЛ (0)" : ((v == 1u) ? "PERFORMANCE (1)" : "HIGH (2)");
 		};
 		char msg[208]{};
 		if (*sub == '\0') {

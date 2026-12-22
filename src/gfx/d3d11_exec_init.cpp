@@ -394,7 +394,7 @@ D3D11Executor::MainTargetInfo D3D11Executor::AnalyzeMainTarget(const FrameCmdBuf
 	HudCacheSpan hudSpans[16]{};
 	uint32_t     hudSpanCnt       = 0;
 	HudCacheSpan curHud{};
-	uint32_t     lastActiveCmdOff = 0; bool aoWorldLocked = false, scanFogEn = false; float scanFogEnd = 0.0f;
+	uint32_t     lastActiveCmdOff = 0; bool aoWorldLocked = false;
 	auto isFullMainVp = [&]() -> bool {
 		return scanVp.X == 0u && scanVp.Y == 0u && scanVp.Width == scanRtW && scanVp.Height == scanRtH &&
 		       fabsf(scanVp.MinZ) < 1e-4f && fabsf(scanVp.MaxZ - 1.0f) < 1e-4f;
@@ -408,7 +408,6 @@ D3D11Executor::MainTargetInfo D3D11Executor::AnalyzeMainTarget(const FrameCmdBuf
 		if (!isPersp3d(scanProj) || isIdentMat(scanView)) return;
 		if (!isFullMainVp()) { if (info.has3dAoWorld) aoWorldLocked = true; return; }
 		info.has3dAoWorld = true; info.last3dAoCmdOff = cOff; info.last3dProj = scanProj;
-		if (scanFogEn && scanFogEnd > 5.0f) info.last3dFogEnd = scanFogEnd;
 	};
 	auto flushHudSpan = [&](bool allowTail = false) {
 		const uint32_t minDc = allowTail ? 4u : 8u;
@@ -527,7 +526,6 @@ D3D11Executor::MainTargetInfo D3D11Executor::AnalyzeMainTarget(const FrameCmdBuf
 				scanTss0Tci = snap->tss[0][D3DTSS_TEXCOORDINDEX]; scanTss0Ttf = snap->tss[0][D3DTSS_TEXTURETRANSFORMFLAGS];
 				scanTss1Cop = snap->tss[1][D3DTSS_COLOROP]; scanFvf = snap->fvf;
 				scanProj = snap->proj; scanView = snap->view;
-				scanFogEn = (snap->rs[D3DRS_FOGENABLE] != 0u); memcpy(&scanFogEnd, &snap->rs[D3DRS_FOGEND], 4);
 			}
 			break;
 		}
@@ -548,8 +546,6 @@ D3D11Executor::MainTargetInfo D3D11Executor::AnalyzeMainTarget(const FrameCmdBuf
 			case D3DRS_COLORWRITEENABLE:  scanCwe        = c.value & 0xFu; break;
 			case D3DRS_SCISSORTESTENABLE: scanScissorEn  = (c.value != 0u); break;
 			case D3DRS_SPECULARENABLE:    scanSpecEn     = (c.value != 0u); break;
-			case D3DRS_FOGENABLE:         scanFogEn      = (c.value != 0u); break;
-			case D3DRS_FOGEND:            memcpy(&scanFogEnd, &c.value, 4); break;
 			default: break;
 			}
 			break;
@@ -750,7 +746,6 @@ D3D11Executor::MainTargetInfo D3D11Executor::AnalyzeMainTarget(const FrameCmdBuf
 					}
 					if (hasOpaque) {
 						info.has3dAoWorld = true; info.last3dAoCmdOff = cmdOff; info.last3dProj = c.env.proj;
-						if (c.env.fogEnd > 5.0f && c.env.fogEnd > c.env.fogStart) info.last3dFogEnd = c.env.fogEnd;
 					}
 				}
 			}
@@ -934,7 +929,6 @@ D3D11Executor::MainTargetInfo D3D11Executor::AnalyzeMainTarget(const FrameCmdBuf
 				}
 				if (hasOpaque) {
 					info.has3dAoWorld = true; info.last3dAoCmdOff = cmdOff; info.last3dProj = c.env.proj;
-					if (c.env.fogEnd > 5.0f && c.env.fogEnd > c.env.fogStart) info.last3dFogEnd = c.env.fogEnd;
 				}
 			}
 			break;

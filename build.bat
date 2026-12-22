@@ -39,7 +39,6 @@ if /I "%~1"=="offline" (
 	set "MODE_FLAGS=/DMC_OFFLINE"
 ) else if /I "%~1"=="nv13" (
 	set "OUT_DIR=build\nv13"
-	set "MODE_FLAGS=/DMC_NV13_TEST /Ibuild\nv13"
 ) else if not "%~1"=="" (
 	echo Usage: build.bat [offline ^| nv13]
 	exit /b 1
@@ -49,9 +48,7 @@ set "OUT_ASI=%OUT_DIR%\ModernCore.asi"
 if not exist "%OBJ_DIR%" mkdir "%OBJ_DIR%"
 if exist "%OBJ_DIR%\*.obj" del /q "%OBJ_DIR%\*.obj"
 
-if /I "%~1"=="nv13" (
-	powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen_nv13_shaders.ps1 -OutDir "%OUT_DIR%" || exit /b 1
-)
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen_nv13_shaders.ps1 -OutDir build || exit /b 1
 
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\write_msvc_sources.ps1 -RepoRoot . -OutputPath "%OUT_DIR%\compile_sources.rsp" -BuildInfoPath "%OUT_DIR%\build_identity.h" || exit /b 1
 
@@ -62,7 +59,7 @@ if exist tools\gen_shaders.cpp (
 	set "MC_PRECOMP_FLAGS=/DMC_HAS_PRECOMPILED_SHADERS /Ibuild"
 )
 
-cl /nologo /MP /c /O2 /GL /Gw /arch:SSE2 /MT /GR- /EHs-c- /W4 /WX /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX %MC_EXTRA_CFLAGS% %MC_PRECOMP_FLAGS% %MODE_FLAGS% /FI"%CD%\%OUT_DIR%\build_identity.h" /Isrc /Fo"%OBJ_DIR%\\" @"%OUT_DIR%\compile_sources.rsp" || exit /b 1
+cl /nologo /MP /c /O2 /GL /Gw /arch:SSE2 /MT /GR- /EHs-c- /W4 /WX /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX %MC_EXTRA_CFLAGS% %MC_PRECOMP_FLAGS% %MODE_FLAGS% /Ibuild /FI"%CD%\%OUT_DIR%\build_identity.h" /Isrc /Fo"%OBJ_DIR%\\" @"%OUT_DIR%\compile_sources.rsp" || exit /b 1
 
 link /nologo /DLL /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /OUT:"%OUT_ASI%" ^
 	"%OBJ_DIR%\*.obj" ^

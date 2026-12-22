@@ -149,11 +149,11 @@ function Gate-Tests {
     if ((Test-Path -LiteralPath $rspSrc) -and (Test-Path -LiteralPath $idHdr)) {
         Write-Host "  [TESTS] Building non-LTCG moderncore_test.lib (cl /MP)..." -ForegroundColor Gray
         $swLib = [Diagnostics.Stopwatch]::StartNew()
-        $preFlag = if (Test-Path -LiteralPath (Join-Path $RepoRoot "build\precompiled_shaders.h")) { "/DMC_HAS_PRECOMPILED_SHADERS /Ibuild" } else { "" }
+        $preFlag = if (Test-Path -LiteralPath (Join-Path $RepoRoot "build\precompiled_shaders.h")) { "/DMC_HAS_PRECOMPILED_SHADERS" } else { "" }
         $libBat = @"
 if not exist build\obj_test mkdir build\obj_test
 if exist build\obj_test\*.obj del /q build\obj_test\*.obj
-cl /nologo /MP /c /O2 /Gw /arch:SSE2 /MT /GR- /EHs-c- /W4 /WX /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX $preFlag /FI"$idHdr" /Isrc /Fo"build\obj_test\\" @"build\compile_sources.rsp" >nul || exit /b 1
+cl /nologo /MP /c /O2 /Gw /arch:SSE2 /MT /GR- /EHs-c- /W4 /WX /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX $preFlag /FI"$idHdr" /Isrc /Ibuild /Fo"build\obj_test\\" @"build\compile_sources.rsp" >nul || exit /b 1
 lib /nologo /out:"build\obj\moderncore_test.lib" "build\obj_test\*.obj" || exit /b 1
 "@
         $rcLib = Run-InVs32 $libBat
@@ -172,7 +172,7 @@ lib /nologo /out:"build\obj\moderncore_test.lib" "build\obj_test\*.obj" || exit 
     Set-Content -LiteralPath $rspPath -Value $rspLines -Encoding ASCII
     Write-Host ("  [TESTS] Compiling {0} test units in parallel (cl /MP)..." -f $tests.Count) -ForegroundColor Gray
     $swCompile = [Diagnostics.Stopwatch]::StartNew()
-    $rc = Run-InVs32 "cl /nologo /MP /c /std:c++20 /EHsc /O2 /W4 /WX /utf-8 /DNOMINMAX /Isrc /Fo`"build\tests\\`" @`"build\tests\test_sources.rsp`""
+    $rc = Run-InVs32 "cl /nologo /MP /c /std:c++20 /EHsc /O2 /W4 /WX /utf-8 /DNOMINMAX /Isrc /Ibuild /Fo`"build\tests\\`" @`"build\tests\test_sources.rsp`""
     $swCompile.Stop()
     if ($rc -ne 0) {
         Write-Host "  [FAIL] Test compilation failed (exit=$rc)" -ForegroundColor Red
@@ -392,7 +392,8 @@ function Gate-Bench([bool]$SaveBaseline) {
     $outFile = Join-Path $RepoRoot "build\tests\mc_bench_last.txt"
     $bat = @"
 if not exist build\tests mkdir build\tests
-cl /nologo /std:c++20 /EHsc /O2 /arch:SSE2 /W4 /WX /utf-8 /DNOMINMAX tools\mc_bench.cpp /Fo:build\tests\ /Fe:build\tests\mc_bench.exe d3d11.lib dxgi.lib d3dcompiler.lib winmm.lib || exit /b 1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen_nv13_shaders.ps1 -OutDir build || exit /b 1
+cl /nologo /std:c++20 /EHsc /O2 /arch:SSE2 /W4 /WX /utf-8 /DNOMINMAX /Ibuild tools\mc_bench.cpp /Fo:build\tests\ /Fe:build\tests\mc_bench.exe d3d11.lib dxgi.lib d3dcompiler.lib winmm.lib || exit /b 1
 build\tests\mc_bench.exe > "$outFile"
 exit /b %ERRORLEVEL%
 "@
@@ -465,6 +466,7 @@ function Gate-Analyze {
 
     $bat = @"
 if not exist build\analyze_obj mkdir build\analyze_obj
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen_nv13_shaders.ps1 -OutDir build || exit /b 1
 if not exist build\precompiled_shaders.h (
     cl /nologo /O2 /MT /EHsc /std:c++20 /utf-8 tools\gen_shaders.cpp /Fo:build\ /Fe:build\gen_shaders.exe d3dcompiler.lib >nul || exit /b 1
     build\gen_shaders.exe build\precompiled_shaders.h || exit /b 1

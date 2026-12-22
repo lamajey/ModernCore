@@ -521,7 +521,7 @@ void TestSuite4_ResetStaleViewsAndHbao(ID3D11Device *dev, ID3D11DeviceContext *c
 			ctx->ClearRenderTargetView(cRtv, skyBlue);
 			ctx->ClearDepthStencilView(dDsv, D3D11_CLEAR_DEPTH, 0.02f, 0u);
 			const D3DVIEWPORT9 vp{ 0u, 0u, w, h, 0.0f, 1.0f };
-			hbao.Apply(ctx, cRtv, dDsv, dSrv, vp, w, h, proj, 1.0f, quality, 200.0f, false);
+			hbao.Apply(ctx, cRtv, dDsv, dSrv, vp, w, h, proj, 1.0f, quality);
 			std::vector<Bgra8> px;
 			Check(ReadbackBgra(dev, ctx, cTex, w, h, px) && !px.empty(),
 			      "Suite 4A[%s]: HBAO output readback must succeed", tag);

@@ -41,6 +41,15 @@ void ExtractSrvAndRes(IDirect3DBaseTexture9 *tex, ID3D11ShaderResourceView *&out
 	}
 }
 
+CmdSetTexture WithMipInfo(CmdSetTexture c, IDirect3DBaseTexture9 *tex)
+{
+	if (c.stage != 0u || !tex || tex->GetType() != D3DRTYPE_TEXTURE) return c;
+	auto *t = static_cast<D11Texture9 *>(tex);
+	c.mipFlags = t->MipFlags(); c.mipRev = t->ContentRevision();
+	if (t->WantsWorldMips()) c.mipOwner = t;
+	return c;
+}
+
 void MarkDirtyRange(uint64_t mask[4], uint32_t start, uint32_t cnt)
 {
 	const uint32_t w0 = start >> 6u, wE = (start + cnt - 1u) >> 6u;
@@ -244,7 +253,7 @@ void ProxyD3D11Device9::ReplayAllStateToCmd()
 			cmd.Retain(static_cast<D11CubeTexture9 *>(m_tex[s]));
 		ID3D11ShaderResourceView *srv = nullptr; ID3D11Resource *res = nullptr; uint8_t isDepth = 0u;
 		ExtractSrvAndRes(m_tex[s], srv, res, isDepth);
-		cmd.Emit(CmdOp::SetTexture, CmdSetTexture{ s, srv, res, isDepth });
+		cmd.Emit(CmdOp::SetTexture, WithMipInfo(CmdSetTexture{ s, srv, res, isDepth }, m_tex[s]));
 	}
 	for (uint32_t s = 0; s < 4u; ++s) {
 		if (m_vb[s]) cmd.Retain(m_vb[s]);
@@ -562,7 +571,7 @@ HRESULT STDMETHODCALLTYPE ProxyD3D11Device9::SetTexture(DWORD stage, IDirect3DBa
 	}
 	m_tex[stage] = tex;
 	if (stage == 1u) m_retainedRsDirty = true;
-	cmd.Emit(CmdOp::SetTexture, CmdSetTexture{ stage, srv, res, isDepth });
+	cmd.Emit(CmdOp::SetTexture, WithMipInfo(CmdSetTexture{ stage, srv, res, isDepth }, tex));
 	return D3D_OK;
 }
 

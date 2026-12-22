@@ -599,12 +599,24 @@ void ProxyD3D11Device9::SetDetourEntries(void *presentFn, void *resetFn, void *e
 HRESULT STDMETHODCALLTYPE ProxyD3D11Device9::Reset(D3DPRESENT_PARAMETERS *pPP)
 {
 	static thread_local bool t_inReset = false;
-	if (m_detourReset && !t_inReset && !IsExternalCaptureD3D9Detour(m_detourReset)) {
-		t_inReset = true;
-		HRESULT hr = D3DERR_DEVICELOST; const uint32_t seq0 = m_resetDispatch.sequence;
-		const bool ok = InvokeD3D9ResetDetourSafe(m_detourReset, this, pPP, hr);
-		t_inReset = false;
-		if (m_resetDispatch.Resolve(seq0, ok, hr)) return hr;
+	if (m_detourReset && !t_inReset) {
+		void *target = nullptr;
+		if (!IsExternalCaptureD3D9Detour(m_detourReset)) {
+			target = m_detourReset;
+			if (void *plug = ResolveExternalPluginDetour(m_detourReset)) m_lastPluginReset = plug;
+		} else {
+			if (!m_lastPluginReset) m_lastPluginReset = GetPreCapturePluginDetour(1);
+			if (m_lastPluginReset && !IsExternalCaptureD3D9Detour(m_lastPluginReset))
+				target = m_lastPluginReset;
+		}
+		if (target) {
+			t_inReset = true;
+			HRESULT hr = D3DERR_DEVICELOST; const uint32_t seq0 = m_resetDispatch.sequence;
+			const bool ok = InvokeD3D9ResetDetourSafe(target, this, pPP, hr);
+			t_inReset = false;
+			if (!ok && target == m_lastPluginReset) m_lastPluginReset = nullptr;
+			if (m_resetDispatch.Resolve(seq0, ok, hr)) return hr;
+		}
 	}
 	return ResetInternal(pPP);
 }
@@ -795,6 +807,7 @@ HRESULT ProxyD3D11Device9::ResetLocked(D3DPRESENT_PARAMETERS *pPP)
 	m_replayBlocks.current |= ReplayBlockTrace::ResetDevice;
 	m_mainColorDirtyThisFrame  = false;
 	m_emittedRetainedThisFrame = false;
+	m_lastSyncedCmdSeq         = 0u;
 	m_curPassthroughMotionId   = 0u;
 	m_presenter.SetGammaRamp(m_gamma);
 	InitDefaultState();
@@ -824,8 +837,10 @@ HRESULT STDMETHODCALLTYPE ProxyD3D11Device9::EndScene()
 		if (!IsExternalCaptureD3D9Detour(m_detourEndScene)) {
 			target = m_detourEndScene;
 			if (void *plug = ResolveExternalPluginDetour(m_detourEndScene)) m_lastPluginEndScene = plug;
-		} else if (m_lastPluginEndScene && !IsExternalCaptureD3D9Detour(m_lastPluginEndScene)) {
-			target = m_lastPluginEndScene;
+		} else {
+			if (!m_lastPluginEndScene) m_lastPluginEndScene = GetPreCapturePluginDetour(2);
+			if (m_lastPluginEndScene && !IsExternalCaptureD3D9Detour(m_lastPluginEndScene))
+				target = m_lastPluginEndScene;
 		}
 		if (target) {
 			t_inEndScene = true;
@@ -862,8 +877,10 @@ HRESULT STDMETHODCALLTYPE ProxyD3D11Device9::Present(CONST RECT *pSrc, CONST REC
 		if (!IsExternalCaptureD3D9Detour(m_detourPresent)) {
 			target = m_detourPresent;
 			if (void *plug = ResolveExternalPluginDetour(m_detourPresent)) m_lastPluginPresent = plug;
-		} else if (m_lastPluginPresent && !IsExternalCaptureD3D9Detour(m_lastPluginPresent)) {
-			target = m_lastPluginPresent;
+		} else {
+			if (!m_lastPluginPresent) m_lastPluginPresent = GetPreCapturePluginDetour(0);
+			if (m_lastPluginPresent && !IsExternalCaptureD3D9Detour(m_lastPluginPresent))
+				target = m_lastPluginPresent;
 		}
 		if (target) {
 			t_inPresent = true;
@@ -910,7 +927,9 @@ HRESULT ProxyD3D11Device9::PresentLocked(LARGE_INTEGER tp0)
 	}
 
 	const bool minimized = (m_hwnd && IsIconic(m_hwnd) != FALSE);
+	AcquireSRWLockExclusive(&m_statsLock);
 	m_lastStats = m_curStats;
+	ReleaseSRWLockExclusive(&m_statsLock);
 	m_curStats  = {};
 	const uint64_t curFrameId = m_frameId.load(std::memory_order_relaxed);
 	if (m_simViewPublishFn)
@@ -967,11 +986,12 @@ HRESULT ProxyD3D11Device9::PresentLocked(LARGE_INTEGER tp0)
 			        freeVa, staging >> 10, m_pendingCpuTrimBytes >> 10, pooled >> 10, freedArena >> 10);
 			FlushPendingCpuTrims(0u);
 			m_recentUploads.Trim();
-			RawByteBufTrim();
 			m_presenter.RequestReadbackTrim();
 			m_presenter.RequestDxgiTrim();
-			if (freeVa > 0u && freeVa < kLowVaCritThresholdMB)
+			if (freeVa > 0u && freeVa < kLowVaCritThresholdMB) {
+				RawByteBufTrim();
 				ClearTex2DPool();
+			}
 			m_trimTexThrough = nextFrameId;
 			trimFreeVa = freeVa;
 			wantTrimPools = true;
@@ -1244,6 +1264,85 @@ void ProxyD3D11Device9::FlushArenaIfNearFull(uint32_t incomingBytes)
 		m_replayBlocks.current |= ReplayBlockTrace::UploadSplit;
 }
 
+bool ProxyD3D11Device9::ReclaimSurfaceCpuWriteAccess(D11Surface9 *surf, bool needNewAlloc, bool wantZero)
+{
+	if (GetCurrentThreadId() == m_simThreadId)
+		FlushRetainedIfPending();
+	ApiLockGuard lock(&m_apiLock);
+	return ReclaimSurfaceCpuWriteAccessLocked(surf, needNewAlloc, wantZero, true);
+}
+
+bool ProxyD3D11Device9::ReclaimSurfaceCpuWriteAccessLocked(D11Surface9 *surf, bool needNewAlloc, bool wantZero, bool allowFlushMainCmd)
+{
+	const bool onSim = (GetCurrentThreadId() == m_simThreadId);
+	if (!onSim) {
+		DrainStaticTexUploads();
+		m_presenter.Drain();
+		if (needNewAlloc) {
+			RawByteBufTrim();
+			return surf ? surf->EnsureCpuBuf(wantZero) : false;
+		}
+		return !surf || !surf->CpuBuf().isShared();
+	}
+
+	auto flushPendingCmds = [&]() {
+		if (!allowFlushMainCmd) return;
+		if (m_offscreenCmd.CmdBytes() > 0u) {
+			m_presenter.ExecuteOffscreenCmdSync(m_offscreenCmd, m_mainColor ? m_mainColor->Rtv() : nullptr);
+			m_offscreenCmd.Reset(0x80000000u | (++m_offscreenSeq));
+			m_offscreenDirty = false;
+			if (m_savedMainCmd) {
+				EmitTargets();
+				m_needPodSync = true;
+				ReplayAllStateToCmd();
+			}
+		}
+		if (!m_savedMainCmd && m_curCmd && m_curSlot >= 0 && m_curCmd->CmdBytes() > 0u) {
+			const bool canPreserve = !m_mainColorDirtyThisFrame && !m_emittedRetainedThisFrame;
+			SyncHeldDeviceRefs();
+			m_presenter.SubmitSlot(m_curSlot, nullptr, m_mainColor ? m_mainColor->Rtv() : nullptr,
+			                       true, &m_deferQueue, m_frameId.load(std::memory_order_relaxed), false, canPreserve);
+			m_curCmd = &m_presenter.AcquireWriteSlot(m_curSlot);
+			EmitTargets();
+			ReplayAllStateToCmd();
+			if (!canPreserve)
+				m_replayBlocks.current |= ReplayBlockTrace::UploadSplit;
+			m_presenter.Drain();
+		}
+	};
+
+	if (!needNewAlloc) {
+		DrainStaticTexUploads();
+		if (!surf || !surf->CpuBuf().isShared()) return true;
+		m_presenter.Drain();
+		if (!surf->CpuBuf().isShared()) return true;
+		flushPendingCmds();
+		return !surf->CpuBuf().isShared();
+	}
+
+	// Stage 1: drain in-flight uploads and return pending surface trims to RawByteBufPool.
+	DrainStaticTexUploads();
+	m_presenter.Drain();
+	FlushPendingCpuTrims(0u);
+	m_recentUploads.Trim();
+	if (surf && surf->EnsureCpuBuf(wantZero)) return true;
+
+	// Stage 2: release idle pooled memory and oversized arenas back to 32-bit VA.
+	RawByteBufTrim();
+	m_presenter.TrimIdleArenaMemory(m_curSlot);
+	m_offscreenCmd.ReleaseIdleMemory(!m_savedMainCmd && !m_offscreenDirty);
+	ClearTex2DPool();
+	m_presenter.RequestReadbackTrim();
+	m_presenter.RequestDxgiTrim();
+	if (surf && surf->EnsureCpuBuf(wantZero)) return true;
+
+	// Stage 3: flush live command streams holding retained upload snapshots, then retry once more.
+	flushPendingCmds();
+	FlushPendingCpuTrims(0u);
+	RawByteBufTrim();
+	return surf ? surf->EnsureCpuBuf(wantZero) : false;
+}
+
 void ProxyD3D11Device9::OnWindowResized(UINT w, UINT h)
 {
 	if (w >= 64u && h >= 64u)
@@ -1290,7 +1389,7 @@ void ProxyD3D11Device9::OnWindowRestored(uint32_t actSeq)
 		if (m_hwnd && IsWindow(m_hwnd) && IsIconic(m_hwnd)) ShowWindow(m_hwnd, SW_RESTORE);
 		m_presenter.NotifyRestored(); m_presenter.SyncExclusiveFullscreenMain(true);
 		if (!m_presenter.IsExclusiveFullscreen() && m_presenter.SwapWidth() >= 64u && m_presenter.SwapHeight() >= 64u &&
-		    (m_presenter.IsHybridGpu() || (g_cfg.allowTearing && m_presenter.HasTearingSwapChain())))
+		    m_presenter.IsHybridGpu())
 			m_presenter.ResizeSwapChain(m_presenter.SwapWidth(), m_presenter.SwapHeight(), true);
 	} else {
 		if (m_displayModeChanged && m_dispW >= 64u && m_dispH >= 64u) {
@@ -1309,7 +1408,7 @@ void ProxyD3D11Device9::OnWindowRestored(uint32_t actSeq)
 		}
 		m_presenter.NotifyRestored();
 		if (!m_presenter.IsUserWindowed() && m_presenter.SwapWidth() >= 64u && m_presenter.SwapHeight() >= 64u &&
-		    (m_presenter.IsHybridGpu() || (g_cfg.allowTearing && m_presenter.HasTearingSwapChain())))
+		    (m_presenter.IsHybridGpu() || m_displayModeChanged))
 			m_presenter.ResizeSwapChain(m_presenter.SwapWidth(), m_presenter.SwapHeight(), true);
 	}
 	m_presenter.SetGammaRamp(m_gamma);

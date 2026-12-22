@@ -23,6 +23,8 @@ void OnD3DX9ModuleLoaded(HMODULE hD3DX);
 bool IsExternalCaptureD3D9Detour(void *fn);
 // Resolves the first non-d3d9, non-capture, non-ModernCore plugin target along an inline jump chain (#173).
 void *ResolveExternalPluginDetour(void *fn);
+// Pre-capture plugin target snapshotted before a capture DLL patched d3d9.dll (slot: 0=Present, 1=Reset, 2=EndScene).
+void *GetPreCapturePluginDetour(int slot);
 bool InvokeD3D9ResetDetourSafe(void *detourFn, void *dev, void *pPP, HRESULT &outHr);
 bool InvokeD3D9EndSceneDetourSafe(void *detourFn, void *dev, HRESULT &outHr);
 bool InvokeD3D9PresentDetourSafe(void *detourFn, void *dev, const void *pSrc, const void *pDst,

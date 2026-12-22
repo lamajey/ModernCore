@@ -7,6 +7,7 @@
 #include "../core/debug_session.h"
 #include "../core/debug_session_cam_deep.h"
 #include "../core/log.h"
+#include "../core/stall_progress.h"
 #include <algorithm>
 #include <math.h>
 #include <stdlib.h>
@@ -237,12 +238,14 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 	if (isReplay && !wantRecordCl && m_world2d.HasFrameTags() && liveViewOverride)
 		m_world2d.UploadDeltaCb(m_ctx, *liveViewOverride, projScale, m_subTickBackAlpha, &m_curRepMapCnt, m_curFrameSeq);
 
-	uint32_t simHudIdx = 0u, activeHudIdx = 0u, smallOffMapCnt = 0u, smallOffEvCur = 0u;
+	uint32_t simHudIdx = 0u, activeHudIdx = 0u, smallOffMapCnt = 0u, smallOffEvCur = 0u, cmdLoopIter = 0u;
 	bool hudSkipping = false, simHudInside = false, mainCopiedToSrc = false, smallOffDirty[8]{}, smallOffSnapOk[8]{};
 	SmallOffMapEnt smallOffMap[8]{};
 	auto disableSmallOff = [&]() { mtInfo.smallOffReuseOk = false; if (!isReplay && !keepReplay) m_cachedMtInfo.smallOffReuseOk = false; };
 
 	while (p + sizeof(CmdHeader) <= end) {
+		if ((++cmdLoopIter & 255u) == 0u)
+			g_stallProgress.RenderBeat(static_cast<uint32_t>(GetTickCount64()));
 		const auto *hdr = reinterpret_cast<const CmdHeader *>(p);
 		if (hdr->size < sizeof(CmdHeader) || p + hdr->size > end)
 			break;
@@ -607,7 +610,13 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 				if (!keepReplay && mtInfo.smallOffReuseOk && m_curRtv == activeMainRtv)
 					for (uint32_t k = 0; k < mtInfo.smallOffCount; ++k) if (mtInfo.smallOffRes[k] == c.res && !smallOffSnapOk[k]) { disableSmallOff(); break; }
 			}
-			ID3D11ShaderResourceView *const effSrv = (isReplay && mtInfo.smallOffReuseOk && c.res) ? LookupSmallOffSrv(c.res, c.srv, smallOffMap, smallOffMapCnt) : c.srv;
+			ID3D11ShaderResourceView *effSrv = (isReplay && mtInfo.smallOffReuseOk && c.res) ? LookupSmallOffSrv(c.res, c.srv, smallOffMap, smallOffMapCnt) : c.srv;
+			if (c.stage == 0u) {
+				m_mipOwner = c.mipOwner; m_mipRev = c.mipRev; m_mipFlags = c.mipFlags;
+				if (c.mipOwner && c.mipOwner->m_worldMips.srv && c.mipOwner->m_worldMips.rev == c.mipRev && g_cfg.worldMips) {
+					effSrv = c.mipOwner->m_worldMips.srv; m_mipFlags |= CmdSetTexture::kFullMips;
+				}
+			}
 			if (c.stage < kSamplerCount && (m_tex[c.stage] != effSrv || m_texRes[c.stage] != c.res || m_texIsDepth[c.stage] != c.isDepth)) {
 				const bool nullChanged = (c.stage < 4u) && ((m_tex[c.stage] != nullptr) != (effSrv != nullptr));
 				m_tex[c.stage] = effSrv; m_texRes[c.stage] = c.res; m_texIsDepth[c.stage] = c.isDepth; m_dirtyFlags |= nullChanged ? 0x0108u : 0x0100u;
@@ -1027,8 +1036,8 @@ bool D3D11Executor::Execute(const FrameCmdBuffer &buf, bool isReplay,
 				static DWORD s_lastSlowLogMs = 0; const DWORD nowMs = GetTickCount();
 				if (tot >= 8.0 && nowMs - s_lastSlowLogMs >= 1000u) {
 					s_lastSlowLogMs = nowMs;
-					LogInfo("EXEC_SLOW: total=%.1fms upBuf=%.1fms(%u) upTex=%.1fms(%u) retUp=%.1fms(%u) retDr=%.1fms(r=%.1f s=%.1f i=%.1f w=%.1f) other=%.1fms arena=%zuKB",
-					        tot, mUb, cUpBuf, mUt, cUpTex, mRu, cRetUp, mRd, qRetR * inv, qRetS * inv, qRetI * inv, qRetW * inv, tot - (mUb + mUt + mRu + mRd), buf.ArenaBytes() / 1024u);
+					LogInfo("EXEC_SLOW: total=%.1fms upBuf=%.1fms(%u) upTex=%.1fms(%u) retUp=%.1fms(%u) retDr=%.1fms(r=%.1f s=%.1f i=%.1f w=%.1f) other=%.1fms pass=%u cmds=%u arena=%zuKB",
+					        tot, mUb, cUpBuf, mUt, cUpTex, mRu, cRetUp, mRd, qRetR * inv, qRetS * inv, qRetI * inv, qRetW * inv, tot - (mUb + mUt + mRu + mRd), passDrawCnt, cmdLoopIter, buf.ArenaBytes() / 1024u);
 				}
 			}
 		}

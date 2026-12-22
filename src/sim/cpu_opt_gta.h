@@ -1,6 +1,9 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+
 namespace mc::sim {
 
 // Caches empty CShadows::StoreStaticShadow (0x70BA00) results (up to -60% CPU in heavy mapping).
@@ -31,5 +34,57 @@ bool InstallBeatInfoAndFxOpt();
 
 // Preserve stock contact lighting outside rail surfaces with a missing night channel.
 bool InstallPedNoColLightFix();
+
+// 32-entry 4 KB page cache for redundant VirtualProtect(PAGE_EXECUTE_READWRITE) calls from azmp.dll/samp.dll (#206).
+struct RwxPageCache {
+	static constexpr uint32_t kCap = 32u;
+	uintptr_t pages[kCap]{};
+	uint32_t  nextVictim = 0u;
+
+	void Clear() {
+		for (uint32_t i = 0u; i < kCap; ++i) pages[i] = 0u;
+		nextVictim = 0u;
+	}
+
+	static bool IsSinglePage(uintptr_t addr, size_t size, uintptr_t &outPage) {
+		if (!addr || size == 0u || size > 4096u) return false;
+		const uintptr_t p0 = addr & ~static_cast<uintptr_t>(0xFFFu);
+		const uintptr_t p1 = (addr + size - 1u) & ~static_cast<uintptr_t>(0xFFFu);
+		if (p0 != p1) return false;
+		outPage = p0;
+		return true;
+	}
+
+	bool Contains(uintptr_t page) const {
+		if (!page) return false;
+		for (uint32_t i = 0u; i < kCap; ++i)
+			if (pages[i] == page) return true;
+		return false;
+	}
+
+	void Insert(uintptr_t page) {
+		if (!page || Contains(page)) return;
+		for (uint32_t i = 0u; i < kCap; ++i) {
+			if (pages[i] == 0u) { pages[i] = page; return; }
+		}
+		pages[nextVictim] = page;
+		nextVictim = (nextVictim + 1u) % kCap;
+	}
+
+	void EvictRange(uintptr_t addr, size_t size) {
+		if (!addr || size == 0u) return;
+		const uintptr_t first = addr & ~static_cast<uintptr_t>(0xFFFu);
+		const uintptr_t end   = addr + size - 1u;
+		const uintptr_t last  = (end >= addr) ? (end & ~static_cast<uintptr_t>(0xFFFu)) : first;
+		for (uint32_t i = 0u; i < kCap; ++i) {
+			if (pages[i] >= first && pages[i] <= last) pages[i] = 0u;
+		}
+	}
+};
+
+// IAT-only (0 .text bytes touched) cache for KERNEL32!VirtualProtect in azmp.dll/samp.dll to eliminate
+// per-ped NtProtectVirtualMemory TLB-shootdown storms in 50-80 player crowds (#206).
+bool InstallVirtualProtectRwxCache();
+void InvalidateVirtualProtectRwxCache(uintptr_t addr, size_t size);
 
 } // namespace mc::sim

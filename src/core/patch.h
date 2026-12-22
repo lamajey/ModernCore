@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #pragma once
 
+#include <atomic>
 #include <stdint.h>
 #include <windows.h>
 
@@ -20,12 +21,19 @@ struct GtaPoolLayout {
 
 GtaPoolLayout ProbePedPoolLayout();
 GtaPoolLayout ProbeObjectPoolLayout();
+GtaPoolLayout ProbeVehiclePoolLayout();
 
 bool IsReadableRange(const void *addr, size_t size);
 bool IsExecutableCodeAddr(uintptr_t addr);
 bool ValidateJumpChainExecutable(void *entry, uintptr_t *outBadAddr = nullptr);
 bool SafeReadBytes(const void *src, void *dst, size_t size);
 bool PatchBytes(uintptr_t addr, const void *expect, const void *data, size_t n);
+using PatchProtRestoreCallbackFn = void (*)(uintptr_t addr, size_t size);
+inline std::atomic<PatchProtRestoreCallbackFn> g_patchProtRestoreCb{ nullptr };
+inline void SetPatchProtRestoreCallback(PatchProtRestoreCallbackFn fn)
+{
+	g_patchProtRestoreCb.store(fn, std::memory_order_release);
+}
 bool PatchIat(HMODULE mod, const char *dll, const char *fn, void *hook, void **orig);
 bool PatchInlineJump5(void *target, void *hook, void **origTrampoline);
 bool PatchBottomInlineJump(void *target, void *hook, void **origTrampoline);

@@ -392,6 +392,7 @@ public:
 	uint32_t m_lastRetainFrame   = 0;
 	uint64_t m_offCmdWriteFrame  = 0;
 	uint64_t m_mainCmdWriteFrame = 0;
+	uint64_t m_cmdWriteSeq       = 0; // [SimThread] Main command slot sequence that produced m_gpuWritten.
 	bool     m_noOffscreenIso    = false;
 
 private:
@@ -538,6 +539,38 @@ public:
 	uint64_t m_mainCmdReadFrame  = 0;
 	bool     m_noOffscreenIso    = false;
 	bool     m_noArrayPool       = false;
+
+	// Mipped copy for world draws that bypass the texture arrays (buildings drawn by SkyGFX pipes). [RenderThread]
+	struct WorldMips {
+		ID3D11ShaderResourceView *srv       = nullptr;
+		uint32_t                  rev       = 0u; // content revision of srv, or of the texture being watched
+		uint32_t                  sinceTick = 0u;
+	} m_worldMips;
+	static bool IsColorWorldMipFormat(D3DFORMAT fmt)
+	{
+		switch (fmt) {
+		case D3DFMT_DXT1: case D3DFMT_DXT3: case D3DFMT_DXT5:
+		case D3DFMT_A8R8G8B8: case D3DFMT_X8R8G8B8: case D3DFMT_A8B8G8R8: case D3DFMT_X8B8G8R8:
+		case D3DFMT_R5G6B5: case D3DFMT_X1R5G5B5: case D3DFMT_A1R5G5B5: case D3DFMT_A4R4G4B4:
+			return true;
+		default:
+			return false;
+		}
+	}
+	bool     WantsWorldMips() const
+	{
+		return m_levels == 1u && m_usage == 0u && !m_isDepth && !m_noArrayPool && IsColorWorldMipFormat(m_fmt) &&
+		       m_w >= 32u && m_h >= 32u && m_w <= 512u && m_h <= 512u &&
+		       (m_w & (m_w - 1u)) == 0u && (m_h & (m_h - 1u)) == 0u;
+	}
+	uint8_t  MipFlags() const // CmdSetTexture::kFullMips | kAlphaTexels
+	{
+		const bool full = m_levels > 1u && m_validMipCount == m_levels && (m_usage & D3DUSAGE_RENDERTARGET) == 0u;
+		return static_cast<uint8_t>((full ? 1u : 0u) | ((m_fmt != D3DFMT_DXT1 && m_fmt != D3DFMT_X8R8G8B8) ? 2u : 0u));
+	}
+	uint32_t WorldMipBytes() const { return m_w * m_h * 16u / 3u; }
+	void     DropWorldMips(bool immediate = false);
+	static inline std::atomic<uint32_t> s_worldMipBytes{ 0u };
 
 private:
 	static const void        *s_vtbl;

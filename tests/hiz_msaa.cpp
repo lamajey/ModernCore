@@ -53,6 +53,10 @@ struct CullPct { inline static float Renderer::*value{}; };
 struct CullSamples { inline static uint32_t Renderer::*value{}; };
 struct SkipRemaining { inline static uint32_t Renderer::*value{}; };
 struct ProbePending { inline static bool Renderer::*value{}; };
+struct FrameCounter { inline static uint32_t Renderer::*value{}; };
+struct SkipLatched { inline static uint32_t Renderer::*value{}; };
+struct RtMsaa { inline static bool Renderer::*value{}; };
+struct LastProbeDr { inline static uint32_t Renderer::*value{}; };
 struct Poll { inline static void (Renderer::*value)(){}; };
 struct ShouldBuild { inline static bool (Renderer::*value)(uint32_t, bool &){}; };
 struct Build {
@@ -76,6 +80,10 @@ template struct Access<CullPct, &Renderer::m_hiZCullEmaPct>;
 template struct Access<CullSamples, &Renderer::m_hiZCullSamples>;
 template struct Access<SkipRemaining, &Renderer::m_hiZSkipRem>;
 template struct Access<ProbePending, &Renderer::m_hiZProbePending>;
+template struct Access<FrameCounter, &Renderer::m_hiZFrameCounter>;
+template struct Access<SkipLatched, &Renderer::m_hiZSkipLatchedFrame>;
+template struct Access<RtMsaa, &Renderer::m_rtIsMsaa>;
+template struct Access<LastProbeDr, &Renderer::m_hiZLastProbeDr>;
 template struct Access<Poll, &Renderer::PollHiZCullStats>;
 template struct Access<ShouldBuild, &Renderer::ShouldRunTwoPhaseHiZ>;
 
@@ -262,6 +270,40 @@ int main()
 	if (!VerifyAdaptiveProbe(dev.Get(), *renderer)) {
 		std::fputs("Hi-Z: the adaptive probe must wait for staging and retry until sampled\n", stderr);
 		ok = false;
+	}
+	// #160: multi-batch same-frame skip latch + MSAA higher threshold (25%/180) + unfocused skip
+	{
+		renderer->*RtMsaa::value = true;
+		renderer->*CullPct::value = 18.0f; // <25% MSAA threshold -> must skip for 180 frames
+		renderer->*CullSamples::value = 1u;
+		renderer->*SkipRemaining::value = 0u;
+		renderer->*ProbePending::value = false;
+		renderer->*LastProbeDr::value = 600u;
+		renderer->*FrameCounter::value = 10u;
+		renderer->*SkipLatched::value = 0u;
+		bool snap = false;
+		// Batch #1 (small 120 draws) skips and latches frame 10 without shrinking LastProbeDr (600)
+		if ((renderer->*ShouldBuild::value)(120u, snap) ||
+		    renderer->*SkipRemaining::value != 180u || renderer->*LastProbeDr::value != 600u) {
+			std::fputs("Hi-Z #160: MSAA small batch must skip 180 frames without clobbering LastProbeDr\n", stderr);
+			ok = false;
+		}
+		// Batch #2 (large 600 draws) on the SAME Sim frame (frame 10) must stay skipped & not decrement SkipRem!
+		if ((renderer->*ShouldBuild::value)(600u, snap) || renderer->*SkipRemaining::value != 180u) {
+			std::fputs("Hi-Z #160: same-frame large batch must honor skip latch\n", stderr);
+			ok = false;
+		}
+		// Unfocused window must always skip 2-phase Hi-Z
+		renderer->*FrameCounter::value = 11u;
+		renderer->*SkipRemaining::value = 0u;
+		renderer->*CullPct::value = 60.0f;
+		renderer->SetWindowFocused(false);
+		if ((renderer->*ShouldBuild::value)(600u, snap)) {
+			std::fputs("Hi-Z #160: unfocused window must skip 2-phase Hi-Z\n", stderr);
+			ok = false;
+		}
+		renderer->SetWindowFocused(true);
+		renderer->*RtMsaa::value = false;
 	}
 	ctx->ClearState();
 	renderer->Shutdown();

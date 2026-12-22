@@ -3,6 +3,7 @@
 #include "../core/debug_activity.h"
 #include "../core/config.h"
 #include "../core/log.h"
+#include "../core/stall_progress.h"
 
 #include <atomic>
 #include <d3dcompiler.h>
@@ -1177,17 +1178,24 @@ bool TranspileD3D9Shader(ID3D11Device *dev, const DWORD *bc, size_t dwords, Tran
 		// and skip generic dxbc_cache_v1.bin since transpiled_v*.bin already caches them (saves up to 24 MB VA).
 		constexpr UINT kTranspileOpt = D3DCOMPILE_OPTIMIZATION_LEVEL1;
 		auto compileVariant = [&](const std::string &src, std::vector<uint8_t> &dxbc) -> bool {
-			if (!hasRepLoop)
-				return CompileHlslWithOptions(src.data(), src.size(), "main", "ps_5_0", dxbc, false, kTranspileOpt, false);
-			if (repNeedsUnroll) {
+			g_stallProgress.TouchSimBeat(GetTickCount64());
+			bool ok = false;
+			if (!hasRepLoop) {
+				ok = CompileHlslWithOptions(src.data(), src.size(), "main", "ps_5_0", dxbc, false, kTranspileOpt, false);
+			} else if (repNeedsUnroll) {
 				std::string sUnroll = "#define MC_REP_ATTR [unroll]\n" + src;
-				return CompileHlslWithOptions(sUnroll.data(), sUnroll.size(), "main", "ps_5_0", dxbc, false, kTranspileOpt, false);
+				ok = CompileHlslWithOptions(sUnroll.data(), sUnroll.size(), "main", "ps_5_0", dxbc, false, kTranspileOpt, false);
+			} else {
+				std::string sLoop = "#define MC_REP_ATTR [loop]\n" + src;
+				ok = CompileHlslWithOptions(sLoop.data(), sLoop.size(), "main", "ps_5_0", dxbc, true, kTranspileOpt, false);
+				if (!ok) {
+					g_stallProgress.TouchSimBeat(GetTickCount64());
+					std::string sUnroll = "#define MC_REP_ATTR [unroll]\n" + src;
+					ok = CompileHlslWithOptions(sUnroll.data(), sUnroll.size(), "main", "ps_5_0", dxbc, false, kTranspileOpt, false);
+				}
 			}
-			std::string sLoop = "#define MC_REP_ATTR [loop]\n" + src;
-			if (CompileHlslWithOptions(sLoop.data(), sLoop.size(), "main", "ps_5_0", dxbc, true, kTranspileOpt, false))
-				return true;
-			std::string sUnroll = "#define MC_REP_ATTR [unroll]\n" + src;
-			return CompileHlslWithOptions(sUnroll.data(), sUnroll.size(), "main", "ps_5_0", dxbc, false, kTranspileOpt, false);
+			g_stallProgress.TouchSimBeat(GetTickCount64());
+			return ok;
 		};
 
 		struct AlphaCompile {
@@ -1226,16 +1234,22 @@ bool TranspileD3D9Shader(ID3D11Device *dev, const DWORD *bc, size_t dwords, Tran
 	}
 
 	constexpr UINT kTranspileOpt = D3DCOMPILE_OPTIMIZATION_LEVEL1;
+	g_stallProgress.TouchSimBeat(GetTickCount64());
 	if (hasRepLoop) {
 		std::string sLoop = "#define MC_REP_ATTR [loop]\n" + hlsl;
 		if (!CompileHlslWithOptions(sLoop.data(), sLoop.size(), "main", "vs_5_0", out.dxbc, true, kTranspileOpt, false)) {
+			g_stallProgress.TouchSimBeat(GetTickCount64());
 			std::string sUnroll = "#define MC_REP_ATTR [unroll]\n" + hlsl;
-			if (!CompileHlslWithOptions(sUnroll.data(), sUnroll.size(), "main", "vs_5_0", out.dxbc, false, kTranspileOpt, false))
+			if (!CompileHlslWithOptions(sUnroll.data(), sUnroll.size(), "main", "vs_5_0", out.dxbc, false, kTranspileOpt, false)) {
+				g_stallProgress.TouchSimBeat(GetTickCount64());
 				return false;
+			}
 		}
 	} else if (!CompileHlslWithOptions(hlsl.data(), hlsl.size(), "main", "vs_5_0", out.dxbc, false, kTranspileOpt, false)) {
+		g_stallProgress.TouchSimBeat(GetTickCount64());
 		return false;
 	}
+	g_stallProgress.TouchSimBeat(GetTickCount64());
 
 	StoreShaderCache(out);
 	return CreateTranspiledShader(dev, out);

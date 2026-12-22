@@ -19,6 +19,7 @@ enum class LifecycleEvent : uint8_t {
 	Degrade,
 	VaTrim,
 	F8Readback,
+	CpuReadback,
 	Shutdown,
 };
 

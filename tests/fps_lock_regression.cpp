@@ -222,6 +222,25 @@ void TestGpuBoundNoReplayCpuBoundVsGpuBound()
 		}
 		Check(!st.active, "#165 clean RT headroom with unavailable GPU timer (0ms) must recover cleanly");
 	}
+
+	// Case 5 (#155 80 FPS trap): Stuck inside [0.78, 0.88)*simBudgetMs deadband (RT=8.2ms, Gpu=8.3ms at SimHz=100)
+	// must NOT oscillate early (<120 frames) but MUST reset after 180 frames to re-probe Replay!
+	{
+		GpuBoundNoReplayState st{};
+		for (int f = 0; f < 15; ++f) {
+			bool entered = false;
+			st.Update(100u, 0u, 72.0f, 0u, 1.8f, 0.2f, 13.2f, entered);
+		}
+		Check(st.active, "#155 deadband setup: expected active");
+		for (int f = 0; f < 179; ++f) {
+			bool entered = false;
+			st.Update(100u, 0u, 80.0f, 0u, 4.0f, 4.2f, 8.3f, entered);
+		}
+		Check(st.active, "#155 deadband must stay stable before 180-frame probe threshold");
+		bool entered = false;
+		st.Update(100u, 0u, 80.0f, 0u, 4.0f, 4.2f, 8.3f, entered);
+		Check(!st.active, "#155 deadband probe must exit active at 180 frames to re-probe Replay");
+	}
 }
 
 void TestCefGpuPaceDepthNo1InFlightTrap()
@@ -351,7 +370,20 @@ void TestVsyncLockDetectionAndBoundedRecovery()
 	{ auto s = makeBase(60u, 60.0f, 14.0f, 0.0f, 15.5f); assertNeverTriggers("Genuinely GPU-bound (15.5ms at 60Hz)", s); }
 	{ auto s = makeBase(144u, 144.0f, 0.17f, 0.0f, 2.0f); assertNeverTriggers("OS-cursor Sim-paced 144Hz (Pres=0.17ms)", s); }
 	{ auto s = makeBase(60u, 60.0f, 0.15f, 0.0f, 4.0f); assertNeverTriggers("CPU-bound Sim at 60Hz without Present/Pace wait", s); }
+	{ auto s = makeBase(60u, 60.0f, 1.0f, 6.0f, 6.5f); assertNeverTriggers("Normal GPU-pace wait (6ms <= Gpu*1.15) at 60Hz", s); }
 	{ auto s = makeBase(60u, 60.0f, 14.0f, 0.0f, 3.0f); s.focused = false; assertNeverTriggers("Unfocused window", s); }
+
+	// Case 4b (#165 fractional 45/30 Hz VBlank lock on 60 Hz monitor with Pres >= 0.70*periodMs and fast GPU):
+	{
+		VsyncLockRecoveryState st{};
+		bool triggered30 = false;
+		for (int i = 0; i < 10; ++i) {
+			auto s = makeBase(60u, 30.0f, 14.5f, 0.0f, 2.5f);
+			s.nowMs = 5000ull + static_cast<uint64_t>(i) * 500ull;
+			if (st.Evaluate(s) == VsyncRecoverAction::kRefreshSwapChain) triggered30 = true;
+		}
+		Check(triggered30, "#165 fractional 30Hz VBlank lock on 60Hz monitor (Pres=14.5ms, Gpu=2.5ms) must trigger recovery");
+	}
 
 	// Case 5: Recovery success resets stage cleanly after cooldown (so a second spontaneous lock 5 min later can heal!)
 	{

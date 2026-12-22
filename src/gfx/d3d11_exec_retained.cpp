@@ -1,5 +1,7 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "d3d11_cmd_stream.h"
+#include "../core/local_live_pose_iface.h"
+#include "../input/camera_1000hz.h"
 #include "mapped_upload.h"
 #include "../core/config.h"
 #include "../core/debug_diag.h"
@@ -243,13 +245,42 @@ bool D3D11Executor::ExecuteRetainedOp(CmdOp op, const void *pay, const FrameCmdB
 			D3D11_VIEWPORT dvp{ static_cast<float>(m_vp.X), static_cast<float>(m_vp.Y),
 			                    static_cast<float>(m_vp.Width), static_cast<float>(m_vp.Height), 0.0f, 1.0f };
 			m_ctx->RSSetViewports(1, &dvp);
+			const auto *wtAnchors = reinterpret_cast<const WorldTextAnchor *>(buf.ArenaPtr(c.anchorArenaOff));
+			WorldTextLiveMotion wtLive{};
+			const bool hasWtLive = m_replayLiveView && mc::retained::HasLocalLivePoseForFrame(buf.FrameSeq());
+			if (hasWtLive && wtAnchors) {
+				const int64_t evalQpc = mc::input::Camera1000Hz::Instance().LastRtEvalQpc();
+				mc::retained::LiveRigidDelta vd{};
+				if (mc::retained::ReadLocalVehicleLiveDeltaOnly(buf.FrameSeq(), vd, evalQpc)) {
+					wtLive.hasVeh = true;
+					memcpy(wtLive.vehPivot, vd.pivot, 12u);
+					memcpy(wtLive.vehDeltaPos, vd.deltaPos, 12u);
+					memcpy(wtLive.vehDeltaQuat, vd.deltaQuat, 16u);
+				}
+				uint8_t bSlots[4]{};
+				uint32_t nb = m_worldText.PedBoneSlots(bSlots);
+				if (nb == 0u) {
+					for (uint32_t ai = 0u; ai < c.anchorCount && nb < 4u; ++ai) {
+						if ((wtAnchors[ai].flags & kWorldTextFlagLocalPed) == 0u) continue;
+						const uint8_t b = wtAnchors[ai].liveBoneIdx;
+						bool dup = false;
+						for (uint32_t j = 0u; j < nb; ++j) if (bSlots[j] == b) { dup = true; break; }
+						if (!dup) bSlots[nb++] = b;
+					}
+				}
+				for (uint32_t bi = 0u; bi < nb; ++bi) {
+					if (mc::retained::ReadLocalPedLiveBoneDeltaOnly(buf.FrameSeq(), bSlots[bi], wtLive.pedBoneDeltas[bi], evalQpc))
+						wtLive.hasPed = true;
+				}
+			}
 			bool wtUsed = false, wtAbort = false;
 			m_worldText.Draw(m_ctx, useView, useProj, m_vp.Width, m_vp.Height,
-				reinterpret_cast<const WorldTextAnchor *>(buf.ArenaPtr(c.anchorArenaOff)), c.anchorCount,
+				wtAnchors, c.anchorCount,
 				m_subTickBackAlpha, static_cast<uint64_t>(buf.FrameSeq()),
 				m_recordingReplayCl, m_recordingReplayCl ? &wtUsed : nullptr,
 				m_recordingReplayCl ? &wtAbort : nullptr,
-				reinterpret_cast<const char *>(buf.ArenaPtr(c.labelTextArenaOff)));
+				reinterpret_cast<const char *>(buf.ArenaPtr(c.labelTextArenaOff)),
+				(wtLive.hasVeh || wtLive.hasPed) ? &wtLive : nullptr);
 			if (m_recordingReplayCl) {
 				if (wtAbort) {
 					AbortReplayCl("wtAbort");
@@ -637,9 +668,9 @@ void D3D11Executor::UploadTex2DZeroStall(const CmdUploadTex2D &c, const uint8_t 
 			m_ctx->UpdateSubresource(c.tex, c.subres, &box, src, c.rowPitch, 0u);
 		}
 	};
-	// Zero-stall lazy 6-slot STAGING ring for large BGRA8 textures (e.g. 2x1920x1080 CEF layers & partial OnPaint rects):
-	// grows on demand (only 1-2 slots on vanilla SA-MP; up to 6 on Amazing CEF bursts) so Map(DO_NOT_WAIT) never falls back to 5 ms stalls.
-	if (!isBC && isBgra8 && !m_isVirtualGpu && m_dev && bytes >= 256ull * 1024ull && c.w <= 4096u && c.h <= 4096u) {
+	// Zero-stall lazy 6-slot STAGING ring for BGRA8 textures >=64 KB (CEF layers, 256x256/512x128 & partial OnPaint rects):
+	// grows on demand (only 1-2 slots on vanilla SA-MP; up to 6 on Amazing CEF bursts) so Map(DO_NOT_WAIT) avoids blocking stalls.
+	if (!isBC && isBgra8 && !m_isVirtualGpu && m_dev && bytes >= 64ull * 1024ull && c.w <= 4096u && c.h <= 4096u) {
 		const uint32_t rowBytes = c.w * 4u;
 		if (c.rowPitch < rowBytes || bytes - c.rowPitch + rowBytes - 1u > UINTPTR_MAX - reinterpret_cast<uintptr_t>(src)) {
 			LogWarn("D3D11: invalid BGRA upload source (%ux%u pitch=%u)", c.w, c.h, c.rowPitch);

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "ped_skin_batch.h"
+#include "ped_skin_pack.h"
 #include "rw_quat_math.h"
 #include "vertex_alpha.h"
 #include "local_live_pose.h"
@@ -23,16 +24,6 @@ namespace mc::retained {
 namespace {
 
 using FrameGetLtmFn = rw::RwMatrix *(__cdecl *)(rw::RwFrame *frame);
-
-uint32_t PackUnorm8x4(float w0, float w1, float w2, float w3)
-{
-	auto q = [](float w) -> uint32_t {
-		if (!(w > 0.0f)) return 0u;
-		if (w >= 1.0f) return 255u;
-		return static_cast<uint32_t>(w * 255.0f + 0.5f) & 0xFFu;
-	};
-	return q(w0) | (q(w1) << 8u) | (q(w2) << 16u) | (q(w3) << 24u);
-}
 
 __forceinline void StoreBoneTransposed3x4(const rw::RwMatrix &m, float *dst12) noexcept
 {
@@ -194,6 +185,7 @@ const CachedSkinnedGeometry *PedSkinBatcher::GetOrExtract(mc::gfx::ProxyD3D11Dev
                                                           const rw::RpGeometry *geom, const rw::RpSkin *skin)
 {
 	if (!dev || !geom || !skin || geom->numVertices <= 0 || geom->numVertices > 65535 ||
+	    geom->numMorphTargets > 1 || (geom->flags & 0x03000000u) != 0u ||
 	    !geom->morphTarget || !geom->morphTarget[0].verts || !geom->mesh || geom->mesh->numMeshes == 0 ||
 	    !skin->vertexMaps.matrixIndices || !skin->vertexMaps.matrixWeights ||
 	    !skin->boneData.invBoneToSkinMat ||
@@ -246,6 +238,8 @@ const CachedSkinnedGeometry *PedSkinBatcher::GetOrExtract(mc::gfx::ProxyD3D11Dev
 	const uint32_t   *bIdx  = skin->vertexMaps.matrixIndices;
 	const float      *bWts  = skin->vertexMaps.matrixWeights;
 	const uint32_t    maxW  = skin->vertexMaps.maxWeights;
+	const uint32_t    nUsed = skin->boneData.numUsedBones;
+	const uint8_t    *uList = skin->boneData.usedBoneList;
 
 	struct SkinVertPackCtx {
 		const rw::RwV3d  *pos;
@@ -256,10 +250,12 @@ const CachedSkinnedGeometry *PedSkinBatcher::GetOrExtract(mc::gfx::ProxyD3D11Dev
 		const float      *bWts;
 		uint32_t          maxW;
 		uint32_t          nSkinBones;
+		uint32_t          nUsedBones;
+		const uint8_t    *usedBoneList;
 		mc::gfx::CanonicalSkinnedVertex *dst;
 	};
 	m_scratchVerts.resize(nVerts);
-	SkinVertPackCtx vctx{ pos, norms, cols, uv0, bIdx, bWts, maxW, nSkinBones, m_scratchVerts.data() };
+	SkinVertPackCtx vctx{ pos, norms, cols, uv0, bIdx, bWts, maxW, nSkinBones, nUsed, uList, m_scratchVerts.data() };
 	JobSystem::Instance().ParallelFor(nVerts, 1024u, [](uint32_t begin, uint32_t end, void *p) {
 		const auto &c = *static_cast<const SkinVertPackCtx *>(p);
 		for (uint32_t i = begin; i < end; ++i) {
@@ -278,37 +274,8 @@ const CachedSkinnedGeometry *PedSkinBatcher::GetOrExtract(mc::gfx::ProxyD3D11Dev
 			v.base.uv0[0]   = c.uv0 ? c.uv0[i].u : 0.0f;
 			v.base.uv0[1]   = c.uv0 ? c.uv0[i].v : 0.0f;
 
-			float w[4] = { c.bWts[i * 4 + 0], c.bWts[i * 4 + 1], c.bWts[i * 4 + 2], c.bWts[i * 4 + 3] };
-			const uint32_t rawIdx = c.bIdx[i];
-			uint32_t bi[4] = {
-				(rawIdx >>  0u) & 0xFFu,
-				(rawIdx >>  8u) & 0xFFu,
-				(rawIdx >> 16u) & 0xFFu,
-				(rawIdx >> 24u) & 0xFFu,
-			};
-			if (c.maxW == 1u || (w[0] >= 1.0f && !(w[1] > 0.0f))) {
-				w[0] = 1.0f; w[1] = w[2] = w[3] = 0.0f;
-				bi[1] = bi[2] = bi[3] = 0u;
-			}
-			float sum = 0.0f;
-			for (int k = 0; k < 4; ++k) {
-				if (!(w[k] > 0.0f) || bi[k] >= c.nSkinBones) {
-					w[k]  = 0.0f;
-					bi[k] = 0u;
-				} else {
-					sum += w[k];
-				}
-			}
-			if (sum > 1e-6f) {
-				const float inv = 1.0f / sum;
-				w[0] *= inv; w[1] *= inv; w[2] *= inv; w[3] *= inv;
-			} else {
-				w[0] = 1.0f; w[1] = w[2] = w[3] = 0.0f;
-				bi[0] = (bi[0] < c.nSkinBones) ? bi[0] : 0u;
-				bi[1] = bi[2] = bi[3] = 0u;
-			}
-			v.packedWeights = PackUnorm8x4(w[0], w[1], w[2], w[3]);
-			v.packedBones   = bi[0] | (bi[1] << 8u) | (bi[2] << 16u) | (bi[3] << 24u);
+			PackSkinVertexWeights(&c.bWts[i * 4], c.bIdx[i], c.maxW, c.nSkinBones, c.nUsedBones, c.usedBoneList,
+			                      v.packedWeights, v.packedBones);
 		}
 	}, &vctx);
 
@@ -448,7 +415,7 @@ bool PedSkinBatcher::CaptureSkinnedAtomic(mc::gfx::ProxyD3D11Device9 *dev, rw::R
 
 	auto fnGetLtm = reinterpret_cast<FrameGetLtmFn>(gta::kRwFrameGetLtm);
 	auto *atmFr = static_cast<rw::RwFrame *>(atomic->object.object.parent);
-	const rw::RwMatrix *atmLtm = ((atmFr->object.privateFlags & 0x03u) == 0u) ? &atmFr->ltm : fnGetLtm(atmFr);
+	const rw::RwMatrix *atmLtm = rw::IsFrameLtmClean(atmFr) ? &atmFr->ltm : fnGetLtm(atmFr);
 	if (!atmLtm) {
 		if (trace) ++trace->poseFallback;
 		return false;
@@ -524,6 +491,11 @@ bool PedSkinBatcher::CaptureSkinnedAtomic(mc::gfx::ProxyD3D11Device9 *dev, rw::R
 		reinterpret_cast<void(__cdecl *)()>(gta::kRwD3D9RenderStateFlush)();
 	}
 	const auto &rs = dev->SnapshotRetainedRenderStates();
+	if (!rs.zEnable || rs.stencilEnable || (rs.colorWriteMask & 0xFu) != 0xFu || rs.alphaFuncUnsupported) {
+		if (trace) ++trace->poseFallback;
+		m_snapMats.resize(srcMatOff);
+		return false;
+	}
 	const uint32_t geomFlags = atomic->geometry->flags;
 	const bool modMatCol = (geomFlags & rw::kRpGeomModulateMatCol) != 0;
 	const bool hasPrelit = (geomFlags & rw::kRpGeomPrelit) != 0;
@@ -551,7 +523,7 @@ bool PedSkinBatcher::CaptureSkinnedAtomic(mc::gfx::ProxyD3D11Device9 *dev, rw::R
 		sunRgb[2] = pDir->color.b;
 		if (pDir->object.object.parent) {
 			auto *lFr = static_cast<rw::RwFrame *>(pDir->object.object.parent);
-			const rw::RwMatrix *lLtm = ((lFr->object.privateFlags & 0x03u) == 0u) ? &lFr->ltm : fnGetLtm(lFr);
+			const rw::RwMatrix *lLtm = rw::IsFrameLtmClean(lFr) ? &lFr->ltm : fnGetLtm(lFr);
 			if (lLtm) {
 				sunDir[0] = lLtm->at.x;
 				sunDir[1] = lLtm->at.y;
@@ -572,7 +544,7 @@ bool PedSkinBatcher::CaptureSkinnedAtomic(mc::gfx::ProxyD3D11Device9 *dev, rw::R
 			if (!l || reinterpret_cast<uintptr_t>(l) < 0x10000u || !(l->object.object.flags & rw::kRpLightAtomicsFlag) ||
 			    !l->object.object.parent) continue;
 			auto *fr = static_cast<rw::RwFrame *>(l->object.object.parent);
-			const rw::RwMatrix *lm = ((fr->object.privateFlags & 0x03u) == 0u) ? &fr->ltm : fnGetLtm(fr);
+			const rw::RwMatrix *lm = rw::IsFrameLtmClean(fr) ? &fr->ltm : fnGetLtm(fr);
 			const float w = (std::max)((std::max)(l->color.r, l->color.g), l->color.b);
 			if (!lm || !(w > 0.0f)) continue;
 			sum[0] += w * lm->at.x; sum[1] += w * lm->at.y; sum[2] += w * lm->at.z; wSum += w;
@@ -648,7 +620,7 @@ bool PedSkinBatcher::CaptureSkinnedAtomic(mc::gfx::ProxyD3D11Device9 *dev, rw::R
 		sd.sunDir[1]      = sunDir[1];
 		sd.sunDir[2]      = sunDir[2];
 		const bool isTranslucent = texHasAlpha || VertAlphaBlends(cs.hasVertexAlpha, hasPrelit) || (mCol.a < 255u);
-		const bool rwAlphaTest   = isTranslucent && rs.alphaTest;
+		const bool rwAlphaTest   = isTranslucent && rs.alphaFuncActive;
 		uint32_t flags = 0;
 		if (pTex) flags |= 1u;
 		if (cg->hasNormals && (geomFlags & rw::kRpGeomLight)) flags |= 4u;
@@ -705,9 +677,14 @@ bool PedSkinBatcher::CaptureSkinnedAtomic(mc::gfx::ProxyD3D11Device9 *dev, rw::R
 	if (isLocalPlayer) {
 		const auto *pPlayer = *reinterpret_cast<const uint8_t *const *>(0x00B6F5F0u);
 		const void *clump = pPlayer ? *reinterpret_cast<const void *const *>(pPlayer + 0x18u) : nullptr;
+		bool promoted = false;
 		if (RegisterLocalPedSkeleton(clump, hier, static_cast<const rw::RwFrame *>(atomic->object.object.parent),
-		                             cg->invBind.data(), nBones, localSpace, noMats, curFid))
+		                             cg->invBind.data(), nBones, localSpace, noMats, curFid, &promoted)) {
+			if (promoted) {
+				for (size_t di = 0; di < drawStart; ++di) m_draws[di].flags &= ~0x00100000u;
+			}
 			for (size_t di = drawStart; di < m_draws.size(); ++di) m_draws[di].flags |= 0x00100000u;
+		}
 	}
 	// Deduplicate bone palettes for modular/multi-atomic custom skins (e.g. Amazing RP 7-atomic peds #175):
 	// consecutive atomics of the same clump sharing (hier, boneCount, localSpace, atomicLtm, invBind) reuse

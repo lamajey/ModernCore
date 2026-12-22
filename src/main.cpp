@@ -88,6 +88,7 @@ void PublishSimViewToCamera(const D3DMATRIX &simView, const D3DMATRIX &simProj, 
 				const bool hasExitPed = mc::retained::EvalLocalPedExitBoneDeltas(
 					simPubQpc, exitPedDeltas, mc::retained::kMaxLocalLiveBones, exitPedBoneCnt);
 				mc::retained::HandoffLocalLivePoseOnExit(simPubQpc, g_activeDev->CurrentFrameSeq());
+				mc::retained::HandoffWorldTextExitCarry(g_activeDev, simPubQpc);
 				mc::retained::PedSkinBatcher::Instance().HandoffLocalPedExitCarry(
 					g_activeDev, hasExitPed ? exitPedDeltas : nullptr, exitPedBoneCnt);
 				mc::sim::FinishSubtickExit();
@@ -112,9 +113,14 @@ void PublishSimViewToCamera(const D3DMATRIX &simView, const D3DMATRIX &simProj, 
 		mc::retained::World2DAnchorCollector::Instance().ResetFrame();
 	}
 	loop.InstallSampFpsLimitHook();
+	if (!mc::sim::IsSubtickEngineInstalled() && mc::sim::ShouldInstallSubtickEngine())
+		mc::sim::InstallSubtickEngine();
 	if (g_activeDev) mc::retained::TryActivateWorldTextL5(g_activeDev);
 	mc::sim::TickArizonaSjljFast();
-	if ((frameId & 0x3Fu) == 1u) mc::sim::InstallDsoundAplCache();
+	if ((frameId & 0x3Fu) == 1u) {
+		mc::sim::InstallDsoundAplCache();
+		mc::sim::InstallVirtualProtectRwxCache();
+	}
 	mc::SampTickServerFps(g_activeDev ? g_activeDev->MeasuredRenderFps() : 0.0f);
 	mc::ui::TickOverlayController();
 
@@ -392,6 +398,7 @@ void OnMainDeviceReady(mc::gfx::ProxyD3D11Device9 *dev)
 	mc::sim::InstallBuildingDnVertColOpt(dev->IsRetainedReady(), &mc::retained::IsBuildingDnRetainedActive);
 	mc::sim::InstallModelInfoHashOpt();
 	mc::sim::InstallDsoundAplCache();
+	mc::sim::InstallVirtualProtectRwxCache();
 	mc::sim::InstallVehEnvMapCoeffCache();
 	mc::sim::InstallBeatInfoAndFxOpt();
 	mc::sim::InstallPedNoColLightFix();
@@ -419,9 +426,10 @@ void OnMainDeviceReady(mc::gfx::ProxyD3D11Device9 *dev)
 	} else {
 		dev->SetDecoupledCallbacks(nullptr, &PublishSimViewToCamera, &IsMenuActiveBridge);
 	}
-	// Always install SubtickEngine on 1.0 US so /mc cbug works even with DecoupledTick=0, CameraInterp=0, or SimHz=0.
+	// Defer SubtickEngine's 29 GTA .text hooks until PedTick or Downsample is enabled (#213).
 	mc::sim::InstallWorldPriorityBudget();
-	mc::sim::InstallSubtickEngine();
+	if (mc::sim::ShouldInstallSubtickEngine())
+		mc::sim::InstallSubtickEngine();
 }
 
 } // namespace

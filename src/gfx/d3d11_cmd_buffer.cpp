@@ -595,7 +595,8 @@ ID3D11RasterizerState *D3D11Executor::GetRasterizerState(bool isRhw)
 ID3D11SamplerState *D3D11Executor::GetSamplerState(uint32_t s)
 {
 	const uint32_t anisoCap = m_isVirtualGpu ? 2u : ((m_anisoTier >= 2u) ? 16u : ((m_anisoTier == 1u) ? 4u : 1u));
-	const uint32_t maxAniso = (std::min)(anisoCap, (std::max)(1u, static_cast<uint32_t>(m_smp[s][D3DSAMP_MAXANISOTROPY])));
+	const uint32_t mipMode  = (s == 0u) ? m_mipSmpMode : 0u;
+	const uint32_t maxAniso = mipMode ? anisoCap : (std::min)(anisoCap, (std::max)(1u, static_cast<uint32_t>(m_smp[s][D3DSAMP_MAXANISOTROPY])));
 	float biasF = 0.0f;
 	memcpy(&biasF, &m_smp[s][D3DSAMP_MIPMAPLODBIAS], 4);
 	if (biasF < -8.0f) biasF = -8.0f;
@@ -620,7 +621,8 @@ ID3D11SamplerState *D3D11Executor::GetSamplerState(uint32_t s)
 		(static_cast<uint64_t>(maxAniso & 0x1Fu) << 18) |
 		(static_cast<uint64_t>(maxMip & 0xFu) << 23) |
 		(static_cast<uint64_t>(static_cast<uint32_t>(qBias + 32) & 0x7Fu) << 27) |
-		(static_cast<uint64_t>(bHash) << 34);
+		(static_cast<uint64_t>(bHash) << 34) |
+		(static_cast<uint64_t>(mipMode) << 50);
 
 	if (key == m_lastSmpKey[s] && m_lastSmpObj[s]) return m_lastSmpObj[s];
 	auto it = m_smpCache.find(key);
@@ -630,8 +632,8 @@ ID3D11SamplerState *D3D11Executor::GetSamplerState(uint32_t s)
 	D3D11_SAMPLER_DESC d{};
 	const uint32_t magF = m_smp[s][D3DSAMP_MAGFILTER];
 	const uint32_t minF = m_smp[s][D3DSAMP_MINFILTER];
-	const uint32_t mipF = m_smp[s][D3DSAMP_MIPFILTER];
-	if ((minF == D3DTEXF_ANISOTROPIC || magF == D3DTEXF_ANISOTROPIC) && maxAniso > 1u) {
+	const uint32_t mipF = mipMode ? static_cast<uint32_t>(D3DTEXF_LINEAR) : m_smp[s][D3DSAMP_MIPFILTER];
+	if ((minF == D3DTEXF_ANISOTROPIC || magF == D3DTEXF_ANISOTROPIC || mipMode) && maxAniso > 1u) {
 		d.Filter        = D3D11_FILTER_ANISOTROPIC;
 		d.MaxAnisotropy = maxAniso;
 	} else {
@@ -653,7 +655,7 @@ ID3D11SamplerState *D3D11Executor::GetSamplerState(uint32_t s)
 	d.AddressW       = MapAddr(addrW);
 	d.MipLODBias     = static_cast<float>(qBias) * 0.25f;
 	d.MinLOD         = static_cast<float>(maxMip);
-	d.MaxLOD         = (mipF == D3DTEXF_NONE) ? 0.0f : D3D11_FLOAT32_MAX;
+	d.MaxLOD         = (mipF == D3DTEXF_NONE) ? 0.0f : (mipMode == 2u ? 2.0f : D3D11_FLOAT32_MAX); // deep levels would thin out cutouts
 	d.BorderColor[0] = ((bCol >> 16) & 0xFFu) / 255.0f;
 	d.BorderColor[1] = ((bCol >>  8) & 0xFFu) / 255.0f;
 	d.BorderColor[2] = ((bCol >>  0) & 0xFFu) / 255.0f;
@@ -801,6 +803,10 @@ void D3D11Executor::InvalidateBindCache()
 {
 	m_dirtyFlags      = 0xFFFFFFFFu;
 	m_dirtySmpMask    = kPixelSamplerMask;
+	m_mipOwner        = nullptr;
+	m_mipRev          = 0u;
+	m_mipFlags        = 0u;
+	m_mipSmpMode      = 0u;
 	m_boundFfpVsCbs   = false;
 	m_boundFfpPsCb    = false;
 	m_boundPsIsFfp    = false;
@@ -1084,7 +1090,10 @@ void D3D11Executor::BlitToBackbuffer(ID3D11RenderTargetView *dstRtv, UINT dstW, 
 	m_ctx->VSSetShader(m_shaders.vsBlit, nullptr, 0);
 	const bool useGamma = applyGamma && m_shaders.psBlitGamma && m_gammaLutSrv;
 	if (useGamma && IsDebugSessionActive()) DebugSessionRecordBlitGamma();
-	m_ctx->PSSetShader(useGamma ? m_shaders.psBlitGamma : m_shaders.psBlit, nullptr, 0);
+	ID3D11PixelShader *presentPs = useGamma
+		? m_shaders.psBlitGamma
+		: (m_shaders.psBlitOpaque ? m_shaders.psBlitOpaque : m_shaders.psBlit);
+	m_ctx->PSSetShader(presentPs, nullptr, 0);
 	ID3D11ShaderResourceView *srvs[2] = { srcSrv, m_gammaLutSrv };
 	ID3D11SamplerState *smps[2] = { (pointSample && m_blitPointSmp) ? m_blitPointSmp : m_blitSmp, m_blitSmp };
 	m_ctx->PSSetShaderResources(0, useGamma ? 2u : 1u, srvs);

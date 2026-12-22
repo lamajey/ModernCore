@@ -23,9 +23,48 @@ struct alignas(16) WorldTextCb {
 	float viewProj[16];
 	float viewport[2];
 	float invViewport[2];
-	float motionParams[4]; // x = subTickBackAlpha
+	float motionParams[4];    // x=subTickBackAlpha, y=hasVehLive, z=hasPedLive
+	float vehPivot[4];
+	float vehDeltaPos[4];
+	float vehDeltaQuat[4];
+	float pedBoneDeltas[4][4];
 };
+static_assert(sizeof(WorldTextCb) == 208u, "WorldTextCb size mismatch");
 static_assert((sizeof(WorldTextCb) % 16u) == 0u, "WorldTextCb must be 16-byte multiple");
+
+void FillWorldTextCb(WorldTextCb &cb, const D3DMATRIX &view, const D3DMATRIX &proj,
+                     uint32_t vpW, uint32_t vpH, float subTickBackAlpha,
+                     const WorldTextLiveMotion *live)
+{
+	cb = {};
+	const float *am = &view._11;
+	const float *bm = &proj._11;
+	for (int r = 0; r < 4; ++r) {
+		for (int c = 0; c < 4; ++c) {
+			cb.viewProj[r * 4 + c] = am[r * 4 + 0] * bm[0 * 4 + c] + am[r * 4 + 1] * bm[1 * 4 + c] +
+			                         am[r * 4 + 2] * bm[2 * 4 + c] + am[r * 4 + 3] * bm[3 * 4 + c];
+		}
+	}
+	cb.viewport[0]     = static_cast<float>(vpW);
+	cb.viewport[1]     = static_cast<float>(vpH);
+	cb.invViewport[0]  = 1.0f / static_cast<float>(vpW);
+	cb.invViewport[1]  = 1.0f / static_cast<float>(vpH);
+	cb.motionParams[0] = subTickBackAlpha;
+	cb.vehDeltaQuat[3] = 1.0f;
+	if (live) {
+		if (live->hasVeh) {
+			cb.motionParams[1] = 1.0f;
+			memcpy(cb.vehPivot,     live->vehPivot,     12u);
+			memcpy(cb.vehDeltaPos,  live->vehDeltaPos,  12u);
+			memcpy(cb.vehDeltaQuat, live->vehDeltaQuat, 16u);
+		}
+		if (live->hasPed) {
+			cb.motionParams[2] = 1.0f;
+			for (uint32_t i = 0; i < 4u; ++i)
+				memcpy(cb.pedBoneDeltas[i], live->pedBoneDeltas[i], 12u);
+		}
+	}
+}
 
 #if !defined(MC_HAS_PRECOMPILED_SHADERS)
 static const char kWorldTextShaderSrc[] = R"(
@@ -34,6 +73,10 @@ cbuffer WorldTextCb : register(b0) {
 	float2 g_viewport;
 	float2 g_invViewport;
 	float4 g_motionParams;
+	float4 g_vehPivot;
+	float4 g_vehDeltaPos;
+	float4 g_vehDeltaQuat;
+	float4 g_pedBoneDeltas[4];
 };
 
 struct GlyphInst {
@@ -42,7 +85,7 @@ struct GlyphInst {
 	float2 pxOffset;
 	float2 pxSize;
 	float4 uvRect;
-	float  shadowAmt;
+	uint   flags;
 	float3 negDeltaPos;
 };
 
@@ -57,10 +100,23 @@ struct VsOut {
 	float  shadowAmt : TEXCOORD1;
 };
 
+float3 WtQuatRot(float4 q, float3 v) {
+	float3 t = 2.0f * cross(q.xyz, v);
+	return v + q.w * t + cross(q.xyz, t);
+}
+
 VsOut WtVSMain(uint vid : SV_VertexID, uint instIdx : TEXCOORD0) {
 	VsOut o;
 	GlyphInst inst = g_insts[instIdx];
-	float3 wp = inst.worldPos + inst.negDeltaPos * g_motionParams.x;
+	float3 wp;
+	if ((inst.flags & 2u) != 0u && g_motionParams.y > 0.5f) {
+		wp = g_vehPivot.xyz + WtQuatRot(g_vehDeltaQuat, inst.worldPos - g_vehPivot.xyz) + g_vehDeltaPos.xyz;
+	} else if ((inst.flags & 4u) != 0u && g_motionParams.z > 0.5f) {
+		uint slot = (inst.flags >> 8u) & 3u;
+		wp = inst.worldPos + g_pedBoneDeltas[slot].xyz;
+	} else {
+		wp = inst.worldPos + inst.negDeltaPos * g_motionParams.x;
+	}
 	float4 clip = mul(float4(wp, 1.0f), g_viewProj);
 	if (clip.w <= 0.05f || clip.z < 0.0f || clip.z > clip.w) {
 		o.pos = float4(2.0f, 2.0f, 2.0f, 1.0f);
@@ -91,7 +147,7 @@ VsOut WtVSMain(uint vid : SV_VertexID, uint instIdx : TEXCOORD0) {
 		float((inst.colorRgba >> 16) & 255u) / 255.0f,
 		float((inst.colorRgba >> 24) & 255u) / 255.0f
 	);
-	o.shadowAmt = inst.shadowAmt;
+	o.shadowAmt = ((inst.flags & 1u) != 0u) ? 1.0f : 0.0f;
 	return o;
 }
 
@@ -112,20 +168,6 @@ float4 WtPSMain(VsOut i) : SV_TARGET {
 #else
 static const char kWorldTextShaderSrc[] = "";
 #endif
-
-void MulMat4(const D3DMATRIX &a, const D3DMATRIX &b, float out[16])
-{
-	const float *am = &a._11;
-	const float *bm = &b._11;
-	for (int r = 0; r < 4; ++r) {
-		for (int c = 0; c < 4; ++c) {
-			out[r * 4 + c] = am[r * 4 + 0] * bm[0 * 4 + c] +
-			                 am[r * 4 + 1] * bm[1 * 4 + c] +
-			                 am[r * 4 + 2] * bm[2 * 4 + c] +
-			                 am[r * 4 + 3] * bm[3 * 4 + c];
-		}
-	}
-}
 
 uint32_t ArgbToRgba(uint32_t d3dCol)
 {
@@ -622,8 +664,33 @@ void WorldTextGpuRenderer::UploadAtlas(ID3D11DeviceContext *ctx)
 	m_dirtyY1    = 0u;
 }
 
+uint8_t WorldTextGpuRenderer::AllocPedBoneSlot(uint8_t boneIdx)
+{
+	for (uint32_t i = 0u; i < m_pedBoneSlotCount; ++i)
+		if (m_pedBoneSlots[i] == boneIdx) return static_cast<uint8_t>(i);
+	if (m_pedBoneSlotCount < 4u) {
+		const uint32_t s = m_pedBoneSlotCount++;
+		m_pedBoneSlots[s] = boneIdx;
+		return static_cast<uint8_t>(s);
+	}
+	return 0u;
+}
+
+uint32_t WorldTextGpuRenderer::PedBoneSlots(uint8_t outBones[4]) const
+{
+	if (outBones) memcpy(outBones, m_pedBoneSlots, 4u);
+	return m_pedBoneSlotCount;
+}
+
 void WorldTextGpuRenderer::AppendAnchorInstances(const WorldTextAnchor &a, const char *text)
 {
+	uint32_t motionFlags = 0u;
+	if ((a.flags & kWorldTextFlagLocalVeh) != 0u) {
+		motionFlags |= 2u;
+	} else if ((a.flags & kWorldTextFlagLocalPed) != 0u) {
+		const uint32_t slot = AllocPedBoneSlot(a.liveBoneIdx);
+		motionFlags |= 4u | (slot << 8u);
+	}
 	if ((a.flags & kWorldTextFlagHealthBar) != 0u) {
 		if (!IsValidHealthBarValue(a.health)) return;
 		const float hp = (a.health > 100.0f) ? 100.0f : a.health;
@@ -640,7 +707,7 @@ void WorldTextGpuRenderer::AppendAnchorInstances(const WorldTextAnchor &a, const
 				inst.pxSize[0]      = w;                inst.pxSize[1]      = h;
 				inst.uvRect[0]      = kWhiteUv;         inst.uvRect[1]      = kWhiteUv;
 				inst.uvRect[2]      = kWhiteUv;         inst.uvRect[3]      = kWhiteUv;
-				inst.shadowAmt      = 0.0f;
+				inst.flags          = motionFlags;
 				inst.negDeltaPos[0] = a.negDeltaPos[0]; inst.negDeltaPos[1] = a.negDeltaPos[1]; inst.negDeltaPos[2] = a.negDeltaPos[2];
 				m_insts.push_back(inst);
 			};
@@ -671,7 +738,7 @@ void WorldTextGpuRenderer::AppendAnchorInstances(const WorldTextAnchor &a, const
 	const uint32_t baseRgba  = ArgbToRgba(a.color);
 	const uint32_t alphaByte = (baseRgba >> 24) & 0xFFu;
 	uint32_t curRgba = baseRgba;
-	const float shadowAmt = (a.flags & kWorldTextFlagShadow) ? 1.0f : 0.0f;
+	const uint32_t glyphFlags = motionFlags | ((a.flags & kWorldTextFlagShadow) ? 1u : 0u);
 	const float totalH = static_cast<float>(numLines) * m_lineHeight;
 	// samp.dll CPlayerTags::DrawHealthBar draws the HP bar at screenY + 18..24 px from the shared
 	// (pos.z + 0.20 + dist * 0.0475) anchor. Align nametag bottom cleanly 3 px above screenY + 18 px
@@ -718,7 +785,7 @@ void WorldTextGpuRenderer::AppendAnchorInstances(const WorldTextAnchor &a, const
 				inst.uvRect[1]      = g.v0;
 				inst.uvRect[2]      = g.u1;
 				inst.uvRect[3]      = g.v1;
-				inst.shadowAmt      = shadowAmt;
+				inst.flags          = glyphFlags;
 				inst.negDeltaPos[0] = a.negDeltaPos[0]; inst.negDeltaPos[1] = a.negDeltaPos[1]; inst.negDeltaPos[2] = a.negDeltaPos[2];
 				m_insts.push_back(inst);
 			}
@@ -730,16 +797,12 @@ void WorldTextGpuRenderer::AppendAnchorInstances(const WorldTextAnchor &a, const
 
 void WorldTextGpuRenderer::UpdateReplayClCb(ID3D11DeviceContext *immCtx, const D3DMATRIX &view,
                                             const D3DMATRIX &proj, uint32_t vpW, uint32_t vpH,
-                                            float subTickBackAlpha, uint32_t *outMaps)
+                                            float subTickBackAlpha, uint32_t *outMaps,
+                                            const WorldTextLiveMotion *liveMotion)
 {
 	if (!immCtx || !m_cb || vpW == 0u || vpH == 0u) return;
 	WorldTextCb cb{};
-	MulMat4(view, proj, cb.viewProj);
-	cb.viewport[0]     = static_cast<float>(vpW);
-	cb.viewport[1]     = static_cast<float>(vpH);
-	cb.invViewport[0]  = 1.0f / static_cast<float>(vpW);
-	cb.invViewport[1]  = 1.0f / static_cast<float>(vpH);
-	cb.motionParams[0] = subTickBackAlpha;
+	FillWorldTextCb(cb, view, proj, vpW, vpH, subTickBackAlpha, liveMotion);
 	D3D11_MAPPED_SUBRESOURCE mr{};
 	if (SUCCEEDED(immCtx->Map(m_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mr))) {
 		if (mr.pData) memcpy(mr.pData, &cb, sizeof(cb));
@@ -753,7 +816,8 @@ void WorldTextGpuRenderer::Draw(ID3D11DeviceContext *ctx, const D3DMATRIX &view,
                                 const WorldTextAnchor *anchors, uint32_t anchorCount,
                                 float subTickBackAlpha,
                                 uint64_t frameSeq, bool recordingCl,
-	                            bool *outClUsed, bool *outClAbort, const char *labelText)
+	                            bool *outClUsed, bool *outClAbort, const char *labelText,
+	                            const WorldTextLiveMotion *liveMotion)
 {
 	if (!ctx || !anchors || anchorCount == 0u || vpW == 0u || vpH == 0u) return;
 
@@ -810,6 +874,7 @@ void WorldTextGpuRenderer::Draw(ID3D11DeviceContext *ctx, const D3DMATRIX &view,
 				m_cachedVpH        = vpH;
 				m_cachedInstCount  = 0u;
 				m_cachedBatchCount = 0u;
+				m_pedBoneSlotCount = 0u;
 			}
 			const uint32_t startInst = static_cast<uint32_t>(m_insts.size());
 			uint32_t lastFittingInst = startInst;
@@ -871,12 +936,7 @@ void WorldTextGpuRenderer::Draw(ID3D11DeviceContext *ctx, const D3DMATRIX &view,
 		}
 
 		WorldTextCb cb{};
-		MulMat4(view, proj, cb.viewProj);
-		cb.viewport[0]     = static_cast<float>(vpW);
-		cb.viewport[1]     = static_cast<float>(vpH);
-		cb.invViewport[0]  = 1.0f / static_cast<float>(vpW);
-		cb.invViewport[1]  = 1.0f / static_cast<float>(vpH);
-		cb.motionParams[0] = subTickBackAlpha;
+		FillWorldTextCb(cb, view, proj, vpW, vpH, subTickBackAlpha, liveMotion);
 		D3D11_MAPPED_SUBRESOURCE mr{};
 		if (SUCCEEDED(ctx->Map(m_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mr))) {
 			const bool ok = (mr.pData != nullptr);

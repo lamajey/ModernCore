@@ -323,6 +323,8 @@ void RetainedGpuRenderer::NoteHiZCullMapFailure()
 	m_cullPending   = false;
 	m_cullGroups[0] = m_cullGroups[1] = 0u;
 	m_cullSubmitted = 0u;
+	m_hiZProbePending = false;
+	if (m_hiZSkipRem < 180u) m_hiZSkipRem = 180u;
 	if (!m_cullParkLogged) {
 		m_cullParkLogged = true;
 		LogInfo("HiZ: cull stats readback never completed, dropping the snapshot and continuing");
@@ -376,21 +378,28 @@ void RetainedGpuRenderer::PollHiZCullStats()
 
 bool RetainedGpuRenderer::ShouldRunTwoPhaseHiZ(uint32_t drawCount, bool &inOutSnapNow)
 {
-	if (m_isLowEndIgpu || drawCount < 96u) return false;
+	if (!m_windowFocused || m_isLowEndIgpu || drawCount < 96u) return false;
+	// Latch skip decisions per Sim frame so multiple opaque batches in one frame cannot
+	// double-decrement m_hiZSkipRem or let a large Batch #2 override Batch #1's skip (#160).
+	if (m_hiZFrameCounter != 0u && m_hiZSkipLatchedFrame == m_hiZFrameCounter) return false;
 	if (m_hiZSkipRem > 0u) {
-		if (drawCount > m_hiZLastProbeDr + (m_hiZLastProbeDr / 2u) + 64u) {
+		if (m_hiZLastProbeDr > 0u && drawCount > m_hiZLastProbeDr + (m_hiZLastProbeDr / 2u) + 64u) {
 			m_hiZSkipRem = 0u;
 			m_hiZProbePending = true;
 		} else {
 			if (--m_hiZSkipRem == 0u) m_hiZProbePending = true;
+			m_hiZSkipLatchedFrame = m_hiZFrameCounter;
 			return false;
 		}
 	}
+	const float minPayoffPct   = m_rtIsMsaa ? 25.0f : 15.0f;
+	const float smallPayoffPct = m_rtIsMsaa ? 35.0f : 25.0f;
 	if (!m_hiZProbePending && m_hiZCullSamples > 0u &&
-	    (m_hiZCullEmaPct < 15.0f || (m_hiZCullEmaPct < 25.0f && drawCount < 220u))) {
+	    (m_hiZCullEmaPct < minPayoffPct || (m_hiZCullEmaPct < smallPayoffPct && drawCount < 220u))) {
 		if (m_cullPending && m_cullUsedSbStats && m_cullGroups[1] > 0u) return false;
-		m_hiZSkipRem     = 60u;
-		m_hiZLastProbeDr = drawCount;
+		m_hiZSkipRem = m_rtIsMsaa ? 180u : 60u;
+		if (drawCount > m_hiZLastProbeDr) m_hiZLastProbeDr = drawCount;
+		m_hiZSkipLatchedFrame = m_hiZFrameCounter;
 		return false;
 	}
 	if (m_hiZProbePending) {

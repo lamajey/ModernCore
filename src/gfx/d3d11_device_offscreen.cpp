@@ -195,7 +195,8 @@ bool ProxyD3D11Device9::TryReadbackFromOffscreenIso(D11Surface9 *surf, uint32_t 
 		m_offscreenCmd, m_mainColor ? m_mainColor->Rtv() : nullptr,
 		[](void *u, ID3D11Device *dev, ID3D11DeviceContext *dctx) {
 			auto *c = static_cast<OffRbCtx *>(u);
-			c->ok = c->pres->ExecuteReadbackNow(dev, dctx, c->tex, c->subres, c->w, c->h, c->dst, c->dstPitch, c->times);
+			const bool allowInterleave = (static_cast<uint64_t>(c->w) * static_cast<uint64_t>(c->h)) > 262144ull;
+			c->ok = c->pres->ExecuteReadbackNow(dev, dctx, c->tex, c->subres, c->w, c->h, c->dst, c->dstPitch, c->times, allowInterleave);
 		}, &rctx);
 	m_offscreenCmd.Reset(0x80000000u | (++m_offscreenSeq));
 	m_offscreenDirty = false;
@@ -248,7 +249,9 @@ void ProxyD3D11Device9::PlaceUserWindow()
 
 	const UINT clientW = (m_userWinW >= 320u) ? m_userWinW : (std::max)(640u, m_pp.BackBufferWidth);
 	const UINT clientH = (m_userWinH >= 240u) ? m_userWinH : (std::max)(480u, m_pp.BackBufferHeight);
-	if (m_userWindowPlaced && !collapsed && (GetWindowLongA(m_hwnd, GWL_STYLE) & WS_THICKFRAME) == 0 &&
+	WINDOWINFO wiCur{}; wiCur.cbSize = sizeof(wiCur);
+	const bool hasWiCur = (GetWindowInfo(m_hwnd, &wiCur) != FALSE);
+	if (m_userWindowPlaced && !collapsed && hasWiCur && (wiCur.dwStyle & WS_THICKFRAME) == 0u &&
 	    curW == clientW && curH == clientH) {
 		return; // Already placed cleanly; keep the user's dragged position.
 	}
@@ -257,7 +260,7 @@ void ProxyD3D11Device9::PlaceUserWindow()
 	if (!GetMonitorInfoA(MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST), &mi))
 		return;
 	LONG style         = static_cast<LONG>(WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE | WS_CLIPSIBLINGS);
-	const LONG exStyle = (GetWindowLongA(m_hwnd, GWL_EXSTYLE) & ~(WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) | WS_EX_APPWINDOW;
+	const LONG exStyle = (static_cast<LONG>(hasWiCur ? wiCur.dwExStyle : 0u) & ~(WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) | WS_EX_APPWINDOW;
 	RECT wr{ 0, 0, static_cast<LONG>(clientW), static_cast<LONG>(clientH) };
 	AdjustWindowRectEx(&wr, static_cast<DWORD>(style), FALSE, static_cast<DWORD>(exStyle));
 	int ww = wr.right - wr.left;
@@ -380,8 +383,10 @@ void ProxyD3D11Device9::ApplyWindowModeForPP(const D3DPRESENT_PARAMETERS &pp)
 		}
 	}
 
-	LONG style   = GetWindowLongA(m_hwnd, GWL_STYLE);
-	LONG exStyle = GetWindowLongA(m_hwnd, GWL_EXSTYLE);
+	WINDOWINFO wiMode{}; wiMode.cbSize = sizeof(wiMode);
+	const bool hasWiMode = (GetWindowInfo(m_hwnd, &wiMode) != FALSE);
+	LONG style   = static_cast<LONG>(hasWiMode ? wiMode.dwStyle : 0u);
+	LONG exStyle = static_cast<LONG>(hasWiMode ? wiMode.dwExStyle : 0u);
 	if (borderless) {
 		style &= ~(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_SYSMENU);
 		style |= WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE;
@@ -585,42 +590,18 @@ bool ProxyD3D11Device9::ReadbackBufferToCpu(ID3D11Buffer *buf, uint32_t size, co
 		DebugSessionRecordReadback(kind == ReadbackKind::Vertex ? "VertexBuffer" : "IndexBuffer", size, 1, 0, 0);
 	const bool timed = isSim && QueryPerformanceCounter(&start);
 	struct BufRbCtx {
-		ID3D11Buffer *src;
-		uint32_t      size;
-		uint8_t      *dst;
-		bool          ok;
-		ReadbackTimes *times;
-	} rctx{ buf, size, outCpu.data(), false, timed ? &times : nullptr };
+		D3D11Presenter *pres;
+		ID3D11Buffer   *src;
+		uint32_t        size;
+		uint8_t        *dst;
+		bool            ok;
+		ReadbackTimes  *times;
+	} rctx{ &m_presenter, buf, size, outCpu.data(), false, timed ? &times : nullptr };
 
 	auto doCopy = [](void *u, ID3D11Device *dev, ID3D11DeviceContext *dctx) {
 		auto *c = static_cast<BufRbCtx *>(u);
-		if (!dev || !dctx || !c->src || !c->dst || c->size == 0u) return;
-		D3D11_BUFFER_DESC srcDesc{};
-		c->src->GetDesc(&srcDesc);
-		const uint32_t copyBytes = (std::min)(c->size, srcDesc.ByteWidth);
-		if (copyBytes == 0u) return;
-		// Match srcDesc.ByteWidth (16-byte rounded) and copy explicit [0..copyBytes) via CopySubresourceRegion:
-		// D3D11 CopyResource silently NO-OPs when staging ByteWidth != src ByteWidth, returning VRAM garbage!
-		D3D11_BUFFER_DESC bd{};
-		bd.ByteWidth      = (copyBytes + 15u) & ~15u;
-		bd.Usage          = D3D11_USAGE_STAGING;
-		bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-		ID3D11Buffer *stg = nullptr;
-		if (FAILED(dev->CreateBuffer(&bd, nullptr, &stg)) || !stg) return;
-		D3D11_BOX srcBox{ 0u, 0u, 0u, copyBytes, 1u, 1u };
-		LARGE_INTEGER t{};
-		if (c->times && QueryPerformanceCounter(&t)) c->times->beforeCopy = t.QuadPart;
-		dctx->CopySubresourceRegion(stg, 0u, 0u, 0u, 0u, c->src, 0u, &srcBox);
-		D3D11_MAPPED_SUBRESOURCE ms{};
-		if (c->times && QueryPerformanceCounter(&t)) c->times->mapBegin = t.QuadPart;
-		const HRESULT mapped = dctx->Map(stg, 0, D3D11_MAP_READ, 0, &ms);
-		if (c->times && QueryPerformanceCounter(&t)) c->times->mapEnd = t.QuadPart;
-		if (SUCCEEDED(mapped) && ms.pData) {
-			memcpy(c->dst, ms.pData, copyBytes);
-			dctx->Unmap(stg, 0);
-			c->ok = true;
-		}
-		stg->Release();
+		if (!c || !c->pres) return;
+		c->ok = c->pres->ExecuteBufReadbackNow(dev, dctx, c->src, c->size, c->dst, c->times);
 	};
 
 	const uint64_t curFrame = m_frameId.load(std::memory_order_relaxed);

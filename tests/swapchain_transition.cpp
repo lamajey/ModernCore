@@ -242,6 +242,26 @@ int main()
 	check(S_OK, DXGI_ERROR_INVALID_CALL, 1, false, true);
 	check(S_OK, DXGI_ERROR_DEVICE_REMOVED, 1, false, true);
 	check(S_OK, DXGI_ERROR_DEVICE_RESET, 1, false, true);
+	// All 4 DXGI device-loss HRESULTs must be classified as DeviceLost on FseEntryResult & IsSwapChainDeviceLoss.
+	for (HRESULT lossHr : { DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+	                        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DRIVER_INTERNAL_ERROR }) {
+		if (!mc::gfx::IsSwapChainDeviceLoss(lossHr)) {
+			fprintf(stderr, "[FAIL] IsSwapChainDeviceLoss missed 0x%08lX\n", lossHr);
+			++failures;
+		}
+		TestSwapChain sc1{ lossHr, S_OK };
+		const auto r1 = mc::gfx::EnterExclusive(sc1, nullptr, 3, 1920, 1080, 0);
+		if (!r1.DeviceLost() || r1.LossHr() != lossHr || sc1.resizes != 0) {
+			fprintf(stderr, "[FAIL] EnterExclusive mode loss 0x%08lX\n", lossHr);
+			++failures;
+		}
+		TestSwapChain sc2{ S_OK, lossHr };
+		const auto r2 = mc::gfx::EnterExclusive(sc2, nullptr, 3, 1920, 1080, 0);
+		if (!r2.DeviceLost() || r2.LossHr() != lossHr || sc2.resizes != 1) {
+			fprintf(stderr, "[FAIL] EnterExclusive resize loss 0x%08lX\n", lossHr);
+			++failures;
+		}
+	}
 	auto resetCase = [&](unsigned frame, bool display, bool fse, bool exclusive, bool windowChange,
 	                     bool newMode, UINT width, UINT height, unsigned expected) {
 		TestSwapChain sc{ S_OK, S_OK };

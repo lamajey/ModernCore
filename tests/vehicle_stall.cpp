@@ -427,6 +427,41 @@ bool CheckCpuBoundPedLatchNoFlap()
 	return !stillOn;
 }
 
+// 100 Hz world that takes workUs(i) per frame, measured over 500 ms windows like DecoupledLoop does.
+template <typename WorkUs>
+bool PedTickEngages(int64_t untilUs, WorkUs workUs)
+{
+	mc::sim::CpuBoundPedLatch latch{};
+	int64_t t = 0, window = 0, work = 4000;
+	int ticks = 0;
+	float hz = 100.0f;
+	for (int i = 0; t < untilUs; ++i) {
+		if (latch.Update(t, 1000000LL, work, 100u, 100u, hz, false)) return true;
+		work = workUs(i);
+		t += (std::max)(work, int64_t{ 10000 });
+		++ticks;
+		if (t - window >= 500000) {
+			hz = static_cast<float>(ticks * 1.0e6 / static_cast<double>(t - window));
+			ticks = 0;
+			window = t;
+		}
+	}
+	return false;
+}
+
+bool CheckSingleFreezeKeepsPedTickOff()
+{
+	// One freeze (Alt+Enter, a cold shader) is not a slow world, wherever it falls in the window.
+	for (const int64_t freeze : { 100000, 130000, 210000, 600000, 1500000 })
+		for (int at = 100; at < 150; at += 7)
+			if (PedTickEngages(6000000, [&](int i) { return (i == at) ? freeze : int64_t{ 4000 }; })) return false;
+	// Leaving the window mode costs two long frames in a row.
+	if (PedTickEngages(6000000, [](int i) { return int64_t{ i == 120 ? 55000 : i == 121 ? 130000 : 4000 }; })) return false;
+	// A world that stays under 85 Hz still engages, even when slow frames never come three in a row.
+	return PedTickEngages(1500000, [](int i) { return int64_t{ (i & 1) ? 18000 : 8000 }; }) &&
+	       PedTickEngages(200000, [](int) { return int64_t{ 22000 }; });
+}
+
 }
 
 int main()
@@ -462,6 +497,7 @@ int main()
 	errors += !CheckSnapFallbackLocksPedAndVeh(Fixture{});
 	errors += !CheckPedExitBoneDeltaHandoff();
 	errors += !CheckCpuBoundPedLatchNoFlap();
+	errors += !CheckSingleFreezeKeepsPedTickOff();
 	std::printf("vehicle_stall errors=%d\n", errors);
 	return errors != 0;
 }

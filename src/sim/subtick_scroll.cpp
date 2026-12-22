@@ -1,7 +1,9 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "subtick_scroll.h"
 #include "subtick_engine.h"
+#include "subtick_keyboard_defer.h"
 #include "../core/debug_activity.h"
+#include "../core/debug_session.h"
 #include "../core/gta_addrs.h"
 #include "../core/patch.h"
 
@@ -14,8 +16,8 @@ namespace {
 
 constexpr uintptr_t kPad0Addr            = 0x00B73458u;
 constexpr uintptr_t kNewMouseStateAddr   = 0x00B73418u;
-constexpr uintptr_t kOldKeyStateFKeys    = 0x00B72F20u; // CPad::OldKeyState.FKeys[12]
-constexpr uintptr_t kNewKeyStateFKeys    = 0x00B73190u; // CPad::NewKeyState.FKeys[12]
+constexpr uintptr_t kOldKeyStateAddr     = 0x00B72F20u; // CPad::OldKeyState (312 int16_t keys)
+constexpr uintptr_t kNewKeyStateAddr     = 0x00B73190u; // CPad::NewKeyState (312 int16_t keys)
 constexpr uintptr_t kPlayerInFocusAddr   = 0x00B7CD74u;
 constexpr uintptr_t kPlayersArrayPedAddr = 0x00B7CD98u;
 
@@ -27,11 +29,7 @@ bool    g_restoreNewL           = false;
 bool    g_restoreNewR           = false;
 int16_t g_prevNewL              = 0;
 int16_t g_prevNewR              = 0;
-bool    g_deferFKey[12]         = {};
-bool    g_restoreFKey[12]       = {};
-int16_t g_prevNewFKey[12]       = {};
-bool    g_hasDeferFKey          = false;
-bool    g_hasRestoreFKey        = false;
+SubtickKeyboardDeferState g_keyDefer{};
 bool    g_cycleBlockedSubtick   = false;
 int8_t  g_lastObservedSlot      = -1;
 float   g_gpAccumTs             = 0.0f;
@@ -203,12 +201,11 @@ inline int8_t ReadActiveSlot(const uint8_t *ped)
 
 } // namespace
 
-void SubtickScrollReset()
+void SubtickScrollReset(bool keepLatchedKeys)
 {
 	g_deferL = g_deferR = g_deferWheelUp = g_deferWheelDn = false;
-	memset(g_deferFKey, 0, sizeof(g_deferFKey));
-	memset(g_restoreFKey, 0, sizeof(g_restoreFKey));
-	g_hasDeferFKey = g_hasRestoreFKey = false;
+	if (!keepLatchedKeys)
+		g_keyDefer.Reset();
 	g_cycleBlockedSubtick = false;
 }
 
@@ -245,7 +242,7 @@ void SubtickScrollEndSubtick(bool changedDisable)
 
 void SubtickScrollBeforeUpdatePads()
 {
-	if (!g_restoreNewL && !g_restoreNewR && !g_hasRestoreFKey) return;
+	if (!g_restoreNewL && !g_restoreNewR) return;
 	__try {
 		auto *pad0 = reinterpret_cast<uint8_t *>(kPad0Addr);
 		if (g_restoreNewL) {
@@ -256,20 +253,8 @@ void SubtickScrollBeforeUpdatePads()
 			*reinterpret_cast<int16_t *>(pad0 + 0x0Au) = g_prevNewR;
 			g_restoreNewR = false;
 		}
-		if (g_hasRestoreFKey) {
-			auto *newF = reinterpret_cast<int16_t *>(kNewKeyStateFKeys);
-			for (int k = 0; k < 12; ++k) {
-				if (g_restoreFKey[k]) {
-					newF[k] = g_prevNewFKey[k];
-					g_restoreFKey[k] = false;
-				}
-			}
-			g_hasRestoreFKey = false;
-		}
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		g_restoreNewL = g_restoreNewR = false;
-		memset(g_restoreFKey, 0, sizeof(g_restoreFKey));
-		g_hasRestoreFKey = false;
 	}
 }
 
@@ -292,17 +277,15 @@ void SubtickScrollAfterUpdatePads(bool inSimOnlyTick, uint32_t renderSubmitHz)
 		uint8_t &wUp = ms[0x03u];
 		uint8_t &wDn = ms[0x04u];
 
-		auto *newF = reinterpret_cast<int16_t *>(kNewKeyStateFKeys);
-		auto *oldF = reinterpret_cast<int16_t *>(kOldKeyStateFKeys);
+		auto *newKeys = reinterpret_cast<int16_t *>(kNewKeyStateAddr);
+		auto *oldKeys = reinterpret_cast<int16_t *>(kOldKeyStateAddr);
 		if (inSimOnlyTick) {
-			// Latch rising F1-F12 key edges during renderless subticks so CLEO/SAMPFUNCS/MoonLoader hooks
-			// on 0x53E981 never miss function-key presses (#153).
-			for (int k = 0; k < 12; ++k) {
-				if (newF[k] != 0 && oldF[k] == 0) {
-					g_deferFKey[k] = true;
-					g_hasDeferFKey = true;
-				}
-			}
+			// Latch rising edges across the full 312-key CKeyboardState during renderless subticks so
+			// CLEO/SAMPFUNCS/MoonLoader/binder hooks on 0x53E981 never miss F1-F12 or hotkey taps (#153).
+			const bool dbgAct = mc::IsDebugSessionActive();
+			g_keyDefer.LatchSubtickEdges(newKeys, oldKeys, [dbgAct](uint32_t fIdx) {
+				if (dbgAct) mc::DebugSessionRecordInputFKey(fIdx, true);
+			});
 			if (!g_cycleBlockedSubtick || renderSubmitHz < 60u || ctrlDis != 0u) return;
 			const bool trigL  = (nL != 0 && oL == 0);
 			const bool trigR  = (nR != 0 && oR == 0);
@@ -312,27 +295,14 @@ void SubtickScrollAfterUpdatePads(bool inSimOnlyTick, uint32_t renderSubmitHz)
 			if (trigR)  g_deferR       = true;
 			if (trigWU) g_deferWheelUp = true;
 			if (trigWD) g_deferWheelDn = true;
-			if ((trigL || trigR || trigWU || trigWD) && mc::IsDebugSessionActive()) {
+			if ((trigL || trigR || trigWU || trigWD) && dbgAct) {
 				const int8_t slot = ReadActiveSlot(GetLocalPed());
 				mc::DebugSessionRecordWeaponScroll(0u, slot, slot, true, false, trigWU, trigWD, trigL, trigR);
 			}
 			return;
 		}
 
-		if (g_hasDeferFKey) {
-			g_hasDeferFKey = false;
-			for (int k = 0; k < 12; ++k) {
-				if (!g_deferFKey[k]) continue;
-				g_deferFKey[k] = false;
-				if (!(newF[k] != 0 && oldF[k] == 0)) {
-					g_prevNewFKey[k] = newF[k];
-					g_restoreFKey[k] = true;
-					g_hasRestoreFKey = true;
-					newF[k] = 255;
-					oldF[k] = 0;
-				}
-			}
-		}
+		g_keyDefer.InjectOnFullIdle(newKeys, oldKeys);
 
 		if (!g_deferL && !g_deferR && !g_deferWheelUp && !g_deferWheelDn) return;
 		const bool injL  = g_deferL;
@@ -359,7 +329,7 @@ void SubtickScrollAfterUpdatePads(bool inSimOnlyTick, uint32_t renderSubmitHz)
 
 bool SubtickScrollHasPending()
 {
-	return g_deferL || g_deferR || g_deferWheelUp || g_deferWheelDn;
+	return g_deferL || g_deferR || g_deferWheelUp || g_deferWheelDn || g_keyDefer.HasPending();
 }
 
 void SubtickScrollObserveSlot(bool inSimOnlyTick)

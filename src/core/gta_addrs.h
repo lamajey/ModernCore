@@ -54,6 +54,9 @@ constexpr uintptr_t kRefProbePedStrideSub      = 0x00571BE0u; // 81 EB <stride>
 constexpr uintptr_t kRefProbeObjPoolLoad       = 0x00571C51u; // 8B 1D <pool>
 constexpr uintptr_t kRefProbeObjStrideImul     = 0x00571C60u; // 69 FF <stride>
 constexpr uintptr_t kRefProbeObjStrideSub      = 0x00571C6Eu; // 81 EF <stride>
+constexpr uintptr_t kRefProbeVehPoolLoad       = 0x00571C0Eu; // 8B 1D <pool>
+constexpr uintptr_t kRefProbeVehStrideImul     = 0x00571C1Cu; // 69 FF <stride>
+constexpr uintptr_t kRefProbeVehStrideSub      = 0x00571C2Bu; // 81 EF <stride>
 
 // CStreaming::Update calls the incremental loader before checking collision streaming.
 constexpr uintptr_t kRequestModel              = 0x004087E0u;
@@ -88,6 +91,8 @@ constexpr uintptr_t kObjectPoolPtr             = 0x00B7449Cu;
 constexpr uintptr_t kTheCamera                 = 0x00B6F028u;
 constexpr uintptr_t kCamClampRot               = 0x008CCC78u;
 constexpr uintptr_t kCamClampTrans             = 0x008CCC7Cu;
+constexpr uintptr_t kCamTargetSmoothFcompSite  = 0x005273F1u; // fcomp dword ptr [0x00858CC4] (0.2f = 4ms reset threshold)
+constexpr uintptr_t kCamTargetSmoothStockThresh = 0x00858CC4u;
 constexpr uintptr_t kMouseAccelVert            = 0x00B6EC18u;
 constexpr uintptr_t kMouseAccelHorz            = 0x00B6EC1Cu;
 constexpr uintptr_t kMousePointerXInvert       = 0x00BA6744u;
@@ -112,6 +117,7 @@ constexpr uintptr_t kWeaponFireInstantHit      = 0x0073FB10u;
 // World physics & entity priority budget hooks
 constexpr uintptr_t kGameProcessWorldCall      = 0x0053C095u; // E8 -> CWorld::Process
 constexpr uintptr_t kWorldProcessFn            = 0x005684A0u;
+constexpr uintptr_t kWorldProcessControlCall   = 0x0056863Bu; // 8B 06 8B CE FF 50 28 -> entity->ProcessControl() in CWorld::Process Pass 1
 constexpr uintptr_t kAutoSkipPhysicsCall       = 0x006B2108u; // E8 -> CPhysical::SkipPhysics
 constexpr uintptr_t kPhysicalSkipPhysicsFn     = 0x005433B0u;
 constexpr uintptr_t kAutoProcessControlFn      = 0x006B1880u;

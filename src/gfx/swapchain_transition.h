@@ -25,22 +25,24 @@ inline bool NeedsSwapResize(bool force, UINT w, UINT h, UINT swapW, UINT swapH)
 	return force || w != swapW || h != swapH;
 }
 
+inline bool IsSwapChainDeviceLoss(HRESULT hr)
+{
+	return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+	       hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
 struct FseEntryResult {
 	HRESULT mode;
 	HRESULT resize;
 
 	bool Active() const { return mode == S_OK && resize == S_OK; }
+	bool DeviceLost() const { return IsSwapChainDeviceLoss(mode) || IsSwapChainDeviceLoss(resize); }
+	HRESULT LossHr() const { return IsSwapChainDeviceLoss(mode) ? mode : resize; }
 	bool NeedsRecreate() const
 	{
-		return (mode == S_OK && resize != S_OK) ||
-		       mode == DXGI_ERROR_DEVICE_REMOVED || mode == DXGI_ERROR_DEVICE_RESET;
+		return (mode == S_OK && resize != S_OK) || IsSwapChainDeviceLoss(mode);
 	}
 };
-
-inline bool IsSwapChainDeviceLoss(HRESULT hr)
-{
-	return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
-}
 
 inline FseEntryResult EnterExclusive(auto &swapChain, IDXGIOutput *output, UINT count, UINT width, UINT height, UINT flags)
 {

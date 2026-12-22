@@ -68,7 +68,15 @@ int main()
 	auto &reserve = dev->*Reserve::value;
 	bool ok = !MapTextureReserve::Supported(warp, true, true, 8192) &&
 	          !MapTextureReserve::Supported(warp, false, false, 8192) &&
-	          !MapTextureReserve::Supported(warp, true, false, 2048);
+	          !MapTextureReserve::Supported(warp, true, false, 1536) &&
+	          MapTextureReserve::Supported(warp, true, false, 1967);
+	// #173: OBS d3d9_shtex_init calls CreateTexture(..., &nullHandle); non-Ex D3D9 must reject it.
+	{
+		HANDLE nullShared = nullptr;
+		IDirect3DTexture9 *sharedOut = nullptr;
+		ok &= (dev->CreateTexture(64, 64, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &sharedOut, &nullShared) == D3DERR_INVALIDCALL) &&
+		      (sharedOut == nullptr);
+	}
 	if (!reserve.Start(warp)) return 1;
 	ok &= burst(a);
 	reserve.EndFrame(false);

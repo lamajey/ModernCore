@@ -762,7 +762,6 @@ bool InstallIm3DCapture(mc::gfx::ProxyD3D11Device9 *dev)
 		}
 		static constexpr uint8_t kExpBeam[6]    = { 0x81, 0xEC, 0x94, 0x00, 0x00, 0x00 };
 		static constexpr uint8_t kExpReflT[5]   = { 0xF6, 0x44, 0x24, 0x08, 0x01 };
-		static constexpr uint8_t kExpShdVeh[9]  = { 0x83, 0xEC, 0x44, 0x53, 0xE8, 0x07, 0x3C, 0x00, 0x00 };
 		static constexpr uint8_t kExpRndShd[6]  = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8 };
 		okBeam   = PatchTrampoline(gta::kVehDoHeadLightBeam, 6, kExpBeam, reinterpret_cast<void *>(&hkVehDoHeadLightBeam), reinterpret_cast<void **>(&g_origVehHeadBeam));
 		uint8_t curReflS[7]{};
@@ -776,22 +775,32 @@ bool InstallIm3DCapture(mc::gfx::ProxyD3D11Device9 *dev)
 			                          reinterpret_cast<void **>(&g_origVehHeadReflSgl));
 		}
 		okReflT  = PatchTrampoline(gta::kVehDoHeadLightReflTwin, 5, kExpReflT, reinterpret_cast<void *>(&hkVehDoHeadLightReflTwin), reinterpret_cast<void **>(&g_origVehHeadReflTwin));
-		uint8_t curShd[9]{};
-		const bool shdMatch = SafeReadBytes(reinterpret_cast<const void *>(gta::kShadowsStoreForVehicle), curShd, 9) &&
-		                      (curShd[0] == 0xE9u || memcmp(curShd, kExpShdVeh, 5) == 0);
-		if (shdMatch) {
-			okShdVeh = PatchTrampoline(gta::kShadowsStoreForVehicle, 9, (curShd[0] == 0xE9u) ? nullptr : curShd,
-			                           reinterpret_cast<void *>(&hkStoreShadowForVehicle), reinterpret_cast<void **>(&g_origStoreShadowVeh));
-			if (okShdVeh && g_origStoreShadowVeh && curShd[0] != 0xE9u) {
-				auto *tramp = reinterpret_cast<uint8_t *>(g_origStoreShadowVeh);
-				if (memcmp(tramp, curShd, 9) == 0 && tramp[4] == 0xE8u) {
-					int32_t oldRel = 0; memcpy(&oldRel, curShd + 5, 4);
-					const uintptr_t callTarget = (gta::kShadowsStoreForVehicle + 9u) + static_cast<intptr_t>(oldRel);
-					const int32_t newRel = static_cast<int32_t>(callTarget - (reinterpret_cast<uintptr_t>(tramp) + 9u));
-					memcpy(tramp + 5, &newRel, 4); FlushInstructionCache(GetCurrentProcess(), tramp, 16);
-				}
+		// Hook the 5 E8 call sites of CShadows::StoreShadowForVehicle (0x0070BDA0) instead of its 9-byte prologue:
+		// crashes.asi patches 0x0070BDA0 post-spawn (after FindPlayerPed() != 0), which would otherwise clobber an inline hook (#186).
+		static constexpr uintptr_t kStoreShdCallSites[5] = {
+			0x006ABCF5u, // CAutomobile::Render
+			0x006BD667u, // CBike::Render
+			0x006C0B21u, // CBmx::Render
+			0x006C58A0u, // CHeli::Render
+			0x006CA73Au, // CPlane::Render
+		};
+		g_origStoreShadowVeh = reinterpret_cast<StoreShadowVehFn>(gta::kShadowsStoreForVehicle);
+		uint32_t shdSitesOk = 0u;
+		for (uintptr_t site : kStoreShdCallSites) {
+			uint8_t curCall[5]{};
+			if (!SafeReadBytes(reinterpret_cast<const void *>(site), curCall, 5) || curCall[0] != 0xE8u)
+				continue;
+			int32_t rel = 0; memcpy(&rel, curCall + 1, 4);
+			const uintptr_t tgt = static_cast<uintptr_t>(static_cast<intptr_t>(site + 5u) + rel);
+			if (tgt == gta::kShadowsStoreForVehicle) {
+				uint8_t patch[5] = { 0xE8u };
+				const int32_t newRel = static_cast<int32_t>(
+					reinterpret_cast<intptr_t>(&hkStoreShadowForVehicle) - static_cast<intptr_t>(site + 5u));
+				memcpy(patch + 1, &newRel, 4);
+				if (PatchBytes(site, curCall, patch, 5)) ++shdSitesOk;
 			}
 		}
+		okShdVeh = (shdSitesOk > 0u);
 		okRndShd = PatchTrampoline(gta::kShadowsRenderStored, 6, kExpRndShd,
 		                           reinterpret_cast<void *>(&hkRenderStoredShadows),
 		                           reinterpret_cast<void **>(&g_origRenderStoredShd));

@@ -18,6 +18,7 @@
 #include "../core/rw_types.h"
 #include "../core/samp_detect.h"
 #include "../input/camera_1000hz.h"
+#include "../input/cam_target_smooth_patch.h"
 #include "../input/raw_input_thread.h"
 #include "../core/local_live_pose_iface.h"
 
@@ -243,12 +244,12 @@ inline uint8_t *GetLocalPlayerPed()
 void ResetDuckLatch() { g_duckDwellUntilQpc = 0; g_duckPendingDuck = g_duckPendingSprint = g_duckPendingJump = false; }
 void ResetTimerCarry() { g_timerFracMs = g_timerNonClipFracMs = g_timerPauseFracMs = 0.0; g_hasLastPauseMs = false; }
 
-void ResetClocks()
+void ResetClocks(bool keepLatchedKeys = false)
 {
 	g_nextSimQpc = g_nextRenderQpc = g_lastTickQpc = g_emaSubDurQpc = g_lastAudioServiceQpc = 0;
 	g_simTicksSinceRender = 0; g_heavySubProbe = 0u;
 	ResetTimerCarry(); ResetDuckLatch();
-	g_duckCdLastQpc = 0; g_fxAccumDt = 0.0f; g_lastSyncedSnap.valid = false; SubtickScrollReset(); SubtickGpEventReset();
+	g_duckCdLastQpc = 0; g_fxAccumDt = 0.0f; g_lastSyncedSnap.valid = false; SubtickScrollReset(keepLatchedKeys); SubtickGpEventReset();
 }
 
 uintptr_t ReadRel32Target(uintptr_t site, uint8_t expectedOp)
@@ -909,16 +910,7 @@ void SyncRwObjectRootLtm(void *rwObj)
 
 uint8_t *GetLocalOrContactVeh(uint8_t *p)
 {
-	__try {
-		if (!p || reinterpret_cast<uintptr_t>(p) < 0x10000u) return nullptr;
-		if ((*reinterpret_cast<const uint32_t *>(p + 0x46C) & 0x100u) != 0u) {
-			uint8_t *v = *reinterpret_cast<uint8_t **>(p + 0x58C);
-			if (v && reinterpret_cast<uintptr_t>(v) >= 0x10000u) return v;
-		}
-		uint8_t *c = *reinterpret_cast<uint8_t **>(p + 0x584);
-		if (c && reinterpret_cast<uintptr_t>(c) >= 0x10000u && (c[0x36] & 7u) == 2u) return c;
-	} __except (EXCEPTION_EXECUTE_HANDLER) {}
-	return nullptr;
+	return const_cast<uint8_t *>(static_cast<const uint8_t *>(mc::retained::ResolveLocalOrSurfVehicle(p, nullptr)));
 }
 void SyncEntityRootLtm(uint8_t *e, bool dirtyOnly = false)
 {
@@ -1072,7 +1064,7 @@ void __cdecl HookedIdle(void *param)
 
 	const uint32_t simHz = g_cfg.simHz, capFps = GetMaxFps(), pedTickHz = g_cfg.pedTickHz;
 	const int64_t  now0 = QpcNow();
-	const uint32_t effBaseHz = (simHz > 0u) ? simHz : ((capFps > 0u) ? capFps : 100u);
+	const uint32_t effBaseHz = ResolveSubtickBaseHz(simHz, capFps);
 	const bool wantDown = g_cfg.decoupledTick && (param != nullptr) && (simHz > 0u) && (capFps > 0u) && (simHz > capFps);
 	// Cap in-vehicle, vehicle-bed/roof contact & swimming physics subticks to <= 100 Hz: GTA:SA CAutomobile::ProcessSuspension +
 	// CPed::ProcessEntityCollision + FramerateVigilante buzz/stumble above 100 Hz (full PedTick resumes on foot!).
@@ -1082,13 +1074,16 @@ void __cdecl HookedIdle(void *param)
 	const bool streamGrace = CheckTeleportOrAreaStreamGrace(now0);
 	const bool canSubDown  = wantDown && !streamGrace && CanRunSubtickNow(false);
 	const bool canSubPed   = !streamGrace && CanRunSubtickNow(true);
-	if (!canSubPed) g_cpuPedLatch.Reset();
-	const bool cpuBoundPed = canSubPed && g_cpuPedLatch.Update(
+	if (!canSubPed || simHz == 0u) g_cpuPedLatch.Reset();
+	const bool cpuBoundPed = (simHz > 0u) && canSubPed && g_cpuPedLatch.Update(
 		now0, g_qpcFreq, g_lastFullIdleDurQpc, effBaseHz, effPedHz, measHz, WasWorldBudgetClampedRecently());
-	const bool forcedLowTick = (effPedHz > 0u) && (simHz > 0u) && (simHz < effPedHz);
-	const bool worldSlow = forcedLowTick || (effPedHz > effBaseHz) || cpuBoundPed;
-	const bool modeDown    = wantDown && canSubDown;
-	const bool modePedTick = !modeDown && g_cfg.cameraInterp && (param != nullptr) && (effPedHz > 0u) && worldSlow && canSubPed;
+	const SubtickModePlan mode = ResolveSubtickMode({
+		simHz, capFps, effPedHz, g_cfg.decoupledTick, g_cfg.cameraInterp,
+		param != nullptr, canSubDown, canSubPed, cpuBoundPed
+	});
+	const bool forcedLowTick = mode.forcedLowTick;
+	const bool modeDown      = mode.modeDown;
+	const bool modePedTick   = mode.modePedTick;
 	// A 100/100 drive still has a render list and a script drain, even with zero intermediate ticks.
 	const bool batch = vehicle && canSubPed && !modeDown && param && g_cfg.decoupledTick && g_cfg.cameraInterp &&
 	                   VehicleStreamingRate(simHz, effPedHz);
@@ -1096,10 +1091,12 @@ void __cdecl HookedIdle(void *param)
 		const bool wasActive = g_subtickActive.load(std::memory_order_acquire);
 		if (wasActive) g_subtickExiting.store(true, std::memory_order_release);
 		g_subtickDownsample.store(false, std::memory_order_release); g_subtickClampDuck.store(false, std::memory_order_release);
-		g_lastActiveMode = 0; ResetClocks();
+		g_lastActiveMode = 0; ResetClocks(/*keepLatchedKeys=*/wasActive);
 		const int64_t tIdle0 = QpcNow();
 		RunWorldIdle(origIdle, param, batch);
-		g_lastFullIdleDurQpc = QpcNow() - tIdle0;
+		const int64_t rawIdleDur = QpcNow() - tIdle0;
+		const int64_t paceQpc    = DecoupledLoop::Instance().LastPaceSleepQpc();
+		g_lastFullIdleDurQpc = (rawIdleDur > paceQpc) ? (rawIdleDur - paceQpc) : 0LL;
 		SubtickScrollObserveSlot(false);
 		if (g_subtickExiting.exchange(false, std::memory_order_acq_rel) || !wasActive) {
 			g_subtickActive.store(false, std::memory_order_release);
@@ -1107,11 +1104,7 @@ void __cdecl HookedIdle(void *param)
 		}
 		--g_inHookedIdle; return;
 	}
-	const uint32_t activeMode = modeDown ? 1u : 2u, targetSimHz = modeDown ? simHz : effPedHz;
-	const uint32_t pedRenderHz = forcedLowTick
-		? ((capFps > 0u) ? (std::min)(capFps, simHz) : simHz)
-		: ((capFps > 0u) ? (std::min)(capFps, (std::max)(effBaseHz, 60u)) : (std::max)(effBaseHz, 60u));
-	const uint32_t renderSubmitHz = modeDown ? capFps : pedRenderHz;
+	const uint32_t activeMode = mode.activeMode, targetSimHz = mode.targetSimHz, renderSubmitHz = mode.renderSubmitHz;
 	if (activeMode != g_lastActiveMode || targetSimHz != g_lastTargetSimHz.load(std::memory_order_relaxed) || renderSubmitHz != g_lastRenderSubmitHz.load(std::memory_order_relaxed)) {
 		g_lastActiveMode = activeMode;
 		g_lastTargetSimHz.store(targetSimHz, std::memory_order_release);
@@ -1122,7 +1115,7 @@ void __cdecl HookedIdle(void *param)
 	g_subtickExiting.store(false, std::memory_order_release);
 	g_subtickActive.store(true, std::memory_order_release);
 	g_subtickDownsample.store(modeDown, std::memory_order_release);
-	g_subtickClampDuck.store(modeDown || (modePedTick && targetSimHz > 100u), std::memory_order_release);
+	g_subtickClampDuck.store(mode.clampDuck, std::memory_order_release);
 	if (g_gpEventRechainCount < kMaxRechains || !g_eventWarnings.exhausted) {
 		const uintptr_t curGp = ReadRel32Target(kCallGameProcessEvent, 0xE8u);
 		if (curGp && curGp != reinterpret_cast<uintptr_t>(&GuardGameProcessEvent)) {
@@ -1309,6 +1302,7 @@ bool InstallSubtickEngine()
 		}
 	} __except (EXCEPTION_EXECUTE_HANDLER) {}
 	BindVehicleStreamingStep();
+	mc::input::InstallCamTargetSmoothFix();
 	InstallGpEventGuard(); const bool okIdle = InstallIdleHook(); g_installed = okIdle;
 	LogInfo("SubtickEngine: installed (idle=%d guards=%d/%u duck=%d gp=%d hiRes=%d)",
 	        okIdle ? 1 : 0, nGuards, static_cast<unsigned>(sizeof(g_guards) / sizeof(g_guards[0])),
@@ -1318,6 +1312,7 @@ bool InstallSubtickEngine()
 
 void ShutdownSubtickEngine()
 {
+	mc::input::RestoreCamTargetSmoothFix();
 	if (g_streamStep.observe) SetStreamObserver(false);
 	g_streamStep = {};
 	mc::retained::ResetLocalLivePose();
@@ -1326,6 +1321,12 @@ void ShutdownSubtickEngine()
 	if (g_ntTimerBoosted && g_ntSetTimerRes) { ULONG cur = 0; g_ntSetTimerRes(5000, FALSE, &cur); g_ntTimerBoosted = false; }
 	if (g_timerBoosted) { timeEndPeriod(1); g_timerBoosted = false; }
 	g_subtickPaceSleepQpc = 0; g_installed = false;
+}
+bool IsSubtickEngineInstalled() { return g_installed; }
+bool ShouldInstallSubtickEngine()
+{
+	const uint32_t cap = GetMaxFps();
+	return g_cfg.pedTickHz > 0u || (g_cfg.simHz > 0u && cap > 0u && g_cfg.simHz > cap);
 }
 bool IsSubtickEngineActive() { return g_subtickActive.load(std::memory_order_acquire); }
 bool IsSubtickDownsampleActive() { return g_subtickDownsample.load(std::memory_order_acquire); }

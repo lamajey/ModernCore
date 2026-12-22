@@ -15,7 +15,11 @@ struct StallSnapshot {
 
 class HangWatchdogWindow {
 public:
-	uint64_t Observe(uint64_t now, uint64_t beat, bool minimized)
+	static constexpr uint64_t kActiveStallMs = 8000ull;
+	static constexpr uint64_t kBgStallMs     = 20000ull;
+	static constexpr uint64_t kBootStallMs   = 25000ull;
+
+	uint64_t Observe(uint64_t now, uint64_t beat, bool minimized, bool started = true, bool foreground = true)
 	{
 		if (minimized) {
 			m_wasMinimized = true;
@@ -26,8 +30,9 @@ public:
 			m_restoredAt = now;
 			m_wasMinimized = false;
 		}
+		const uint64_t threshold = !started ? kBootStallMs : (!foreground ? kBgStallMs : kActiveStallMs);
 		const uint64_t activeSince = beat > m_restoredAt ? beat : m_restoredAt;
-		if (!beat || beat == m_lastReportedBeat || now <= activeSince || now - activeSince < 8000ull)
+		if (!beat || beat == m_lastReportedBeat || now <= activeSince || now - activeSince < threshold)
 			return 0;
 		m_lastReportedBeat = beat;
 		return now - activeSince;
@@ -44,9 +49,20 @@ public:
 	void Reset()
 	{
 		m_started.store(false, std::memory_order_relaxed);
+		m_simBeatMs.store(0, std::memory_order_release);
 		m_render.store(0, std::memory_order_relaxed);
 		m_attempt.store(0, std::memory_order_relaxed);
 		m_accepted.store(0, std::memory_order_relaxed);
+	}
+
+	void TouchSimBeat(uint64_t nowMs)
+	{
+		m_simBeatMs.store(nowMs, std::memory_order_release);
+	}
+
+	uint64_t SimBeatMs() const
+	{
+		return m_simBeatMs.load(std::memory_order_acquire);
 	}
 
 	void SimBeat()
@@ -87,6 +103,7 @@ private:
 	static constexpr uint64_t kReplay = 1ull << 63u;
 	static constexpr uint32_t kFrameMask = 0x7fffffffu;
 	std::atomic<bool> m_started{false}; // [Atomic: SimThread->Watchdog]
+	std::atomic<uint64_t> m_simBeatMs{0}; // [Atomic: SimThread->Watchdog]
 	std::atomic<uint64_t> m_render{0}; // [Atomic: RenderThread->Watchdog]
 	std::atomic<uint64_t> m_attempt{0}, m_accepted{0}; // [Atomic: RenderThread->Watchdog]
 };

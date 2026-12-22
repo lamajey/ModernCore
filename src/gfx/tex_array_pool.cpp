@@ -101,12 +101,12 @@ bool TexArrayPool::AllocBucket(Bucket &b)
 	uint32_t cap = 16u;
 	if (isBC) {
 		const bool isBc1 = (b.key.fmt == DXGI_FORMAT_BC1_UNORM);
-		if (b.key.w <= 128u && b.key.h <= 128u)      cap = m_compact ? 256u : 512u;
-		else if (b.key.w <= 256u && b.key.h <= 256u) cap = m_compact ? 128u : 256u;
+		if (b.key.w <= 128u && b.key.h <= 128u)      cap = m_compact ? 128u : 512u;
+		else if (b.key.w <= 256u && b.key.h <= 256u) cap = m_compact ? 64u  : 256u;
 		else if (b.key.w <= 512u && b.key.h <= 512u) cap = m_compact ? 32u  : (isBc1 ? 128u : 64u);
 		else                                         cap = (!m_compact && isBc1) ? 32u : 16u;
 	} else {
-		cap = (b.key.w <= 256u && b.key.h <= 256u) ? (m_compact ? 32u : 64u) : 16u;
+		cap = (b.key.w <= 256u && b.key.h <= 256u) ? (m_compact ? 16u : 64u) : 16u;
 	}
 
 	LARGE_INTEGER t0{}, t1{}, fq{};
@@ -207,7 +207,15 @@ bool TexArrayPool::CopyWithGpuMipGen(const Bucket &b, uint16_t slice, ID3D11Text
 	ID3D11ShaderResourceView *srcSrv = nullptr;
 	if (FAILED(m_dev->CreateShaderResourceView(srcTex, &ssd, &srcSrv)) || !srcSrv)
 		return false;
+	RenderMipChain(srcSrv, m_mipRtv, m_mipSrv, b.key.w, b.key.h, [&]() { CopyMipsToSlice(b, slice, m_mipTex); });
+	srcSrv->Release();
+	return true;
+}
 
+template <typename AfterMips>
+void TexArrayPool::RenderMipChain(ID3D11ShaderResourceView *srcSrv, ID3D11RenderTargetView *rtv, ID3D11ShaderResourceView *mipSrv,
+                                  uint32_t w, uint32_t h, AfterMips &&afterMips)
+{
 	// Save & restore immediate-context pipeline state so mid-frame promotion is 100% transparent to D3D11Executor.
 	ID3D11RenderTargetView *svRtv[1] = {}; ID3D11DepthStencilView *svDsv = nullptr;
 	m_ctx->OMGetRenderTargets(1u, svRtv, &svDsv);
@@ -231,8 +239,8 @@ bool TexArrayPool::CopyWithGpuMipGen(const Bucket &b, uint16_t slice, ID3D11Text
 
 	ID3D11ShaderResourceView *nullSrv = nullptr;
 	m_ctx->PSSetShaderResources(0u, 1u, &nullSrv);
-	m_ctx->OMSetRenderTargets(1u, &m_mipRtv, nullptr);
-	D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(b.key.w), static_cast<float>(b.key.h), 0.0f, 1.0f };
+	m_ctx->OMSetRenderTargets(1u, &rtv, nullptr);
+	D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f };
 	m_ctx->RSSetViewports(1u, &vp);
 	m_ctx->IASetInputLayout(nullptr);
 	m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -248,8 +256,8 @@ bool TexArrayPool::CopyWithGpuMipGen(const Bucket &b, uint16_t slice, ID3D11Text
 	m_ctx->PSSetShaderResources(0u, 1u, &nullSrv);
 	ID3D11RenderTargetView *nullRtv = nullptr;
 	m_ctx->OMSetRenderTargets(1u, &nullRtv, nullptr);
-	m_ctx->GenerateMips(m_mipSrv);
-	CopyMipsToSlice(b, slice, m_mipTex);
+	m_ctx->GenerateMips(mipSrv);
+	afterMips();
 
 	m_ctx->OMSetRenderTargets(svRtv[0] ? 1u : 0u, svRtv[0] ? svRtv : nullptr, svDsv);
 	if (svVpCnt > 0u) m_ctx->RSSetViewports(svVpCnt, svVp);
@@ -267,8 +275,23 @@ bool TexArrayPool::CopyWithGpuMipGen(const Bucket &b, uint16_t slice, ID3D11Text
 	if (svSrv) svSrv->Release(); if (svSmp) svSmp->Release();
 	if (svBs) svBs->Release(); if (svDs) svDs->Release();
 	if (svRs) svRs->Release(); if (svIl) svIl->Release();
-	srcSrv->Release();
-	return true;
+}
+
+ID3D11ShaderResourceView *TexArrayPool::BuildMippedCopy(ID3D11ShaderResourceView *srcSrv, uint32_t w, uint32_t h)
+{
+	if (!m_dev || !m_ctx || m_compact || !srcSrv || !m_mipVs || !m_mipPs || !m_mipSmp || !m_mipBs || !m_mipDs || !m_mipRs)
+		return nullptr;
+	const CD3D11_TEXTURE2D_DESC td(DXGI_FORMAT_B8G8R8A8_UNORM, w, h, 1u, 0u, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+	                               D3D11_USAGE_DEFAULT, 0u, 1u, 0u, D3D11_RESOURCE_MISC_GENERATE_MIPS);
+	ID3D11Texture2D *tex = nullptr; ID3D11RenderTargetView *rtv = nullptr; ID3D11ShaderResourceView *srv = nullptr;
+	if (SUCCEEDED(m_dev->CreateTexture2D(&td, nullptr, &tex)) && tex) {
+		const CD3D11_RENDER_TARGET_VIEW_DESC rd(D3D11_RTV_DIMENSION_TEXTURE2D, td.Format, 0u);
+		if (SUCCEEDED(m_dev->CreateRenderTargetView(tex, &rd, &rtv)) && rtv && SUCCEEDED(m_dev->CreateShaderResourceView(tex, nullptr, &srv)) && srv)
+			RenderMipChain(srcSrv, rtv, srv, w, h, []() {});
+	}
+	if (rtv) rtv->Release();
+	if (tex) tex->Release();
+	return srv;
 }
 
 TexArrayPool::EntrySlot *TexArrayPool::FindSlot(uint64_t key)

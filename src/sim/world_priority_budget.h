@@ -17,4 +17,21 @@ void ShutdownWorldPriorityBudget();
 // Returns true if the last CWorld::Process hit the overload budget (signals SubtickEngine to hold 100 Hz floor).
 bool WasWorldBudgetClampedRecently();
 
+// Pure policy helpers (shared with regression tests):
+// During renderless subticks, NEVER skip remote player CPed::ProcessControl() unconditionally — skipping on
+// 90% of ticks at PedTick=1000 runs remote peds at 1/10th speed and causes severe SA-MP desync (#224).
+// Only skip distant (> 25 m) crowd peds when CWorld::Process has actually exceeded its CPU budget (#206).
+constexpr float kSubtickPedKeepDistSq     = 25.0f * 25.0f;
+constexpr float kSubtickEntityKeepDistSq  = 10.0f * 10.0f;
+
+inline bool ShouldSkipRemotePedControlPolicy(bool inSubtick, bool ctrlOverBudget, float distSq)
+{
+	return inSubtick && ctrlOverBudget && (distSq > kSubtickPedKeepDistSq);
+}
+
+inline float SubtickPriority0DistSq(bool isPed)
+{
+	return isPed ? kSubtickPedKeepDistSq : kSubtickEntityKeepDistSq;
+}
+
 } // namespace mc::sim

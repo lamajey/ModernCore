@@ -96,7 +96,7 @@ public:
 	void            Drain();
 	void            DrainStaticUploadsSync();
 	uint32_t        NotifyActivated()   { const uint32_t seq = m_focusState.OnActivateApp(true); m_focusInvalidated.store(true, std::memory_order_release); return seq; }
-	uint32_t        NotifyDeactivated() { const uint32_t seq = m_focusState.OnActivateApp(false); ArmNoTearWindow(); m_focusInvalidated.store(true, std::memory_order_release); m_lastFocused.store(false, std::memory_order_release); m_trimRequested.store(true, std::memory_order_release); if (m_evWake) SetEvent(m_evWake); return seq; }
+	uint32_t        NotifyDeactivated() { const uint32_t seq = m_focusState.OnActivateApp(false); RestoreHwFseGamma(); ArmNoTearWindow(); m_focusInvalidated.store(true, std::memory_order_release); m_lastFocused.store(false, std::memory_order_release); m_trimRequested.store(true, std::memory_order_release); if (m_evWake) SetEvent(m_evWake); return seq; }
 	void            NotifyRestored()    { ArmNoTearWindow(); m_focusInvalidated.store(true, std::memory_order_release); m_vsyncResetReq.store(true, std::memory_order_release); }
 	const WindowFocusState &FocusState() const { return m_focusState; }
 	bool            IsAppActive() const { return m_focusState.IsAppActive(); }
@@ -115,7 +115,11 @@ public:
 	                                                const uint8_t *src, int srcPitch);
 	bool            ExecuteReadbackNow(ID3D11Device *dev, ID3D11DeviceContext *dctx,
 	                                   ID3D11Texture2D *tex, uint32_t subres, uint32_t w, uint32_t h,
-	                                   uint8_t *dst, uint32_t dstPitch, ReadbackTimes *times = nullptr);
+	                                   uint8_t *dst, uint32_t dstPitch, ReadbackTimes *times = nullptr,
+	                                   bool allowInterleave = true);
+	bool            ExecuteBufReadbackNow(ID3D11Device *dev, ID3D11DeviceContext *dctx,
+	                                      ID3D11Buffer *buf, uint32_t size, uint8_t *dst,
+	                                      ReadbackTimes *times = nullptr);
 	bool            CheckHeartbeatStalled() const;
 	void            ExecuteOffscreenCmdSync(FrameCmdBuffer &buf, ID3D11RenderTargetView *mainRtv,
 	                                        SyncTaskFn afterFn = nullptr, void *afterUser = nullptr);
@@ -124,6 +128,8 @@ public:
 	void            SetCursorVisible(bool vis);
 	void            SetGammaRamp(const D3DGAMMARAMP &ramp);
 	bool            IsGammaActive() const { return m_gammaState.IsActive(); }
+	bool            NeedsShaderGamma() const { return m_gammaState.IsActive() && !m_hwFseGammaActive.load(std::memory_order_acquire); }
+	void            RestoreHwFseGamma();
 	void            GetGpuBreakdownMs(float outMs[5]) const { m_exec.GetGpuBreakdownMs(outMs); }
 	void            GetReplayDiagStats(ReplayDiagStats &out);
 	bool            IsVirtualGpu() const { return m_exec.IsVirtualGpu(); }
@@ -161,8 +167,9 @@ private:
 
 	static DWORD WINAPI ThreadEntry(LPVOID param);
 	void ThreadLoop();
+	void OnRenderThreadCrash(DWORD exCode);
 	void RenderHeartbeat();
-	bool CreateSwapChainAndBackbuffer(UINT w, UINT h);
+	bool CreateSwapChainAndBackbuffer(UINT w, UINT h, HRESULT *outHr = nullptr);
 	void ReleaseBackbuffer();
 	void AcquireBackbuffer();
 	bool PauseForMainThreadSwapOp();
@@ -211,7 +218,8 @@ private:
 	bool                    m_hasWaitableLatency  = false;
 	bool                    m_lastPresentDirectBb = false;
 	float                   m_presPaceDelayMs     = 0.0f;
-	ReadbackStaging          m_rbStaging; // [RenderThread]
+	ReadbackStaging          m_rbStaging;    // [RenderThread]
+	BufferReadbackStaging    m_rbBufStaging; // [RenderThread]
 	std::atomic<bool>        m_trimReadback{false}; // [Atomic: SimThread->RenderThread]
 	ID3D11Texture2D        *m_msaaResolveTex      = nullptr;
 	ID3D11ShaderResourceView *m_msaaResolveSrv    = nullptr;
@@ -314,6 +322,12 @@ private:
 	std::atomic<bool>         m_cursorCheckDue{ false };
 
 	SwapchainGammaState       m_gammaState{};
+	SRWLOCK                   m_hwGammaLock      = SRWLOCK_INIT;
+	IDXGIOutput              *m_hwGammaOut       = nullptr;
+	DXGI_GAMMA_CONTROL        m_hwGammaSaved{};
+	bool                      m_hwGammaHasSaved  = false;
+	std::atomic<bool>         m_hwFseGammaActive{ false };
+	void                      SyncHwFseGamma(IDXGIOutput *explicitOut = nullptr);
 	std::atomic<UINT>         m_gameW{ 0u }, m_gameH{ 0u };
 
 	// Decoupled 1000+ Hz RenderThread replay state (owned strictly by [RenderThread])
@@ -359,6 +373,8 @@ private:
 	VsyncLockRecoveryState    m_vsyncRecover{};
 	std::atomic<uint8_t>      m_vsyncRecoverReq{0u};
 	std::atomic<bool>         m_vsyncResetReq{false};
+	std::atomic<bool>         m_paceStateResetReq{false};
+	uint32_t                  m_cefPreemptStreak = 0u;
 	float                     m_localEmaSimLeadMs = 1.0f;
 	uint32_t                  m_emaFlushCounter   = 0;
 	std::atomic<float>        m_measuredRenderFps{0.0f};
@@ -390,7 +406,8 @@ private:
 	uint64_t                  m_rtFsePollMs      = 0ull;
 	HMONITOR                  m_lastFseMonitor   = nullptr;
 	LUID                      m_crossAdapterDispLuid{};
-	bool                      m_crossAdapterDisplay   = false;
+	bool                      m_crossAdapterDisplay       = false;
+	bool                      m_crossAdapterTearingBroken = false;
 	bool                      m_lastFseWantRaw        = false;
 	bool                      m_lastCfgFse            = false;
 	bool                      m_fseCrossAdapterLogged = false;

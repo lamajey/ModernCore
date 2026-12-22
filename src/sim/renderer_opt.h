@@ -39,6 +39,21 @@ inline bool InStreamingView(bool &wideScan, bool &widePhase, Check onScreen)
 	return visible;
 }
 
+// samp.dll hooks CRenderer::AddEntityToRenderList, drops server objects there and pre-renders them itself, but only
+// while they are inside the real frustum. An object kept only by the replay guard then gets no PreRender at all and
+// its 2dfx lights go out. Returns true when the caller has to treat such an object as off-screen, like vanilla does.
+template <typename Add, typename Listed, typename OnScreen>
+inline bool AddOrKeepOffscreen(bool hasPreRenderEffects, Add add, Listed listed, OnScreen onScreen)
+{
+	if (!hasPreRenderEffects) {
+		add();
+		return false;
+	}
+	const auto before = listed();
+	add();
+	return listed() == before && !onScreen();
+}
+
 // Ordinary map requests are consumed on a later streaming tick. A client 038B inside
 // the current draw would drain them synchronously along with its own urgent requests.
 struct SectorHandoff {

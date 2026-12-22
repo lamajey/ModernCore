@@ -433,8 +433,10 @@ void Camera1000Hz::PublishSubtickCamera(int64_t subtickPeriodQpc, bool preRender
 	const float dlz = p.localOff[2]  - prev.localOffCurr[2];
 	const float armSq = p.localOff[0] * p.localOff[0] + p.localOff[1] * p.localOff[1] + p.localOff[2] * p.localOff[2];
 	const float maxTgtD = (std::clamp)(0.25f * realDtMs, 12.0f, 60.0f);
+	// Wide vehicle/aircraft cameras can orbit past 20 m (armSq > 400); cap at 40 m (1600) and always re-anchor
+	// private m_subLast on rej=3/4 so stale m_subLast never permanently wedges at >90% reject rate (#261084).
 	const uint8_t rejCode = ((dpx * dpx + dpy * dpy + dpz * dpz) > maxTgtD * maxTgtD) ? 2u
-		: (((dlx * dlx + dly * dly + dlz * dlz) > 6.25f || armSq > 400.0f) ? 3u
+		: (((dlx * dlx + dly * dly + dlz * dlz) > 6.25f || armSq > 1600.0f) ? 3u
 		: ((fabsf(WrapPiSub(actualDYaw - predDYaw)) > 0.75f || fabsf(actualDPitch - predDPitch) > 0.75f) ? 4u : 0u));
 	if (rejCode != 0u) {
 		if (IsDebugSessionActive()) {
@@ -444,7 +446,7 @@ void Camera1000Hz::PublishSubtickCamera(int64_t subtickPeriodQpc, bool preRender
 			ds.subDx = subDx; ds.subDy = subDy; ds.actYDeg = actualDYaw * kR2D; ds.predYDeg = predDYaw * kR2D;
 			DebugDeepRecordSubtick(ds);
 		}
-		if (rejCode == 2u || ((rejCode == 3u || rejCode == 4u) && armSq <= 400.0f)) {
+		if (rejCode == 2u || rejCode == 3u || rejCode == 4u) {
 			// Re-anchor subtick camera to jumped pose so stale m_subLast never cascades rej=2/3/4 or freezes camera/LocalLivePose.
 			// On rej=3/4 (E/Q look-side, wall clip, fast camera swing), the vehicle/ped target did NOT teleport:
 			// snap angle & orbit arm cleanly while keeping target position C0-continuous.
@@ -462,9 +464,9 @@ void Camera1000Hz::PublishSubtickCamera(int64_t subtickPeriodQpc, bool preRender
 			anc.baseRawX = m_tickBaseRawX; anc.baseRawY = m_tickBaseRawY; anc.mode = p.mode; anc.valid = true; anc.snapped = targetCut;
 			anc.mouseIgnored = m_uiCursorActive.load(std::memory_order_relaxed) || m_padMouseBlocked.load(std::memory_order_relaxed) || mc::IsGtaInputLocked();
 			m_subLast = anc;
-			if (rejCode == 4u) {
-				// Wide angle cut (>43 deg, e.g. Look-Behind / E/Q): update private m_subLast to stop cascade,
-				// but do NOT flip m_subCam onto the old forward-culled frameId; let Present switch atomically.
+			if (rejCode == 3u || rejCode == 4u) {
+				// Wide orbit-arm or angle cut (>2.5m arm / >43 deg yaw, e.g. Look-Behind / E/Q / wall clip):
+				// update private m_subLast to stop cascade, but do NOT flip m_subCam onto the old culled frameId.
 				m_preRenderSubPub = false;
 			} else {
 				m_subCamUsed = true; m_preRenderSubPub = preRender;
@@ -578,7 +580,7 @@ void Camera1000Hz::PublishSubtickCamera(int64_t subtickPeriodQpc, bool preRender
 	next.pitchClampDir  = pitClampDir;
 	next.pivotZ         = p.pivotZ;
 	InterpolateCameraTarget(prev.mode, prev.prevTargetPos, prev.currTargetPos, uPrev, next.prevTargetPos);
-	const float uPrevLoc = (std::clamp)(uPrev, -0.25f, 0.98f);
+	const float uPrevLoc = (std::clamp)(uPrev, 0.0f, 0.98f);
 	for (int i = 0; i < 3; ++i) {
 		next.currTargetPos[i] = p.targetPos[i];
 		next.localOffCurr[i]  = p.localOff[i];
@@ -600,9 +602,10 @@ void Camera1000Hz::PublishSubtickCamera(int64_t subtickPeriodQpc, bool preRender
 	next.liveMouseGainPitch = p.transMouseGainPitch;
 	next.baseRawX      = m_tickBaseRawX;
 	next.baseRawY      = m_tickBaseRawY;
-	next.mode          = p.mode;
-	next.mouseIgnored  = nextIgnored;
-	next.valid         = true;
+	next.mode            = p.mode;
+	next.mouseIgnored    = nextIgnored;
+	next.vehicleAttached = IsVehicleTarget(p.mode) || m_prevSnap.vehicleAttached;
+	next.valid           = true;
 
 	if (m_tickClickValid && !m_tickClickHasFire) {
 		m_tickClickFireYaw = p.yaw;
@@ -614,7 +617,7 @@ void Camera1000Hz::PublishSubtickCamera(int64_t subtickPeriodQpc, bool preRender
 		const int64_t refPer = usePrevSub ? prev.periodQpc  : m_prevSnap.simPeriodQpc;
 		if (refPub > 0 && refPer > 0) {
 			const float uClk = (!usePrevSub && m_prevSnap.snapped) ? 0.0f
-				: (1.0f - MapSmoothAlpha(static_cast<float>(static_cast<double>(m_tickClickQpc - refPub) / static_cast<double>(refPer))));
+				: (std::clamp)(1.0f - MapSmoothAlpha(static_cast<float>(static_cast<double>(m_tickClickQpc - refPub) / static_cast<double>(refPer))), 0.0f, 1.0f);
 			const int32_t cDx = m_tickClickRawX - (usePrevSub ? prev.baseRawX : m_prevSnap.baseRawX);
 			const int32_t cDy = m_tickClickRawY - (usePrevSub ? prev.baseRawY : m_prevSnap.baseRawY);
 			const float cGainY = usePrevSub ? (prev.mouseIgnored ? 0.0f : (prev.fovScale * prev.liveMouseGain))      : (m_prevSnap.fovScale * m_prevSnap.liveMouseGain);
@@ -771,7 +774,8 @@ void Camera1000Hz::FinalizeSubtickHandoff(Snapshot &next, uint64_t frameId, int6
 	// so camera & HandoffLocalLivePoseOnExit travel at the exact same speed across the transition tick.
 	if (subExiting && prevSubPeriod > 0 && prevSubPeriod < usePeriod && !next.snapped)
 		next.simPeriodQpc = prevSubPeriod;
-	const bool keepSubTimeline = !subExiting && (prevSubPeriod > 0 && prevSubPeriod < usePeriod && allow && !next.snapped);
+	const bool keepSubTimeline = !subExiting && allow && !next.snapped &&
+	                             (mc::IsSubtickEngineActiveFlag() || (prevSubPeriod > 0 && prevSubPeriod < usePeriod));
 	m_subLast = SubCamState{};
 	m_subLast.baseFrameId = frameId; m_subLast.publishQpc = originQpc;
 	m_subLast.periodQpc = keepSubTimeline ? prevSubPeriod : usePeriod;
@@ -787,7 +791,7 @@ void Camera1000Hz::FinalizeSubtickHandoff(Snapshot &next, uint64_t frameId, int6
 	m_subLast.prevFovScale = prevSubFov;
 	m_subLast.liveMouseGain = next.liveMouseGain; m_subLast.liveMouseGainPitch = next.liveMouseGainPitch;
 	m_subLast.baseRawX = next.baseRawX; m_subLast.baseRawY = next.baseRawY;
-	m_subLast.mode = next.mode; m_subLast.pitchClampDir = next.pitchClampDir; m_subLast.mouseIgnored = next.mouseIgnored; m_subLast.valid = !subExiting && allow && !next.snapped;
+	m_subLast.mode = next.mode; m_subLast.pitchClampDir = next.pitchClampDir; m_subLast.mouseIgnored = next.mouseIgnored; m_subLast.vehicleAttached = next.vehicleAttached; m_subLast.valid = !subExiting && allow && !next.snapped;
 	m_subSeededFromSim = !keepSubTimeline && m_subLast.valid;
 	if (m_subSeededFromSim) {
 		uint32_t simTimeMs = 0u;

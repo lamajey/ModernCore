@@ -102,15 +102,14 @@ void World2DAnchorCollector::SpatialGrid::Insert2D(uint16_t idx1, float sx, floa
 	gen[b]     = curGen;
 }
 
-void World2DAnchorCollector::SpatialGrid::Insert3D(uint16_t idx1, float wx, float wy, float wz)
+void World2DAnchorCollector::WorldGrid::Insert3D(uint16_t idx1, float wx, float wy, float wz)
 {
 	if (idx1 == 0u || idx1 > mc::gfx::kMaxWorld2DAnchors) return;
 	const uint32_t b = Hash3DCell(static_cast<int>(floorf(wx * 2.0f)),
 	                              static_cast<int>(floorf(wy * 2.0f)),
 	                              static_cast<int>(floorf(wz * 2.0f)));
-	next[idx1] = (gen[b] == curGen) ? head[b] : 0u;
+	next[idx1] = head[b];
 	head[b]    = idx1;
-	gen[b]     = curGen;
 }
 
 uint16_t World2DAnchorCollector::FindNearScreenGrid(const SpatialGrid &g, const std::vector<RawCalcAnchor> &list,
@@ -320,33 +319,49 @@ bool World2DAnchorCollector::FindPrevCalcAnchor(float wx, float wy, float wz,
                                                 float outPrevWorld[3], float outPrevScreen[2], float &outDistSq) const
 {
 	if (m_prevCalcAnchors.empty()) return false;
-	const SpatialGrid &g = m_prevWorldGrid[m_prevGridIdx];
+	const WorldGrid &g = m_prevWorldGrid[m_prevGridIdx];
 	const int gx = static_cast<int>(floorf(wx * 2.0f));
 	const int gy = static_cast<int>(floorf(wy * 2.0f));
 	const int gz = static_cast<int>(floorf(wz * 2.0f));
+	// The masked XOR hash allows each X contribution to be reused without changing bucket order.
+	const uint32_t xBuckets[] = {
+		Hash3DCell(gx - 2, 0, 0), Hash3DCell(gx - 1, 0, 0), Hash3DCell(gx, 0, 0),
+		Hash3DCell(gx + 1, 0, 0), Hash3DCell(gx + 2, 0, 0)
+	};
 	float bestD2 = 0.75f * 0.75f; // up to 0.75m/tick (covers fast-running peds while rejecting unrelated neighbors)
-	bool found = false;
+	const PrevCalcEntry *best = nullptr;
 	for (int dz = -2; dz <= 2; ++dz) {
 		for (int dy = -2; dy <= 2; ++dy) {
-			for (int dx = -2; dx <= 2; ++dx) {
-				const uint32_t b = Hash3DCell(gx + dx, gy + dy, gz + dz);
-				if (g.gen[b] != g.curGen) continue;
-				for (uint16_t k = g.head[b]; k != 0u; k = g.next[k]) {
+			const uint32_t yz = Hash3DCell(0, gy + dy, gz + dz);
+			const uint16_t heads[] = {
+				g.head[xBuckets[0] ^ yz], g.head[xBuckets[1] ^ yz], g.head[xBuckets[2] ^ yz],
+				g.head[xBuckets[3] ^ yz], g.head[xBuckets[4] ^ yz]
+			};
+			if ((heads[0] | heads[1] | heads[2] | heads[3] | heads[4]) == 0u) continue;
+			for (const uint16_t head : heads) {
+				for (uint16_t k = head; k != 0u; k = g.next[k]) {
 					const auto &p = m_prevCalcAnchors[k - 1u];
-					const float ox = p.worldPos[0] - wx, oy = p.worldPos[1] - wy, oz = p.worldPos[2] - wz;
-					const float d2 = ox * ox + oy * oy + oz * oz;
+					const float ox = p.worldPos[0] - wx, oy = p.worldPos[1] - wy;
+					const float xyD2 = ox * ox + oy * oy;
+					if (xyD2 >= bestD2) continue;
+					const float oz = p.worldPos[2] - wz;
+					const float d2 = xyD2 + oz * oz;
 					if (d2 < bestD2) {
 						bestD2 = d2;
-						outPrevWorld[0] = p.worldPos[0]; outPrevWorld[1] = p.worldPos[1]; outPrevWorld[2] = p.worldPos[2];
-						outPrevScreen[0] = p.screenPos[0]; outPrevScreen[1] = p.screenPos[1];
-						found = true;
+						best = &p;
+						if (d2 == 0.0f)
+							goto matched;
 					}
 				}
 			}
 		}
 	}
+matched:
 	outDistSq = bestD2;
-	return found;
+	if (!best) return false;
+	memcpy(outPrevWorld, best->worldPos, sizeof(best->worldPos));
+	memcpy(outPrevScreen, best->screenPos, sizeof(best->screenPos));
+	return true;
 }
 
 void World2DAnchorCollector::FinalizeAndSubmit(mc::gfx::ProxyD3D11Device9 *dev,
@@ -370,7 +385,9 @@ void World2DAnchorCollector::FinalizeAndSubmit(mc::gfx::ProxyD3D11Device9 *dev,
 	m_nextPrevCalcAnchors.clear();
 	m_outScreenGrid.Reset();
 	const uint8_t nextPrevIdx = static_cast<uint8_t>(m_prevGridIdx ^ 1u);
-	m_prevWorldGrid[nextPrevIdx].Reset();
+	WorldGrid &nextPrevGrid = m_prevWorldGrid[nextPrevIdx];
+	// Every linked entry is inserted anew, so clearing the bucket heads also invalidates old links.
+	memset(nextPrevGrid.head, 0, sizeof(nextPrevGrid.head));
 
 	// 1. Source A (CSprite::CalcScreenCoors) first so 4px screen dedup prefers CalcScreen over Ped/Vehicle.
 	for (const auto &c : m_calcAnchors) {
@@ -452,8 +469,8 @@ void World2DAnchorCollector::FinalizeAndSubmit(mc::gfx::ProxyD3D11Device9 *dev,
 			{ c.worldPos[0], c.worldPos[1], c.worldPos[2] },
 			{ c.screenPos[0], c.screenPos[1] }
 		});
-		m_prevWorldGrid[nextPrevIdx].Insert3D(static_cast<uint16_t>(m_nextPrevCalcAnchors.size()),
-		                                      c.worldPos[0], c.worldPos[1], c.worldPos[2]);
+		nextPrevGrid.Insert3D(static_cast<uint16_t>(m_nextPrevCalcAnchors.size()),
+		                      c.worldPos[0], c.worldPos[1], c.worldPos[2]);
 	}
 
 	// 2. Source B — Rendered Peds.

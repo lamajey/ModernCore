@@ -27,6 +27,8 @@ struct GtaPool {
 struct VehOccupantEntry {
 	const void        *ped;
 	const rw::RwFrame *root;
+	float              pos[3];
+	bool               hasPos;
 };
 
 VehOccupantEntry g_occ[kMaxVehOccupants]{};
@@ -34,6 +36,12 @@ uint32_t         g_occCount      = 0u;
 uintptr_t        g_pedPoolAddr   = 0u;
 int              g_pedStride     = 0;
 bool             g_pedPoolOk     = false;
+uintptr_t        g_vehPoolAddr   = 0u;
+int              g_vehStride     = 0;
+bool             g_vehPoolOk     = false;
+const uint8_t   *g_stickySurfVeh = nullptr;
+float            g_localVehPos[3]{};
+bool             g_hasLocalVehPos = false;
 
 void ProbePedPoolOnce()
 {
@@ -41,6 +49,97 @@ void ProbePedPoolOnce()
 	g_pedPoolOk   = lay.verified;
 	g_pedPoolAddr = lay.poolPtrAddr;
 	g_pedStride   = lay.stride;
+}
+
+void ProbeVehPoolOnce()
+{
+	const GtaPoolLayout lay = ProbeVehiclePoolLayout();
+	g_vehPoolOk   = lay.verified;
+	g_vehPoolAddr = lay.poolPtrAddr;
+	g_vehStride   = lay.stride;
+}
+
+inline bool PedMatchesVehicleObb(const uint8_t *ped, const uint8_t *veh, float maxRelVelSq)
+{
+	const auto *vm = *reinterpret_cast<const float *const *>(veh + 0x14u);
+	const auto *pm = *reinterpret_cast<const float *const *>(ped + 0x14u);
+	if (!vm || !pm || reinterpret_cast<uintptr_t>(vm) < 0x10000u || reinterpret_cast<uintptr_t>(pm) < 0x10000u)
+		return false;
+	const float vx = *reinterpret_cast<const float *>(veh + 0x44u);
+	const float vy = *reinterpret_cast<const float *>(veh + 0x48u);
+	const float vz = *reinterpret_cast<const float *>(veh + 0x4Cu);
+	if (vx * vx + vy * vy + vz * vz < 0.0025f) return false;
+	const float dx = pm[12] - vm[12], dy = pm[13] - vm[13], dz = pm[14] - vm[14];
+	if (dx * dx + dy * dy + dz * dz > 42.25f) return false;
+	const float lx = dx * vm[0] + dy * vm[1] + dz * vm[2];
+	const float ly = dx * vm[4] + dy * vm[5] + dz * vm[6];
+	const float lz = dx * vm[8] + dy * vm[9] + dz * vm[10];
+	if (fabsf(lx) > 2.6f || fabsf(ly) > 5.2f || lz < -0.6f || lz > 2.8f) return false;
+	const float dvx = *reinterpret_cast<const float *>(ped + 0x44u) - vx;
+	const float dvy = *reinterpret_cast<const float *>(ped + 0x48u) - vy;
+	const float dvz = *reinterpret_cast<const float *>(ped + 0x4Cu) - vz;
+	return (dvx * dvx + dvy * dvy + dvz * dvz) <= maxRelVelSq;
+}
+
+const uint8_t *ResolveLocalOrSurfVehicleSeh(const uint8_t *ped, bool *outIsSurfing)
+{
+	if (outIsSurfing) *outIsSurfing = false;
+	if (!ped || reinterpret_cast<uintptr_t>(ped) < 0x10000u) {
+		g_stickySurfVeh = nullptr;
+		return nullptr;
+	}
+	__try {
+		if ((*reinterpret_cast<const uint32_t *>(ped + 0x46Cu) & 0x100u) != 0u) {
+			const auto *veh = *reinterpret_cast<const uint8_t *const *>(ped + 0x58Cu);
+			if (veh && reinterpret_cast<uintptr_t>(veh) >= 0x10000u) {
+				g_stickySurfVeh = nullptr;
+				return veh;
+			}
+		}
+		const auto *c = *reinterpret_cast<const uint8_t *const *>(ped + 0x584u);
+		if (c && reinterpret_cast<uintptr_t>(c) >= 0x10000u && (c[0x36u] & 7u) == 2u) {
+			g_stickySurfVeh = c;
+			if (outIsSurfing) *outIsSurfing = true;
+			return c;
+		}
+		// SA-MP truck-bed/roof surfing (#166): m_pContactEntity flickers NULL on bumps/velocity packets.
+		// Check sticky surf vehicle in O(1), then scan FLA-safe vehicle pool by OBB + matched velocity.
+		ProbeVehPoolOnce();
+		if (!g_vehPoolOk || !g_vehPoolAddr || g_vehStride <= 0) {
+			g_stickySurfVeh = nullptr;
+			return nullptr;
+		}
+		const GtaPool *vpool = *reinterpret_cast<GtaPool *const *>(g_vehPoolAddr);
+		if (!vpool || !vpool->objects || !vpool->flags || vpool->size <= 0 || vpool->size > 16384) {
+			g_stickySurfVeh = nullptr;
+			return nullptr;
+		}
+		const uintptr_t base = reinterpret_cast<uintptr_t>(vpool->objects);
+		const uintptr_t end  = base + static_cast<size_t>(vpool->size) * static_cast<size_t>(g_vehStride);
+		if (g_stickySurfVeh) {
+			const uintptr_t sv = reinterpret_cast<uintptr_t>(g_stickySurfVeh);
+			if (sv >= base && sv < end && ((sv - base) % static_cast<size_t>(g_vehStride)) == 0u) {
+				const int32_t idx = static_cast<int32_t>((sv - base) / static_cast<size_t>(g_vehStride));
+				if (idx >= 0 && idx < vpool->size && vpool->flags[idx] >= 0 && PedMatchesVehicleObb(ped, g_stickySurfVeh, 0.25f)) {
+					if (outIsSurfing) *outIsSurfing = true;
+					return g_stickySurfVeh;
+				}
+			}
+			g_stickySurfVeh = nullptr;
+		}
+		for (int32_t i = 0; i < vpool->size; ++i) {
+			if (vpool->flags[i] < 0) continue;
+			const uint8_t *v = vpool->objects + static_cast<size_t>(i) * static_cast<size_t>(g_vehStride);
+			if (PedMatchesVehicleObb(ped, v, 0.16f)) {
+				g_stickySurfVeh = v;
+				if (outIsSurfing) *outIsSurfing = true;
+				return v;
+			}
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		g_stickySurfVeh = nullptr;
+	}
+	return nullptr;
 }
 
 inline const rw::RwFrame *EntityRootFrame(const uint8_t *ent)
@@ -62,11 +161,18 @@ inline void AddOccupant(const uint8_t *ped, const uint8_t *localPed)
 		if (g_occ[i].ped == ped) return;
 	const rw::RwFrame *root = EntityRootFrame(ped);
 	if (!root) return;
-	g_occ[g_occCount++] = { ped, root };
+	VehOccupantEntry &dst = g_occ[g_occCount++];
+	dst.ped = ped; dst.root = root; dst.hasPos = false;
+	const auto *pm = *reinterpret_cast<const float *const *>(ped + 0x14u);
+	if (pm && reinterpret_cast<uintptr_t>(pm) >= 0x10000u) {
+		dst.pos[0] = pm[12]; dst.pos[1] = pm[13]; dst.pos[2] = pm[14];
+		dst.hasPos = true;
+	}
 }
 
 void RefreshOccupantsSeh(const rw::RwFrame *localVehRoot)
 {
+	g_hasLocalVehPos = false;
 	__try {
 		const uint8_t *localPed = nullptr;
 		const uint8_t idx = *reinterpret_cast<const uint8_t *>(kPlayerInFocusAddr);
@@ -75,15 +181,14 @@ void RefreshOccupantsSeh(const rw::RwFrame *localVehRoot)
 		if (!localPed) localPed = *reinterpret_cast<const uint8_t *const *>(kLocalPedPtrAddr);
 		if (!localPed || reinterpret_cast<uintptr_t>(localPed) < 0x10000u) return;
 
-		const uint8_t *veh = nullptr;
-		if ((*reinterpret_cast<const uint32_t *>(localPed + 0x46Cu) & 0x100u) != 0u)
-			veh = *reinterpret_cast<const uint8_t *const *>(localPed + 0x58Cu);
-		if (!veh || reinterpret_cast<uintptr_t>(veh) < 0x10000u) {
-			const uint8_t *c = *reinterpret_cast<const uint8_t *const *>(localPed + 0x584u);
-			if (c && reinterpret_cast<uintptr_t>(c) >= 0x10000u && (c[0x36u] & 7u) == 2u) veh = c;
-		}
+		const uint8_t *veh = ResolveLocalOrSurfVehicleSeh(localPed, nullptr);
 		if (!veh || reinterpret_cast<uintptr_t>(veh) < 0x10000u) return;
 		if (EntityRootFrame(veh) != localVehRoot) return;
+		const auto *vehMat = *reinterpret_cast<const float *const *>(veh + 0x14u); // CPlaceable::m_matrix (CMatrix)
+		if (vehMat && reinterpret_cast<uintptr_t>(vehMat) >= 0x10000u) {
+			g_localVehPos[0] = vehMat[12]; g_localVehPos[1] = vehMat[13]; g_localVehPos[2] = vehMat[14];
+			g_hasLocalVehPos = true;
+		}
 
 		// 1. Driver (CVehicle::m_pDriver at +0x460) and passengers (m_apPassengers[0..7] at +0x464..+0x480).
 		AddOccupant(*reinterpret_cast<const uint8_t *const *>(veh + 0x460u), localPed);
@@ -92,7 +197,6 @@ void RefreshOccupantsSeh(const rw::RwFrame *localVehRoot)
 
 		// 2. Remote peds standing in the bed/on the roof (m_pContactEntity == veh), riding in custom seats,
 		//    or SA-MP surfing in a moving truck bed (e.g. Bobcat #166) whose contact pointer flickers null.
-		const auto *vehMat = *reinterpret_cast<const float *const *>(veh + 0x14u); // CPlaceable::m_matrix (CMatrix)
 		const float vehVx  = *reinterpret_cast<const float *>(veh + 0x44u);
 		const float vehVy  = *reinterpret_cast<const float *>(veh + 0x48u);
 		const float vehVz  = *reinterpret_cast<const float *>(veh + 0x4Cu);
@@ -160,6 +264,35 @@ bool IsLocalVehOccupantPed(const void *ped)
 	for (uint32_t i = 0; i < g_occCount; ++i)
 		if (g_occ[i].ped == ped) return true;
 	return false;
+}
+
+const void *ResolveLocalOrSurfVehicle(const void *localPed, bool *outIsSurfing)
+{
+	return ResolveLocalOrSurfVehicleSeh(static_cast<const uint8_t *>(localPed), outIsSurfing);
+}
+
+bool MatchLocalVehOccupantPoint(const float worldPos[3])
+{
+	if (!worldPos || g_occCount == 0u) return false;
+	for (uint32_t i = 0; i < g_occCount; ++i) {
+		if (!g_occ[i].hasPos) continue;
+		const float dx = worldPos[0] - g_occ[i].pos[0];
+		const float dy = worldPos[1] - g_occ[i].pos[1];
+		const float dz = worldPos[2] - g_occ[i].pos[2];
+		// SA-MP nametag anchor sits above the ped's head bone (~+0.6..+1.3 m Z, <1.0 m XY).
+		if (dx * dx + dy * dy <= 1.21f && dz >= -0.8f && dz <= 2.4f)
+			return true;
+	}
+	return false;
+}
+
+bool MatchLocalVehPoint(const float worldPos[3])
+{
+	if (!worldPos || !g_hasLocalVehPos) return false;
+	const float dx = worldPos[0] - g_localVehPos[0];
+	const float dy = worldPos[1] - g_localVehPos[1];
+	const float dz = worldPos[2] - g_localVehPos[2];
+	return (dx * dx + dy * dy + dz * dz) <= 20.25f; // within 4.5 m of local vehicle center
 }
 
 bool EvalLocalVehLiveDeltaForPoint(uint32_t frameSeq, const float inPos[3], int64_t nowQpc, float outPos[3])

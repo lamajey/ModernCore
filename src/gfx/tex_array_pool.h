@@ -60,6 +60,9 @@ public:
 	// Copies valid uploaded texture mips GPU-side into a matching Texture2DArray bucket (or returns invalid if non-arrayable).
 	TexArrayHandle ResolveOrUpload(ID3D11Texture2D *srcTex, uint64_t uniqueKey, uint32_t contentRev, uint32_t validMips = 0);
 	void           Evict(uint64_t uniqueKey);
+	// [RenderThread, immediate context] Full-mip BGRA8 copy of one texture for draws outside the arrays; null in compact mode.
+	bool                      CanBuildMippedCopy() const { return m_dev && m_ctx && !m_compact && m_mipVs && m_mipPs && m_mipSmp && m_mipBs && m_mipDs && m_mipRs; }
+	ID3D11ShaderResourceView *BuildMippedCopy(ID3D11ShaderResourceView *srcSrv, uint32_t w, uint32_t h);
 
 	uint32_t                  BucketCount() const { return static_cast<uint32_t>(m_buckets.size()); }
 	ID3D11ShaderResourceView *BucketSrv(uint32_t bucketId) const;
@@ -117,6 +120,9 @@ private:
 	bool        AllocBucket(Bucket &b);
 	void        CopyMipsToSlice(const Bucket &b, uint16_t slice, ID3D11Texture2D *srcTex);
 	bool        CopyWithGpuMipGen(const Bucket &b, uint16_t slice, ID3D11Texture2D *srcTex, DXGI_FORMAT srcFmt);
+	template <typename AfterMips>
+	void        RenderMipChain(ID3D11ShaderResourceView *srcSrv, ID3D11RenderTargetView *rtv, ID3D11ShaderResourceView *mipSrv,
+	                           uint32_t w, uint32_t h, AfterMips &&afterMips);
 	void        ReleaseMipScratch();
 
 	ID3D11Device                          *m_dev = nullptr;

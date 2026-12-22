@@ -9,6 +9,8 @@
 #include <cstdio>
 
 #include "sim/subtick_policy.h"
+#include "sim/cpu_opt_gta.h"
+#include "sim/world_priority_budget.h"
 
 namespace {
 
@@ -257,6 +259,93 @@ void TestPedTick100AndCbugInvariantsPreserved()
 	      "ComputePacerWaitPlan(fineWake=false, 3500us) must sleep 2100us (got=%lld)", coarseSleep.sleep100ns);
 }
 
+void TestAmazingCrowdLightweightSubtickAndRwxCache()
+{
+	// #206 Amazing crowd scenario: origIdle=18ms (SimHz=70, PedTick=1000), lightweight local-ped-only subtick=0.8ms.
+	// IsSubtickTooHeavyForCpuBound must NOT suppress it, delivering smooth >=90 Hz local ped physics with no slow-mo.
+	const SimRunResult r = SimulateSubtickLoop(70u, 1000u, 18000LL, 800LL, 300LL, true);
+	Check(r.avgPedHz >= 90.0,
+	      "#206 Amazing crowd lightweight subtick (0.8ms on 18ms origIdle) must sustain >= 90 Hz ped ticks (got %.1f)",
+	      r.avgPedHz);
+
+	// #206 VirtualProtect RWX page cache unit checks: single-page hit, eviction on protect change, cross-page safety.
+	mc::sim::RwxPageCache cache{};
+	uintptr_t page = 0u;
+	Check(mc::sim::RwxPageCache::IsSinglePage(0x005E92F4u, 5u, page) && page == 0x005E9000u,
+	      "RwxPageCache must classify 0x5E92F4+5 as single page 0x5E9000");
+	Check(!cache.Contains(page), "Empty cache must miss");
+	cache.Insert(page);
+	Check(cache.Contains(page), "Inserted RWX page must hit");
+	uintptr_t crossPage = 0u;
+	Check(!mc::sim::RwxPageCache::IsSinglePage(0x005E9FFEu, 5u, crossPage),
+	      "Cross-page range must NOT be treated as single page");
+	cache.EvictRange(0x005E9FFEu, 5u);
+	Check(!cache.Contains(page), "EvictRange overlapping cached page must evict it");
+}
+
+void TestIssues222_224_225Regressions()
+{
+	// Issue #225: SimHz=0, MaxFps=0 (uncapped 1:1) with PedTick=1000 must NEVER invent a 100 Hz effBaseHz
+	// or engage modePedTick (which dropped uncapped 780 FPS down to 100 FPS).
+	const auto m225 = mc::sim::ResolveSubtickMode({
+		/*simHz=*/0u, /*capFps=*/0u, /*effPedHz=*/1000u,
+		/*decoupledTick=*/true, /*cameraInterp=*/true, /*hasParam=*/true,
+		/*canSubDown=*/false, /*canSubPed=*/true, /*cpuBoundPed=*/false
+	});
+	Check(m225.effBaseHz == 0u && !m225.modePedTick && !m225.modeDown,
+	      "#225 SimHz=0 MaxFps=0 PedTick=1000 must stay uncapped 1:1 (effBase=%u ped=%d down=%d)",
+	      m225.effBaseHz, m225.modePedTick ? 1 : 0, m225.modeDown ? 1 : 0);
+
+	// SimHz=0 with explicit capFps=60 < PedTick=100 still supports 100 Hz ped physics at 60 FPS cap.
+	const auto mCap60 = mc::sim::ResolveSubtickMode({
+		0u, 60u, 100u, true, true, true, false, true, false
+	});
+	Check(mCap60.modePedTick && mCap60.targetSimHz == 100u && mCap60.renderSubmitHz == 60u && !mCap60.clampDuck,
+	      "SimHz=0 MaxFps=60 PedTick=100 must run 100 Hz ped at 60 FPS without duck clamp");
+
+	// SimHz=0 with capFps=1000 and PedTick=1000 must NOT engage cpuBoundPed (no GPU replay in 1:1 mode).
+	const auto mCap1000 = mc::sim::ResolveSubtickMode({
+		0u, 1000u, 1000u, true, true, true, false, true, true
+	});
+	Check(!mCap1000.modePedTick && !mCap1000.modeDown,
+	      "SimHz=0 MaxFps=1000 PedTick=1000 must not engage cpuBoundPed in 1:1 mode");
+
+	// Issue #222: SimHz=100, MaxFps=99 (modeDown at 100 Hz) must NOT enable g_subtickClampDuck
+	// (32 ms crouch dwell + standup throttle broke +C at 100 Hz).
+	const auto m222 = mc::sim::ResolveSubtickMode({
+		100u, 99u, 100u, true, false, true, true, true, false
+	});
+	Check(m222.modeDown && m222.targetSimHz == 100u && m222.renderSubmitHz == 99u && !m222.clampDuck,
+	      "#222 SimHz=100 MaxFps=99 modeDown must NOT clamp duck at 100 Hz (clampDuck=%d)",
+	      m222.clampDuck ? 1 : 0);
+
+	// Above 100 Hz (e.g. SimHz=500 MaxFps=100 or SimHz=100 PedTick=500), clampDuck MUST stay enabled.
+	const auto mDown500 = mc::sim::ResolveSubtickMode({
+		500u, 100u, 100u, true, false, true, true, true, false
+	});
+	Check(mDown500.modeDown && mDown500.clampDuck, "SimHz=500 MaxFps=100 must keep clampDuck enabled");
+	const auto mPed500 = mc::sim::ResolveSubtickMode({
+		100u, 0u, 500u, true, true, true, false, true, false
+	});
+	Check(mPed500.modePedTick && mPed500.targetSimHz == 500u && mPed500.renderSubmitHz == 100u && mPed500.clampDuck,
+	      "SimHz=100 PedTick=500 must keep clampDuck enabled");
+
+	// Issue #224: Remote players MUST NOT be skipped unconditionally during PedTick=1000 subticks.
+	Check(!mc::sim::ShouldSkipRemotePedControlPolicy(true, false, 10.0f * 10.0f),
+	      "#224 nearby remote ped under budget must NOT be skipped");
+	Check(!mc::sim::ShouldSkipRemotePedControlPolicy(true, false, 80.0f * 80.0f),
+	      "#224 distant remote ped under budget must NOT be skipped");
+	Check(!mc::sim::ShouldSkipRemotePedControlPolicy(true, true, 20.0f * 20.0f),
+	      "#224 combat-range (20 m) remote ped must NOT be skipped even when over budget");
+	Check(mc::sim::ShouldSkipRemotePedControlPolicy(true, true, 30.0f * 30.0f),
+	      "#206 distant crowd (> 25 m) remote ped SHOULD yield once over CPU budget");
+	Check(!mc::sim::ShouldSkipRemotePedControlPolicy(false, true, 80.0f * 80.0f),
+	      "Full world tick must never skip remote ped ProcessControl via subtick guard");
+	Check(mc::sim::SubtickPriority0DistSq(true) == 25.0f * 25.0f &&
+	      mc::sim::SubtickPriority0DistSq(false) == 10.0f * 10.0f,
+	      "Subtick priority radii must preserve 25 m peds and 10 m vehicles/objects");
+}
+
 } // namespace
 
 int main()
@@ -266,10 +355,12 @@ int main()
 	TestPedTick500CpuBoundNoCollapse();
 	TestNoEmptyCpuBoundWindow();
 	TestPedTick100AndCbugInvariantsPreserved();
+	TestAmazingCrowdLightweightSubtickAndRwxCache();
+	TestIssues222_224_225Regressions();
 	if (g_fails != 0) {
 		fprintf(stderr, "pedtick500_regression: FAILED (%d errors)\n", g_fails);
 		return 1;
 	}
-	printf("pedtick500_regression: PASS (Issue #26 PedTick=500 audio rate cap, render-budget guard, OS sleep headroom, CPU-bound non-collapse & PedTick=100/C-bug invariants)\n");
+	printf("pedtick500_regression: PASS (Issue #26/#222/#224/#225 subtick policy, remote-ped sync & C-bug invariants)\n");
 	return 0;
 }

@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <d3d9.h>
+#include <dxgi.h>
 
 #include <atomic>
 #include <stdint.h>
@@ -52,6 +53,35 @@ inline void PackGammaLutRgba16(const D3DGAMMARAMP &ramp, uint16_t outRgba[256 * 
 	}
 }
 
+inline bool BuildDxgiGammaControl(const D3DGAMMARAMP &ramp,
+                                  const DXGI_GAMMA_CONTROL_CAPABILITIES &caps,
+                                  DXGI_GAMMA_CONTROL &outCtrl) noexcept
+{
+	const UINT n = caps.NumGammaControlPoints;
+	if (n < 2u || n > 1025u) return false;
+	outCtrl = {};
+	outCtrl.Scale  = { 1.0f, 1.0f, 1.0f };
+	outCtrl.Offset = { 0.0f, 0.0f, 0.0f };
+	auto sampleCh = [](const WORD ch[256], float t) noexcept -> float {
+		if (t <= 0.0f) return static_cast<float>(ch[0]) * (1.0f / 65535.0f);
+		if (t >= 1.0f) return static_cast<float>(ch[255]) * (1.0f / 65535.0f);
+		const float f = t * 255.0f;
+		const uint32_t i0 = static_cast<uint32_t>(f);
+		const uint32_t i1 = (i0 < 255u) ? (i0 + 1u) : 255u;
+		const float frac = f - static_cast<float>(i0);
+		const float v0 = static_cast<float>(ch[i0]) * (1.0f / 65535.0f);
+		const float v1 = static_cast<float>(ch[i1]) * (1.0f / 65535.0f);
+		return v0 + (v1 - v0) * frac;
+	};
+	for (UINT i = 0u; i < n; ++i) {
+		const float pos = caps.ControlPointPositions[i];
+		outCtrl.GammaCurve[i].Red   = sampleCh(ramp.red, pos);
+		outCtrl.GammaCurve[i].Green = sampleCh(ramp.green, pos);
+		outCtrl.GammaCurve[i].Blue  = sampleCh(ramp.blue, pos);
+	}
+	return true;
+}
+
 // Per-swapchain gamma LUT state shared between [SimThread] (SetRamp) and [RenderThread] (ConsumePendingUpload).
 // PsBlitGamma shades only this swapchain (never the OS desktop LUT), so gamma applies in every display mode.
 struct SwapchainGammaState {
@@ -81,6 +111,13 @@ struct SwapchainGammaState {
 	uint8_t MidRed8Relaxed() const noexcept
 	{
 		return active.load(std::memory_order_relaxed) ? static_cast<uint8_t>(ramp.red[128] >> 8u) : 128u;
+	}
+
+	void CopyRamp(D3DGAMMARAMP &outRamp) noexcept
+	{
+		AcquireSRWLockShared(&lock);
+		outRamp = ramp;
+		ReleaseSRWLockShared(&lock);
 	}
 
 	bool ConsumePendingUpload(D3DGAMMARAMP &outRamp) noexcept

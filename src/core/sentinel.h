@@ -5,7 +5,7 @@
 
 namespace mc {
 
-inline constexpr uint32_t kLowVaSoftThresholdMB = 450u;
+inline constexpr uint32_t kLowVaSoftThresholdMB = 550u;
 inline constexpr uint32_t kLowVaCritThresholdMB = 260u;
 
 enum class DegradeLevel : uint32_t {
@@ -36,6 +36,7 @@ void         SentinelSetPhase(const char *phase);
 void         SentinelOnHealthyFrame();
 void         SentinelPromoteToL5();
 void         SentinelStepDown(const char *reason);
+void         SentinelStepDownTo(DegradeLevel targetLevel, const char *reason);
 void         SentinelDisableQuiet();
 void         SentinelOnTdr();
 uint32_t     SentinelQueryFreeVaMB();

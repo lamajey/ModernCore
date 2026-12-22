@@ -7,6 +7,7 @@
 #include "d3d11_shaders.h"
 #include "font_atlas.h"
 #include "../core/config.h"
+#include "../core/debug_session.h"
 #include "../core/log.h"
 #include "../core/patch.h"
 #include "../core/samp_detect.h"
@@ -57,7 +58,8 @@ union LdrDllNotificationData {
 	LdrDllLoadedData Unloaded;
 };
 
-constexpr ULONG kLdrDllNotificationLoaded = 1u;
+constexpr ULONG kLdrDllNotificationLoaded   = 1u;
+constexpr ULONG kLdrDllNotificationUnloaded = 2u;
 using LdrDllNotifyCallback = VOID(CALLBACK *)(ULONG, const LdrDllNotificationData *, PVOID);
 using LdrRegisterDllNotificationFn = LONG(NTAPI *)(ULONG, LdrDllNotifyCallback, PVOID, PVOID *);
 using LdrUnregisterDllNotificationFn = LONG(NTAPI *)(PVOID);
@@ -86,6 +88,14 @@ std::atomic<uint32_t> g_d3dxQueueTail{0};
 uint32_t              g_d3dxQueueHead = 0;
 
 void FlushPendingD3DX9Hooks();
+void PreloadSystemDxgiOnce();
+void SnapshotPreCapturePluginsLoaderSafe();
+struct ModRange {
+	std::atomic<uintptr_t> base{ 0 };
+	std::atomic<uintptr_t> end{ 0 };
+	std::atomic<HMODULE>   mod{ nullptr };
+};
+ModRange g_d3d9SysRange{};
 
 // [SimThread -> WndProc/D3DX] No lock is held across a callback or a COM release.
 std::atomic<ProxyD3D11Device9 *> g_mainDevice{ nullptr };
@@ -394,6 +404,9 @@ void InstallDetourBridge(IDirect3D9 *realD3D, UINT adapter, D3DDEVTYPE devType)
 		HMODULE sysD3d9 = g_pinnedD3D9.load(std::memory_order_acquire);
 		if (!sysD3d9) sysD3d9 = FindLoadedSystemModule(L"d3d9.dll");
 		if (GetModuleImageRange(sysD3d9, imgStart, imgEnd)) {
+			g_d3d9SysRange.base.store(imgStart, std::memory_order_relaxed);
+			g_d3d9SysRange.end.store(imgEnd, std::memory_order_relaxed);
+			g_d3d9SysRange.mod.store(sysD3d9, std::memory_order_release);
 			void **vt = *reinterpret_cast<void ***>(probeDev);
 			auto inImg = [&](void *addr) {
 				const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
@@ -455,6 +468,7 @@ void InstallDetourBridge(IDirect3D9 *realD3D, UINT adapter, D3DDEVTYPE devType)
 			                          &g_origEndSceneAfter, &g_origEndSceneSeh, "EndScene");
 			LogInfo("D3D9Bridge: detour chain ready (Present=%d Reset=%d EndScene=%d)",
 			        okP ? 1 : 0, okR ? 1 : 0, okE ? 1 : 0);
+			SnapshotPreCapturePluginsLoaderSafe();
 		}
 		probeDev->Release();
 	}
@@ -537,11 +551,33 @@ LRESULT CALLBACK hkGameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 			HWND fgWnd = GetForegroundWindow();
 			DWORD fgPid = 0u;
 			if (fgWnd) GetWindowThreadProcessId(fgWnd, &fgPid);
-			const bool sameProcFg = (fgWnd != nullptr && fgWnd != hwnd && fgPid == GetCurrentProcessId() &&
-			                         IsWindowVisible(fgWnd) != FALSE);
+			bool relatedProcFg = (fgWnd != nullptr && fgWnd != hwnd && fgPid == GetCurrentProcessId() &&
+			                      IsWindowVisible(fgWnd) != FALSE);
+			if (!relatedProcFg && SentinelEnv().hasAmazing && device->CurrentFrameId() <= 60u &&
+			    fgWnd != nullptr && fgWnd != hwnd && fgPid != 0u && IsWindowVisible(fgWnd) != FALSE) {
+				if (HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, fgPid); hProc) {
+					char img[MAX_PATH] = {};
+					DWORD imgLen = static_cast<DWORD>(sizeof(img));
+					if (QueryFullProcessImageNameA(hProc, 0u, img, &imgLen) && imgLen > 0u) {
+						const char *base = strrchr(img, '\\');
+						base = base ? (base + 1) : img;
+						if (_strnicmp(base, "aggstarter", 10) == 0 ||
+						    _strnicmp(base, "amazing_cef", 11) == 0 ||
+						    _strnicmp(base, "amazing", 7) == 0)
+							relatedProcFg = true;
+					}
+					CloseHandle(hProc);
+				}
+			}
+			bool gameBooting = false;
+			if (SentinelEnv().hasAmazing && IsGta10US()) {
+				uint32_t gGameState = 0u;
+				if (SafeReadBytes(reinterpret_cast<const void *>(0x00C8D4C0u), &gGameState, sizeof(gGameState)))
+					gameBooting = (gGameState < 8u);
+			}
 			const bool startingAmazing = ShouldSuppressAmazingStartupDeactivation(
-				SentinelEnv().hasAmazing, device->IsFullscreenEmulated(), device->IsExclusiveFullscreenActive(),
-				lParam == kBeforeFirstPresent, device->CurrentFrameId(), sameProcFg);
+				SentinelEnv().hasAmazing, fsWin, device->IsExclusiveFullscreenActive(),
+				lParam == kBeforeFirstPresent, device->CurrentFrameId(), relatedProcFg, gameBooting);
 			if (startingAmazing)
 				return 0;
 			// Windows restores a window that is minimized while a mode change is still being applied.
@@ -595,6 +631,8 @@ LRESULT CALLBACK hkGameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 		}
 	}
 
+	if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && (lParam & (1 << 30)) == 0 && wParam >= VK_F1 && wParam <= VK_F12 && IsDebugSessionActive())
+		DebugSessionRecordInputFKey(static_cast<uint32_t>(wParam - VK_F1), false);
 	if (msg == WM_SYSCOMMAND && (wParam & 0xFFF0u) == SC_KEYMENU) return 0; // Block Alt/F10 modal menu loop.
 	if (msg == WM_MENUCHAR) return MAKELRESULT(0, MNC_CLOSE); if (msg == WM_SYSCHAR || msg == WM_SYSDEADCHAR) return 0;
 
@@ -778,6 +816,7 @@ private:
 
 IDirect3D9 *WINAPI hkDirect3DCreate9(UINT sdkVer)
 {
+	PreloadSystemDxgiOnce();
 	if (SentinelLevel() == DegradeLevel::kL1PassiveSafe || (IsGta10US() && sdkVer != 31u))
 		return g_origDirect3DCreate9 ? g_origDirect3DCreate9(sdkVer) : nullptr;
 
@@ -1003,9 +1042,23 @@ HMODULE LoadSystemD3D9(LoadLibraryAFn loaderFn)
 
 static std::atomic<bool> g_needSystemD3D9Preload{ false };
 static std::atomic<bool> g_preloadD3D9Dispatched{ false };
+static std::atomic<bool> g_preloadedDxgi{ false };
+
+// Preload system dxgi.dll as soon as d3d9 is touched (outside Loader Lock) so OBS's graphics-hook32
+// never hits its 4.1 s early-attach blind window when d3d9.dll loads before dxgi.dll (#173).
+void PreloadSystemDxgiOnce()
+{
+	if (g_preloadedDxgi.exchange(true, std::memory_order_acq_rel)) return;
+	if (GetModuleHandleW(L"dxgi.dll")) return;
+	char sysDir[MAX_PATH] = {}, sysDxgi[MAX_PATH] = {};
+	if (GetSystemDirectoryA(sysDir, MAX_PATH) == 0) return;
+	_snprintf_s(sysDxgi, sizeof(sysDxgi), _TRUNCATE, "%s\\dxgi.dll", sysDir);
+	LoadLibraryA(sysDxgi);
+}
 
 void MaybePreloadSystemD3D9OutsideLoaderLock()
 {
+	PreloadSystemDxgiOnce();
 	if (!g_needSystemD3D9Preload.load(std::memory_order_relaxed)) return;
 	if (g_preloadD3D9Dispatched.exchange(true, std::memory_order_acq_rel)) return;
 	if (!g_d3d9Hooked.load(std::memory_order_acquire) && !g_d3d9Incompatible.load(std::memory_order_acquire)) {
@@ -1077,14 +1130,107 @@ static constexpr const wchar_t *kCaptureDllsW[] = {
 	L"graphics-hook32.dll", L"DiscordHook.dll", L"RTSSHooks.dll", L"GameOverlayRenderer.dll",
 	L"OWClient.dll", L"medal-hook32.dll", L"bdcam.dll", L"bdcam32.dll", L"action_x86.dll", L"fraps32.dll", L"dxtorycore.dll"
 };
-std::atomic<bool> g_hasCaptureDll{ false };
+constexpr size_t kMaxCapRanges = 16u;
+ModRange              g_capRanges[kMaxCapRanges]{};
+ModRange              g_selfRange{};
+std::atomic<uint32_t> g_capRangeGen{ 1u };
+std::atomic<bool>     g_hasCaptureDll{ false };
+std::atomic<void *>   g_preCapturePlugin[3]{}; // 0=Present, 1=Reset, 2=EndScene
+
+bool InModRange(const ModRange &r, uintptr_t a)
+{
+	const uintptr_t b = r.base.load(std::memory_order_acquire);
+	const uintptr_t e = r.end.load(std::memory_order_acquire);
+	return b != 0u && a >= b && a < e;
+}
+
+HMODULE FindCaptureRange(uintptr_t a)
+{
+	for (const auto &r : g_capRanges) {
+		if (InModRange(r, a)) return r.mod.load(std::memory_order_acquire);
+	}
+	return nullptr;
+}
+
+void RegisterCaptureRange(HMODULE hm, uintptr_t base, uintptr_t size)
+{
+	if (!hm || !base || !size) return;
+	for (auto &r : g_capRanges) {
+		HMODULE cur = r.mod.load(std::memory_order_acquire);
+		if (cur == hm || (!cur && r.mod.compare_exchange_strong(cur, hm, std::memory_order_acq_rel, std::memory_order_acquire))) {
+			r.base.store(base, std::memory_order_relaxed);
+			r.end.store(base + size, std::memory_order_release);
+			g_hasCaptureDll.store(true, std::memory_order_release);
+			g_capRangeGen.fetch_add(1u, std::memory_order_acq_rel);
+			return;
+		}
+	}
+}
+
+void UnregisterCaptureRange(HMODULE hm)
+{
+	if (!hm) return;
+	for (auto &r : g_capRanges) {
+		if (r.mod.load(std::memory_order_acquire) == hm) {
+			r.end.store(0u, std::memory_order_relaxed); r.base.store(0u, std::memory_order_relaxed);
+			r.mod.store(nullptr, std::memory_order_release);
+			g_capRangeGen.fetch_add(1u, std::memory_order_acq_rel);
+			return;
+		}
+	}
+}
+
+bool ReadBytesSeh(uintptr_t addr, void *dst, size_t n)
+{
+	if (!addr || !dst || !n) return false;
+	__try { memcpy(dst, reinterpret_cast<const void *>(addr), n); return true; }
+	__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool StepJumpSeh(uintptr_t &cur)
+{
+	uint8_t p[6]{};
+	if (!ReadBytesSeh(cur, p, sizeof(p))) return false;
+	if (p[0] == 0xEB) { cur = static_cast<uintptr_t>(static_cast<intptr_t>(cur + 2) + static_cast<int8_t>(p[1])); return true; }
+	if (p[0] == 0xE9) { int32_t rel = 0; memcpy(&rel, p + 1, 4); cur = static_cast<uintptr_t>(static_cast<intptr_t>(cur + 5) + rel); return true; }
+	if (p[0] == 0xFF && p[1] == 0x25) { uintptr_t ptr = 0, dst = 0; memcpy(&ptr, p + 2, 4); if (!ReadBytesSeh(ptr, &dst, sizeof(dst))) return false; cur = dst; return true; }
+	if (p[0] == 0x68 && p[5] == 0xC3) { uintptr_t dst = 0; memcpy(&dst, p + 1, 4); cur = dst; return true; }
+	return false;
+}
+
+void SnapshotPreCapturePluginsLoaderSafe()
+{
+	void *const entries[3] = {
+		reinterpret_cast<void *>(g_d3d9PresentEntry),
+		reinterpret_cast<void *>(g_d3d9ResetEntry),
+		reinterpret_cast<void *>(g_d3d9EndSceneEntry),
+	};
+	for (int slot = 0; slot < 3; ++slot) {
+		if (!entries[slot]) continue;
+		uintptr_t cur = reinterpret_cast<uintptr_t>(entries[slot]);
+		for (int hop = 0; hop < 6 && cur; ++hop) {
+			if (FindCaptureRange(cur)) break;
+			if (!InModRange(g_selfRange, cur) && !InModRange(g_d3d9SysRange, cur)) {
+				g_preCapturePlugin[slot].store(reinterpret_cast<void *>(cur), std::memory_order_release);
+				break;
+			}
+			if (!StepJumpSeh(cur)) break;
+		}
+	}
+}
 
 // Runs under Windows Loader Lock: never allocate heap, do file I/O, or load DLLs here.
 VOID CALLBACK OnLdrDllNotification(ULONG reason, const LdrDllNotificationData *data, PVOID)
 {
-	if (reason != kLdrDllNotificationLoaded || !data || !data->Loaded.DllBase)
+	if (!data || !data->Loaded.DllBase)
 		return;
 	auto hm = reinterpret_cast<HMODULE>(data->Loaded.DllBase);
+	if (reason == kLdrDllNotificationUnloaded) {
+		UnregisterCaptureRange(hm);
+		return;
+	}
+	if (reason != kLdrDllNotificationLoaded)
+		return;
 	if (UnicodeStartsWithNoCase(data->Loaded.BaseDllName, L"d3dx9_")) {
 		EnqueueD3DX9Module(hm);
 	} else if (!g_d3d9Hooked.load(std::memory_order_acquire) && !g_d3d9Incompatible.load(std::memory_order_acquire) &&
@@ -1093,7 +1239,9 @@ VOID CALLBACK OnLdrDllNotification(ULONG reason, const LdrDllNotificationData *d
 	} else {
 		for (const wchar_t *name : kCaptureDllsW) {
 			if (UnicodeEqualsNoCase(data->Loaded.BaseDllName, name)) {
-				g_hasCaptureDll.store(true, std::memory_order_release);
+				// Snapshot active game-plugin hooks synchronously BEFORE the capture DLL's DllMain patches d3d9.dll (#173).
+				SnapshotPreCapturePluginsLoaderSafe();
+				RegisterCaptureRange(hm, reinterpret_cast<uintptr_t>(data->Loaded.DllBase), data->Loaded.SizeOfImage);
 				break;
 			}
 		}
@@ -1145,8 +1293,22 @@ bool InstallD3D9Bridge()
 		if (auto regFn = reinterpret_cast<LdrRegisterDllNotificationFn>(GetProcAddress(ntdll, "LdrRegisterDllNotification")))
 			regFn(0, &OnLdrDllNotification, nullptr, &g_ldrNotifyCookie);
 	}
+	HMODULE selfMod = nullptr;
+	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                       reinterpret_cast<LPCSTR>(&InstallD3D9Bridge), &selfMod) && selfMod) {
+		uintptr_t s0 = 0, s1 = 0;
+		if (GetModuleImageRange(selfMod, s0, s1)) {
+			g_selfRange.base.store(s0, std::memory_order_relaxed);
+			g_selfRange.end.store(s1, std::memory_order_relaxed);
+			g_selfRange.mod.store(selfMod, std::memory_order_release);
+		}
+	}
 	for (const wchar_t *name : kCaptureDllsW) {
-		if (GetModuleHandleW(name)) { g_hasCaptureDll.store(true, std::memory_order_release); break; }
+		if (HMODULE hm = GetModuleHandleW(name)) {
+			uintptr_t c0 = 0, c1 = 0;
+			if (GetModuleImageRange(hm, c0, c1) && c1 > c0)
+				RegisterCaptureRange(hm, c0, c1 - c0);
+		}
 	}
 	if (HMODULE existingSys = FindLoadedSystemModule(L"d3d9.dll")) {
 		TryHookD3D9(existingSys, true);
@@ -1177,76 +1339,113 @@ void ShutdownD3D9Bridge()
 bool IsExternalCaptureD3D9Detour(void *fn)
 {
 	if (!fn || !g_hasCaptureDll.load(std::memory_order_acquire)) return false;
-	HMODULE capMods[sizeof(kCaptureDllsW) / sizeof(kCaptureDllsW[0])]{};
-	size_t nCap = 0;
-	for (const wchar_t *name : kCaptureDllsW) {
-		if (HMODULE hm = GetModuleHandleW(name)) capMods[nCap++] = hm;
+	struct CapCache { void *fn; uint32_t gen; uint8_t sig[6]; bool isCap; };
+	static thread_local CapCache t_cache[4]{};
+	const uint32_t gen = g_capRangeGen.load(std::memory_order_acquire);
+	uint8_t sig[6]{};
+	if (!ReadBytesSeh(reinterpret_cast<uintptr_t>(fn), sig, sizeof(sig))) return false;
+	for (const auto &c : t_cache) {
+		if (c.fn == fn && c.gen == gen && memcmp(c.sig, sig, sizeof(sig)) == 0)
+			return c.isCap;
 	}
-	if (nCap == 0) return false;
+	bool isCap = false;
 	uintptr_t cur = reinterpret_cast<uintptr_t>(fn);
 	for (int hop = 0; hop < 6 && cur; ++hop) {
-		HMODULE hm = nullptr;
-		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-		                       reinterpret_cast<LPCSTR>(cur), &hm) && hm) {
-			for (size_t i = 0; i < nCap; ++i) {
-				if (hm == capMods[i]) {
-					static HMODULE s_loggedMod = nullptr;
-					if (s_loggedMod != hm) {
-						s_loggedMod = hm;
-						char modName[128]{};
-						GetModuleFileNameA(hm, modName, sizeof(modName));
-						const char *base = strrchr(modName, '\\');
-						LogInfo("D3D9Bridge: capture/overlay hook '%s' detected on D3D9 detour -> routing to native D3D11/DXGI capture", base ? (base + 1) : modName);
-					}
-					return true;
-				}
+		if (HMODULE hm = FindCaptureRange(cur)) {
+			static HMODULE s_loggedMod = nullptr;
+			if (s_loggedMod != hm) {
+				s_loggedMod = hm;
+				char modName[128]{};
+				GetModuleFileNameA(hm, modName, sizeof(modName));
+				const char *base = strrchr(modName, '\\');
+				LogInfo("D3D9Bridge: capture/overlay hook '%s' detected on D3D9 detour -> routing to native D3D11/DXGI capture", base ? (base + 1) : modName);
 			}
+			isCap = true;
+			break;
 		}
-		if (!IsReadableRange(reinterpret_cast<const void *>(cur), 6)) break;
-		const auto *p = reinterpret_cast<const uint8_t *>(cur);
-		if (p[0] == 0xEB) cur = static_cast<uintptr_t>(static_cast<intptr_t>(cur + 2) + static_cast<int8_t>(p[1]));
-		else if (p[0] == 0xE9) { int32_t rel = 0; memcpy(&rel, p + 1, 4); cur = static_cast<uintptr_t>(static_cast<intptr_t>(cur + 5) + rel); }
-		else if (p[0] == 0xFF && p[1] == 0x25) { uintptr_t ptr = 0; memcpy(&ptr, p + 2, 4); if (!IsReadableRange(reinterpret_cast<const void *>(ptr), 4)) break; memcpy(&cur, reinterpret_cast<const void *>(ptr), 4); }
-		else if (p[0] == 0x68 && p[5] == 0xC3) memcpy(&cur, p + 1, 4);
-		else break;
+		if (!StepJumpSeh(cur)) break;
 	}
-	return false;
+	for (size_t i = 0; i < 4u; ++i) {
+		if (t_cache[i].fn == fn || t_cache[i].fn == nullptr || i == 3u) {
+			t_cache[i].fn = fn; t_cache[i].gen = gen; memcpy(t_cache[i].sig, sig, sizeof(sig)); t_cache[i].isCap = isCap;
+			break;
+		}
+	}
+	return isCap;
 }
 
 void *ResolveExternalPluginDetour(void *fn)
 {
 	if (!fn) return nullptr;
-	HMODULE selfMod = nullptr;
-	GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-	                   reinterpret_cast<LPCSTR>(&ResolveExternalPluginDetour), &selfMod);
-	HMODULE d3d9Sys = FindLoadedSystemModule(L"d3d9.dll");
-	HMODULE d3d9Any = GetModuleHandleA("d3d9.dll");
-	HMODULE capMods[sizeof(kCaptureDllsW) / sizeof(kCaptureDllsW[0])]{};
-	size_t nCap = 0;
-	for (const wchar_t *name : kCaptureDllsW) {
-		if (HMODULE hm = GetModuleHandleW(name)) capMods[nCap++] = hm;
+	struct PlugCache { void *fn; uint32_t gen; uint8_t sig[6]; void *target; };
+	static thread_local PlugCache t_cache[4]{};
+	const uint32_t gen = g_capRangeGen.load(std::memory_order_acquire);
+	uint8_t sig[6]{};
+	if (!ReadBytesSeh(reinterpret_cast<uintptr_t>(fn), sig, sizeof(sig))) return nullptr;
+	for (const auto &c : t_cache) {
+		if (c.fn == fn && c.gen == gen && memcmp(c.sig, sig, sizeof(sig)) == 0)
+			return c.target;
 	}
+	if (g_selfRange.base.load(std::memory_order_acquire) == 0u) {
+		HMODULE selfMod = nullptr;
+		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                       reinterpret_cast<LPCSTR>(&ResolveExternalPluginDetour), &selfMod) && selfMod) {
+			uintptr_t s0 = 0, s1 = 0;
+			if (GetModuleImageRange(selfMod, s0, s1)) {
+				g_selfRange.base.store(s0, std::memory_order_relaxed);
+				g_selfRange.end.store(s1, std::memory_order_relaxed);
+				g_selfRange.mod.store(selfMod, std::memory_order_release);
+			}
+		}
+	}
+	if (g_d3d9SysRange.base.load(std::memory_order_acquire) == 0u) {
+		HMODULE d3d9Sys = g_pinnedD3D9.load(std::memory_order_acquire);
+		if (!d3d9Sys) d3d9Sys = FindLoadedSystemModule(L"d3d9.dll");
+		uintptr_t d0 = 0, d1 = 0;
+		if (d3d9Sys && GetModuleImageRange(d3d9Sys, d0, d1)) {
+			g_d3d9SysRange.base.store(d0, std::memory_order_relaxed);
+			g_d3d9SysRange.end.store(d1, std::memory_order_relaxed);
+			g_d3d9SysRange.mod.store(d3d9Sys, std::memory_order_release);
+		}
+	}
+	void *found = nullptr;
 	uintptr_t cur = reinterpret_cast<uintptr_t>(fn);
 	for (int hop = 0; hop < 6 && cur; ++hop) {
-		HMODULE hm = nullptr;
-		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-		                       reinterpret_cast<LPCSTR>(cur), &hm) && hm) {
-			bool isCap = false;
-			for (size_t i = 0; i < nCap; ++i)
-				if (hm == capMods[i]) { isCap = true; break; }
-			if (isCap) return nullptr;
-			if (hm != selfMod && hm != d3d9Sys && hm != d3d9Any)
-				return reinterpret_cast<void *>(cur);
+		if (FindCaptureRange(cur)) { found = nullptr; break; }
+		if (!InModRange(g_selfRange, cur) && !InModRange(g_d3d9SysRange, cur)) {
+			HMODULE hm = nullptr;
+			if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			                       reinterpret_cast<LPCSTR>(cur), &hm) && hm) {
+				if (hm != g_selfRange.mod.load(std::memory_order_relaxed) &&
+				    hm != g_d3d9SysRange.mod.load(std::memory_order_relaxed) && !IsD3D9BaseNameW(hm)) {
+					found = reinterpret_cast<void *>(cur);
+					break;
+				}
+			} else {
+				// Allow executable VirtualAlloc MinHook/SAMPFUNCS/MoonLoader thunks (#173).
+				MEMORY_BASIC_INFORMATION mbi{};
+				if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) &&
+				    mbi.State == MEM_COMMIT &&
+				    (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0u) {
+					found = reinterpret_cast<void *>(cur);
+					break;
+				}
+			}
 		}
-		if (!IsReadableRange(reinterpret_cast<const void *>(cur), 6)) break;
-		const auto *p = reinterpret_cast<const uint8_t *>(cur);
-		if (p[0] == 0xEB) cur = static_cast<uintptr_t>(static_cast<intptr_t>(cur + 2) + static_cast<int8_t>(p[1]));
-		else if (p[0] == 0xE9) { int32_t rel = 0; memcpy(&rel, p + 1, 4); cur = static_cast<uintptr_t>(static_cast<intptr_t>(cur + 5) + rel); }
-		else if (p[0] == 0xFF && p[1] == 0x25) { uintptr_t ptr = 0; memcpy(&ptr, p + 2, 4); if (!IsReadableRange(reinterpret_cast<const void *>(ptr), 4)) break; memcpy(&cur, reinterpret_cast<const void *>(ptr), 4); }
-		else if (p[0] == 0x68 && p[5] == 0xC3) memcpy(&cur, p + 1, 4);
-		else break;
+		if (!StepJumpSeh(cur)) break;
 	}
-	return nullptr;
+	for (size_t i = 0; i < 4u; ++i) {
+		if (t_cache[i].fn == fn || t_cache[i].fn == nullptr || i == 3u) {
+			t_cache[i].fn = fn; t_cache[i].gen = gen; memcpy(t_cache[i].sig, sig, sizeof(sig)); t_cache[i].target = found;
+			break;
+		}
+	}
+	return found;
+}
+
+void *GetPreCapturePluginDetour(int slot)
+{
+	return (slot >= 0 && slot < 3) ? g_preCapturePlugin[slot].load(std::memory_order_acquire) : nullptr;
 }
 
 bool InvokeD3D9ResetDetourSafe(void *detourFn, void *dev, void *pPP, HRESULT &outHr)

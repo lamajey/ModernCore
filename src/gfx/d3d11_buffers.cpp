@@ -140,9 +140,11 @@ HRESULT STDMETHODCALLTYPE D11VertexBuffer9::Lock(UINT Offset, UINT SizeToLock, v
 		}
 	}
 	if (m_cpuBuf.size() < m_desc.Size) {
+		// D3DUSAGE_WRITEONLY write locks only upload [Offset, Offset+span) on Unlock(), so GPU readback is redundant (#159).
+		const bool writeOnlyWrite = ((m_desc.Usage & D3DUSAGE_WRITEONLY) != 0u) && ((Flags & D3DLOCK_READONLY) == 0u);
 		const bool needPreserve = !IsDynamic() && m_dev && m_buf &&
 		                          (((Flags & D3DLOCK_READONLY) != 0 && m_everUploaded) ||
-		                           (overlaps && (Flags & D3DLOCK_DISCARD) == 0));
+		                           (!writeOnlyWrite && overlaps && (Flags & D3DLOCK_DISCARD) == 0));
 		if (m_uploadTicket || needPreserve) {
 			const HRESULT hr = m_dev->RestoreStaticBuffer(m_uploadTicket, needPreserve, m_buf, m_desc.Size,
 			                                             &m_mainCmdWriteFrame, m_cpuBuf, ReadbackKind::Vertex);
@@ -382,9 +384,10 @@ HRESULT STDMETHODCALLTYPE D11IndexBuffer9::Lock(UINT Offset, UINT SizeToLock, vo
 		? (m_desc.Size - Offset) : SizeToLock;
 	if (m_cpuBuf.size() < m_desc.Size) {
 		const bool overlaps = m_everUploaded && (Offset < m_writtenHi) && (Offset + span > m_writtenLo);
+		const bool writeOnlyWrite = ((m_desc.Usage & D3DUSAGE_WRITEONLY) != 0u) && ((Flags & D3DLOCK_READONLY) == 0u);
 		const bool needPreserve = !IsDynamic() && m_dev && m_buf &&
 		                          (((Flags & D3DLOCK_READONLY) != 0 && m_everUploaded) ||
-		                           (overlaps && (Flags & D3DLOCK_DISCARD) == 0));
+		                           (!writeOnlyWrite && overlaps && (Flags & D3DLOCK_DISCARD) == 0));
 		if (m_uploadTicket || needPreserve) {
 			const HRESULT hr = m_dev->RestoreStaticBuffer(m_uploadTicket, needPreserve, m_buf, m_desc.Size,
 			                                             &m_mainCmdWriteFrame, m_cpuBuf, ReadbackKind::Index);

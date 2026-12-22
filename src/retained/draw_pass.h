@@ -42,4 +42,22 @@ inline DrawPassKind SelectDrawPass(const DrawPassInputs &in)
 	return DrawPassKind::Solid;
 }
 
+inline constexpr float kDualPassAlphaThreshold = 128.0f / 255.0f;
+
+inline bool WantsRetainedAlphaTest(bool isTranslucent, bool alphaFuncActive)
+{
+	return isTranslucent && alphaFuncActive;
+}
+
+// PS2 / SkyGFX / Arizona core.asi Dual-Pass Transparency (0x005DA6A5):
+// Pass 1 writes Z for pixels with alpha >= 128/255; Pass 2 blends alpha < 128/255 without ZWrite (#169).
+inline bool NeedsDualPassAlpha(const DrawPassInputs &in, bool dualPassModActive, uint32_t alphaRef)
+{
+	if (!dualPassModActive || in.carPipe || !in.zWrite)
+		return false;
+	if (SelectDrawPass(in) != DrawPassKind::Cutout)
+		return false;
+	return BlendsVertexAlpha(in) || (in.texHasAlpha && alphaRef < 128u);
+}
+
 } // namespace mc::retained

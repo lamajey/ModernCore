@@ -21,6 +21,7 @@ public:
 	int64_t  LastSimTickQpc() const { return m_lastTickQpc; }
 	float    MeasuredSimHz() const { return m_measuredSimHz; }
 	float    LastPaceMs() const { return m_lastPaceMs; }
+	int64_t  LastPaceSleepQpc() const { return m_lastPaceQpc; }
 	bool     IsActive() const { return m_installed; }
 	void     PaceBeforeTimerUpdate();
 
@@ -47,6 +48,7 @@ private:
 	uint32_t m_simWorkSamples  = 0;
 	float    m_measuredSimMs   = 0.0f;
 	float    m_lastPaceMs      = 0.0f;
+	int64_t  m_lastPaceQpc     = 0;
 };
 
 } // namespace mc::sim

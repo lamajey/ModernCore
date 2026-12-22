@@ -719,6 +719,7 @@ void FinalizeAndUploadSession()
 	fa->sw = g_swapMeta;
 	fa->nowMs = GetTickCount64();
 	ReleaseSRWLockExclusive(&g_lock);
+	DebugSessionExtraSnapshotWindowOnSimThread();
 	if (g_finalizing.exchange(true, std::memory_order_acq_rel)) {
 		TakeReportFrameDump(fa->snap.dumpTicket, nullptr, 0);
 		delete fa;

@@ -214,6 +214,23 @@ static void TestVsyncRecovery()
 		fired = fired || busyState.Evaluate(busy) != VsyncRecoverAction::kNone;
 	}
 	Check(!fired, "a GPU-bound frame is not treated as a vsync lock");
+
+	// High-refresh monitors (144 Hz / 240 Hz) must also recover when Present blocks for >=30% of periodMs.
+	struct HiCase { uint32_t hz; float presMs; float gpuMs; };
+	for (const HiCase tc : { HiCase{144u, 2.8f, 1.5f}, HiCase{240u, 1.6f, 0.8f} }) {
+		VsyncLockSample hi = good;
+		hi.monHz = tc.hz;
+		hi.renderFps = static_cast<float>(tc.hz);
+		hi.emaPresMs = tc.presMs;
+		hi.lastGpuMs = tc.gpuMs;
+		VsyncLockRecoveryState hiSt;
+		int hiStage1 = 0;
+		for (int i = 0; i < 16; ++i) {
+			hi.nowMs = 5000u + static_cast<uint64_t>(i) * 500u;
+			if (hiSt.Evaluate(hi) == VsyncRecoverAction::kRefreshSwapChain) ++hiStage1;
+		}
+		Check(hiStage1 == 1, "high-refresh monitor (144/240 Hz) triggers stage-1 VSync lock recovery");
+	}
 }
 
 // External FSE ejections back off: 6s, 12s, 24s, then the 30s cap.

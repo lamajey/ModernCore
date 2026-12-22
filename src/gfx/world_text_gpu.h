@@ -17,8 +17,9 @@ struct WorldTextAnchor {
 	float    pos[3];
 	float    negDeltaPos[3]; // prevPos - currPos (sub-tick nametag/label interpolation)
 	uint32_t color;          // D3DCOLOR 0xAARRGGBB
-	uint8_t  flags;          // bit0 = shadow/outline, bit1 = nametag, bit2 = health/armor bar
-	uint8_t  pad[3];
+	uint8_t  flags;          // bit0=shadow, bit1=nametag, bit2=healthbar, bit3=localVeh, bit4=localPed
+	uint8_t  liveBoneIdx;    // bone index when kWorldTextFlagLocalPed is set
+	uint8_t  pad[2];
 	float    health;         // valid when kWorldTextFlagHealthBar is set (0..100)
 	float    armor;          // valid when kWorldTextFlagHealthBar is set (0..100)
 	uint32_t labelTextOffset; // relative to the batch's label strings in the frame arena
@@ -29,6 +30,17 @@ static_assert(sizeof(WorldTextAnchor) == 204u);
 static constexpr uint8_t kWorldTextFlagShadow    = 0x01u;
 static constexpr uint8_t kWorldTextFlagNameTag   = 0x02u;
 static constexpr uint8_t kWorldTextFlagHealthBar = 0x04u;
+static constexpr uint8_t kWorldTextFlagLocalVeh  = 0x08u;
+static constexpr uint8_t kWorldTextFlagLocalPed  = 0x10u;
+
+struct WorldTextLiveMotion {
+	bool  hasVeh = false;
+	float vehPivot[3]{};
+	float vehDeltaPos[3]{};
+	float vehDeltaQuat[4]{ 0.0f, 0.0f, 0.0f, 1.0f };
+	bool  hasPed = false;
+	float pedBoneDeltas[4][3]{};
+};
 
 // Matches vanilla samp.dll CPlayerTags::DrawHealthBar (0.3.7-R1 0x068ACD / 0.3.7-R3-1 0x06CA3D):
 // skips only health < 0.0f (plus non-finite guard) so alive players with truncated byteHealth == 0
@@ -56,11 +68,15 @@ public:
 	          float subTickBackAlpha = 0.0f,
 	          uint64_t frameSeq = 0u, bool recordingCl = false,
 	          bool *outClUsed = nullptr, bool *outClAbort = nullptr,
-	          const char *labelText = nullptr);
+	          const char *labelText = nullptr,
+	          const WorldTextLiveMotion *liveMotion = nullptr);
 
 	void UpdateReplayClCb(ID3D11DeviceContext *immCtx, const D3DMATRIX &view, const D3DMATRIX &proj,
 	                      uint32_t vpW, uint32_t vpH, float subTickBackAlpha,
-	                      uint32_t *outMaps = nullptr);
+	                      uint32_t *outMaps = nullptr,
+	                      const WorldTextLiveMotion *liveMotion = nullptr);
+
+	uint32_t PedBoneSlots(uint8_t outBones[4]) const;
 
 private:
 	struct GlyphInfo {
@@ -73,13 +89,14 @@ private:
 
 	struct GlyphInstance {
 		float    worldPos[3];
-		uint32_t colorRgba; // packed ABGR (R in low byte) + shadow flag in bit 31 of flags? Keep alpha full!
+		uint32_t colorRgba;
 		float    pxOffset[2];
 		float    pxSize[2];
 		float    uvRect[4];
-		float    shadowAmt;
+		uint32_t flags; // bit0=shadow, bit1=localVeh, bit2=localPed, bits8..9=pedBoneSlot
 		float    negDeltaPos[3];
 	};
+	static_assert(sizeof(GlyphInstance) == 64u);
 
 	struct CachedBatch {
 		const WorldTextAnchor *ptr         = nullptr;
@@ -153,6 +170,9 @@ private:
 	uint32_t                  m_cachedVpH        = 0u;
 	uint32_t                  m_cachedBatchCount = 0u;
 	CachedBatch               m_cachedBatches[kMaxCachedBatches]{};
+	uint8_t                   m_pedBoneSlots[4]{};
+	uint32_t                  m_pedBoneSlotCount = 0u;
+	uint8_t                   AllocPedBoneSlot(uint8_t boneIdx);
 };
 
 } // namespace mc::gfx

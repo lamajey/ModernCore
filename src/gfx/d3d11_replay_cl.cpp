@@ -680,7 +680,26 @@ bool D3D11Executor::UploadReplayClCbs(const D3DMATRIX *liveViewOverride, float p
 			wtProj._11 *= projScale;
 			wtProj._22 *= projScale;
 		}
-		m_worldText.UpdateReplayClCb(m_ctx, wtView, wtProj, m_clWtVpW, m_clWtVpH, subTickBackAlpha, &outMaps);
+		WorldTextLiveMotion wtLive{};
+		const uint32_t wtSeq = (frameSeq != 0u) ? frameSeq : m_curFrameSeq;
+		if (m_clWtLiveView && liveViewOverride && mc::retained::HasLocalLivePoseForFrame(wtSeq)) {
+			const int64_t evalQpc = mc::input::Camera1000Hz::Instance().LastRtEvalQpc();
+			mc::retained::LiveRigidDelta vd{};
+			if (mc::retained::ReadLocalVehicleLiveDeltaOnly(wtSeq, vd, evalQpc)) {
+				wtLive.hasVeh = true;
+				memcpy(wtLive.vehPivot, vd.pivot, 12u);
+				memcpy(wtLive.vehDeltaPos, vd.deltaPos, 12u);
+				memcpy(wtLive.vehDeltaQuat, vd.deltaQuat, 16u);
+			}
+			uint8_t bSlots[4]{};
+			const uint32_t nb = m_worldText.PedBoneSlots(bSlots);
+			for (uint32_t bi = 0u; bi < nb; ++bi) {
+				if (mc::retained::ReadLocalPedLiveBoneDeltaOnly(wtSeq, bSlots[bi], wtLive.pedBoneDeltas[bi], evalQpc))
+					wtLive.hasPed = true;
+			}
+		}
+		m_worldText.UpdateReplayClCb(m_ctx, wtView, wtProj, m_clWtVpW, m_clWtVpH, subTickBackAlpha, &outMaps,
+		                             (wtLive.hasVeh || wtLive.hasPed) ? &wtLive : nullptr);
 	}
 	if (m_clUsesHbao)
 		m_hbao.UpdateReplayClCbs(m_ctx, liveViewOverride ? projScale : 1.0f, firstUpload, &outMaps);
@@ -909,6 +928,7 @@ bool D3D11Executor::FinishReplayClRecordCtx(const FrameCmdBuffer &buf, const Mai
 		m_replayClCfK[0] = mtInfo.cfFold.kRgb[0]; m_replayClCfK[1] = mtInfo.cfFold.kRgb[1]; m_replayClCfK[2] = mtInfo.cfFold.kRgb[2];
 		uint32_t mapCnt = 0u;
 		if (!UploadReplayClCbs(liveViewOverride, projScale, radarDYaw, m_subTickBackAlpha, true, buf.FrameSeq(), mapCnt)) {
+			AbortReplayCl("cbUpload");
 			InvalidateReplayCl();
 			m_replayClFailedSeq = buf.FrameSeq();
 			InvalidateBindCache();

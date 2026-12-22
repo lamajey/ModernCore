@@ -54,11 +54,14 @@ uint32_t                g_labelCount     = 0;
 bool                    g_inLabelPass    = false;
 
 gfx::WorldTextAnchor    g_tagStaged[kMaxAnchors]{};
+float                   g_tagRawPos[kMaxAnchors][3]{};
 uint32_t                g_tagCount       = 0;
 bool                    g_inTagPass      = false;
 
 gfx::WorldTextAnchor    g_hpStaged[kMaxAnchors]{};
+float                   g_hpRawPos[kMaxAnchors][3]{};
 StageCounter            g_hpStage{0u, kMaxAnchors};
+float                   g_labelRawPos[kMaxAnchors][3]{};
 
 struct RecentTagMotion {
 	float pos[3]{};
@@ -230,7 +233,8 @@ void MatchBatchAnchorMotion(gfx::WorldTextAnchor *anchors, uint32_t count, bool 
 				}
 			}
 			const bool isDup = (dupCnt > 1u);
-			float bestD2 = isDup ? 0.64f : 144.0f;
+			const float frameMax = MotionTracker::Instance().FrameMaxDistSq();
+			float bestD2 = isDup ? 0.64f : ((frameMax > 144.0f) ? frameMax : 144.0f);
 			int bestJ = -1;
 			for (uint32_t j = 0; j < prevCount; ++j) {
 				if (prevArr[j].used || prevArr[j].hash != h) continue;
@@ -306,6 +310,10 @@ void StageLabelSeh(const float *pos, const char *text, uint32_t color, int shado
 		a.pos[2] = pos[2];
 		a.color  = ((color & 0xFF000000u) == 0u) ? (color | 0xFF000000u) : color;
 		a.flags  = shadow ? gfx::kWorldTextFlagShadow : 0u;
+		a.liveBoneIdx = 0u;
+		g_labelRawPos[g_labelCount][0] = pos[0];
+		g_labelRawPos[g_labelCount][1] = pos[1];
+		g_labelRawPos[g_labelCount][2] = pos[2];
 		if (g_labelCount == 0u) g_labelTextBytes = 0u;
 		a.labelTextOffset = g_labelTextBytes;
 		char *dst = g_labelText + g_labelTextBytes;
@@ -339,10 +347,26 @@ void FlushLabelsSeh()
 		sim::PureStaticLosQueryBatch(eye, g_labelRays, g_labelCount, g_labelVis);
 
 		uint32_t outCnt = 0, visibleBytes = 0;
+		const bool livePoseOn = HasLocalLivePose();
 		for (uint32_t i = 0; i < g_labelCount; ++i) {
 			if (g_labelVis[i]) {
 				// Compact visible strings with their anchors. Hidden labels must not consume frame arena space.
 				auto &label = g_labelStaged[i];
+				if (livePoseOn) {
+					const float prevP[3] = { g_labelRawPos[i][0] + label.negDeltaPos[0],
+					                         g_labelRawPos[i][1] + label.negDeltaPos[1],
+					                         g_labelRawPos[i][2] + label.negDeltaPos[2] };
+					const float nd2 = label.negDeltaPos[0] * label.negDeltaPos[0] +
+					                  label.negDeltaPos[1] * label.negDeltaPos[1] +
+					                  label.negDeltaPos[2] * label.negDeltaPos[2];
+					uint8_t boneIdx = 0u;
+					if (MatchLocalVehOccupantPoint(g_labelRawPos[i]) || (nd2 > 1e-6f && MatchLocalVehPoint(g_labelRawPos[i]))) {
+						label.flags |= gfx::kWorldTextFlagLocalVeh;
+					} else if (MatchLocalPedSimPoint(g_labelRawPos[i], nd2 > 1e-6f, prevP, boneIdx)) {
+						label.flags |= gfx::kWorldTextFlagLocalPed;
+						label.liveBoneIdx = boneIdx;
+					}
+				}
 				const uint32_t end = i + 1u < g_labelCount ? g_labelStaged[i + 1u].labelTextOffset : g_labelTextBytes;
 				const uint32_t size = end - label.labelTextOffset;
 				if (visibleBytes != label.labelTextOffset)
@@ -370,12 +394,16 @@ void StageTagSeh(const float *pos, const char *text, uint32_t color, float dist)
 	__try {
 		if (!pos || !text || text[0] == '\0' || g_tagCount >= kMaxAnchors) return;
 		gfx::WorldTextAnchor &a = g_tagStaged[g_tagCount];
+		g_tagRawPos[g_tagCount][0] = pos[0];
+		g_tagRawPos[g_tagCount][1] = pos[1];
+		g_tagRawPos[g_tagCount][2] = pos[2];
 		a.pos[0] = pos[0];
 		a.pos[1] = pos[1];
 		// Exact samp.dll CPlayerTags::DrawLabel & DrawHealthBar world-Z anchor (0x686D6/0x686F7 & 0x689CE/0x689F1).
 		a.pos[2] = pos[2] + 0.20f + dist * 0.0475f;
 		a.color  = ((color & 0xFF000000u) == 0u) ? (color | 0xFF000000u) : color;
 		a.flags  = gfx::kWorldTextFlagShadow | gfx::kWorldTextFlagNameTag;
+		a.liveBoneIdx = 0u;
 		CopyAnchorText(a.text, text);
 		++g_tagCount;
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -388,12 +416,16 @@ void StageHealthBarSeh(const float *pos, float health, float armor, float dist)
 	__try {
 		if (!pos || !gfx::IsValidHealthBarValue(health)) return;
 		gfx::WorldTextAnchor &a = g_hpStaged[g_hpStage.count];
+		g_hpRawPos[g_hpStage.count][0] = pos[0];
+		g_hpRawPos[g_hpStage.count][1] = pos[1];
+		g_hpRawPos[g_hpStage.count][2] = pos[2];
 		a.pos[0] = pos[0];
 		a.pos[1] = pos[1];
 		a.pos[2] = pos[2] + 0.20f + dist * 0.0475f;
 		a.negDeltaPos[0] = a.negDeltaPos[1] = a.negDeltaPos[2] = 0.0f;
 		a.color   = 0xFFFFFFFFu;
 		a.flags   = gfx::kWorldTextFlagHealthBar;
+		a.liveBoneIdx = 0u;
 		a.health  = health;
 		a.armor   = (isfinite(armor) && armor > 0.0f) ? armor : 0.0f;
 		a.text[0] = '\0';
@@ -489,6 +521,21 @@ void FlushHealthBarsSeh()
 					c.frameId = cf; c.used = false;
 					g_tmpCarry[hi].currIdx = static_cast<uint16_t>(ci);
 				}
+				if (HasLocalLivePose()) {
+					uint8_t boneIdx = 0u;
+					const float prevP[3] = { g_hpRawPos[hi][0] + a.negDeltaPos[0],
+					                         g_hpRawPos[hi][1] + a.negDeltaPos[1],
+					                         g_hpRawPos[hi][2] + a.negDeltaPos[2] };
+					const float nd2 = a.negDeltaPos[0] * a.negDeltaPos[0] +
+					                  a.negDeltaPos[1] * a.negDeltaPos[1] +
+					                  a.negDeltaPos[2] * a.negDeltaPos[2];
+					if (MatchLocalVehOccupantPoint(g_hpRawPos[hi])) {
+						a.flags |= gfx::kWorldTextFlagLocalVeh;
+					} else if (MatchLocalPedSimPoint(g_hpRawPos[hi], nd2 > 1e-6f, prevP, boneIdx)) {
+						a.flags |= gfx::kWorldTextFlagLocalPed;
+						a.liveBoneIdx = boneIdx;
+					}
+				}
 			}
 		}
 		const uint32_t sIdx = g_dev->SubmitWorldTextBatch(g_hpStaged, g_hpStage.count);
@@ -509,9 +556,25 @@ void FlushTagsSeh()
 		const uint64_t cf = g_dev->CurrentFrameId();
 		g_recentTagFrame = cf;
 		g_recentTagCount = (g_tagCount < kMaxAnchors) ? g_tagCount : kMaxAnchors;
+		const bool livePoseOn = HasLocalLivePose();
 		for (uint32_t i = 0; i < g_recentTagCount; ++i) {
 			auto &rt = g_recentTags[i];
-			const auto &a = g_tagStaged[i];
+			auto &a = g_tagStaged[i];
+			if (livePoseOn) {
+				uint8_t boneIdx = 0u;
+				const float prevP[3] = { g_tagRawPos[i][0] + a.negDeltaPos[0],
+				                         g_tagRawPos[i][1] + a.negDeltaPos[1],
+				                         g_tagRawPos[i][2] + a.negDeltaPos[2] };
+				const float nd2 = a.negDeltaPos[0] * a.negDeltaPos[0] +
+				                  a.negDeltaPos[1] * a.negDeltaPos[1] +
+				                  a.negDeltaPos[2] * a.negDeltaPos[2];
+				if (MatchLocalVehOccupantPoint(g_tagRawPos[i])) {
+					a.flags |= gfx::kWorldTextFlagLocalVeh;
+				} else if (MatchLocalPedSimPoint(g_tagRawPos[i], nd2 > 1e-6f, prevP, boneIdx)) {
+					a.flags |= gfx::kWorldTextFlagLocalPed;
+					a.liveBoneIdx = boneIdx;
+				}
+			}
 			rt.pos[0] = a.pos[0]; rt.pos[1] = a.pos[1]; rt.pos[2] = a.pos[2];
 			rt.negDelta[0] = a.negDeltaPos[0]; rt.negDelta[1] = a.negDeltaPos[1]; rt.negDelta[2] = a.negDeltaPos[2];
 			rt.prevNegDelta[0] = g_tmpCarry[i].prevNegDelta[0];
@@ -695,6 +758,38 @@ bool TryActivateWorldTextL5(gfx::ProxyD3D11Device9 *dev)
 	LogInfo("WorldTextL5: active (3DLabels=1 NameTags=%d HealthBars=%d ParallelLOS=%d FLA=%d)",
 	        g_hasNameTags ? 1 : 0, g_hasHealthBars ? 1 : 0, SentinelEnv().hasFLA ? 0 : 1, SentinelEnv().hasFLA ? 1 : 0);
 	return true;
+}
+
+void HandoffWorldTextExitCarry(gfx::ProxyD3D11Device9 *dev, int64_t evalQpc)
+{
+	if (!dev || !g_installed || g_wtFramePatchId != dev->CurrentFrameId() || g_wtFrameBatchCount == 0u)
+		return;
+	const uint32_t fseq = dev->CurrentFrameSeq();
+	for (uint32_t bi = 0; bi < g_wtFrameBatchCount; ++bi) {
+		const auto &b = g_wtFrameBatches[bi];
+		uint32_t cnt = 0;
+		gfx::WorldTextAnchor *anchors = dev->GetSubmittedWorldTextSlice(b.sliceIdx, cnt);
+		if (!anchors) continue;
+		const uint32_t n = (cnt < b.count) ? cnt : b.count;
+		for (uint32_t i = 0; i < n; ++i) {
+			auto &a = anchors[i];
+			auto &m = g_wtFrameMetas[b.metaOff + i];
+			float liveP[3]{};
+			bool ok = false;
+			if ((a.flags & gfx::kWorldTextFlagLocalVeh) != 0u) {
+				ok = EvalLocalVehLiveDeltaForPoint(fseq, a.pos, evalQpc, liveP);
+			} else if ((a.flags & gfx::kWorldTextFlagLocalPed) != 0u) {
+				ok = EvalLocalPedLiveDeltaForPoint(fseq, a.liveBoneIdx, a.pos, evalQpc, liveP);
+			}
+			if (ok) {
+				a.negDeltaPos[0] = liveP[0] - a.pos[0];
+				a.negDeltaPos[1] = liveP[1] - a.pos[1];
+				a.negDeltaPos[2] = liveP[2] - a.pos[2];
+				a.flags &= static_cast<uint8_t>(~(gfx::kWorldTextFlagLocalVeh | gfx::kWorldTextFlagLocalPed));
+				m.hasPrevDelta = 0u;
+			}
+		}
+	}
 }
 
 void PatchWorldTextHandoffUPrev(gfx::ProxyD3D11Device9 *dev, float uPrev)

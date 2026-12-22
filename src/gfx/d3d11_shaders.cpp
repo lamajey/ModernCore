@@ -751,6 +751,11 @@ float4 PsBlit(BlitOut inp) : SV_TARGET
 	return g_tex0.Sample(g_smp0, inp.uv);
 }
 
+float4 PsBlitOpaque(BlitOut inp) : SV_TARGET
+{
+	return float4(g_tex0.Sample(g_smp0, inp.uv).rgb, 1.0f);
+}
+
 float4 PsBlitGamma(BlitOut inp) : SV_TARGET
 {
 	float4 c = g_tex0.Sample(g_smp0, inp.uv);
@@ -758,7 +763,7 @@ float4 PsBlitGamma(BlitOut inp) : SV_TARGET
 	float r = g_tex1.SampleLevel(g_smp1, float2(u.r, 0.5f), 0.0f).r;
 	float g = g_tex1.SampleLevel(g_smp1, float2(u.g, 0.5f), 0.0f).g;
 	float b = g_tex1.SampleLevel(g_smp1, float2(u.b, 0.5f), 0.0f).b;
-	return float4(r, g, b, c.a);
+	return float4(r, g, b, 1.0f);
 }
 
 float4 PsSolid(BlitOut inp) : SV_TARGET
@@ -847,7 +852,7 @@ bool FfpShaders::Init(ID3D11Device *dev)
 	const size_t psLen = sizeof(kFfpPsHlsl) - 1;
 	std::vector<uint8_t> psDxbc, psAtMsaaBc, psTexModNoAtBc, psTexModAtBc, psTexModAtMsaaBc, psTexOnlyNoAtBc, psColorNoAtBc;
 	std::vector<uint8_t> psColorAtBc, psTfacNoAtBc, psTfacTexAlphaAtBc, psConstTexAlphaBc, psCarEnvNoAtBc, psCarEnvAtBc;
-	std::vector<uint8_t> blitVsDxbc, blitRectVsDxbc, hudTileVsDxbc, blitPsDxbc, blitGammaPsDxbc, solidPsDxbc, hudCompPsDxbc;
+	std::vector<uint8_t> blitVsDxbc, blitRectVsDxbc, hudTileVsDxbc, blitPsDxbc, blitOpaquePsDxbc, blitGammaPsDxbc, solidPsDxbc, hudCompPsDxbc;
 
 	if (!CompileHlsl(kFfpVsHlsl, vsLen, "VsFfp3D",             "vs_5_0", vs3dDxbc)           ||
 	    !CompileHlsl(kFfpVsHlsl, vsLen, "VsFfpRHW",            "vs_5_0", vsRhwDxbc)          ||
@@ -868,6 +873,7 @@ bool FfpShaders::Init(ID3D11Device *dev)
 	    !CompileHlsl(kFfpPsHlsl, psLen, "VsBlitRect",          "vs_5_0", blitRectVsDxbc)     ||
 	    !CompileHlsl(kFfpPsHlsl, psLen, "VsHudTile",           "vs_5_0", hudTileVsDxbc)      ||
 	    !CompileHlsl(kFfpPsHlsl, psLen, "PsBlit",              "ps_5_0", blitPsDxbc)         ||
+	    !CompileHlsl(kFfpPsHlsl, psLen, "PsBlitOpaque",        "ps_5_0", blitOpaquePsDxbc)   ||
 	    !CompileHlsl(kFfpPsHlsl, psLen, "PsBlitGamma",         "ps_5_0", blitGammaPsDxbc)    ||
 	    !CompileHlsl(kFfpPsHlsl, psLen, "PsSolid",             "ps_5_0", solidPsDxbc)        ||
 	    !CompileHlsl(kFfpPsHlsl, psLen, "PsHudComp",           "ps_5_0", hudCompPsDxbc)) {
@@ -898,6 +904,7 @@ bool FfpShaders::Init(ID3D11Device *dev)
 	    FAILED(dev->CreateVertexShader(hudTileVsDxbc.data(),      hudTileVsDxbc.size(),      nullptr, &vsHudTile))           ||
 	    FAILED(dev->CreateInputLayout(kHudTileElems, 2, hudTileVsDxbc.data(), hudTileVsDxbc.size(), &ilHudTile))             ||
 	    FAILED(dev->CreatePixelShader(blitPsDxbc.data(),          blitPsDxbc.size(),         nullptr, &psBlit))              ||
+	    FAILED(dev->CreatePixelShader(blitOpaquePsDxbc.data(),    blitOpaquePsDxbc.size(),   nullptr, &psBlitOpaque))        ||
 	    FAILED(dev->CreatePixelShader(blitGammaPsDxbc.data(),     blitGammaPsDxbc.size(),    nullptr, &psBlitGamma))         ||
 	    FAILED(dev->CreatePixelShader(solidPsDxbc.data(),         solidPsDxbc.size(),        nullptr, &psSolid))             ||
 	    FAILED(dev->CreatePixelShader(hudCompPsDxbc.data(),       hudCompPsDxbc.size(),      nullptr, &psHudComp))) {
@@ -931,6 +938,7 @@ void FfpShaders::Shutdown()
 	if (vsHudTile)          { vsHudTile->Release();          vsHudTile           = nullptr; }
 	if (ilHudTile)          { ilHudTile->Release();          ilHudTile           = nullptr; }
 	if (psBlit)             { psBlit->Release();             psBlit              = nullptr; }
+	if (psBlitOpaque)       { psBlitOpaque->Release();       psBlitOpaque        = nullptr; }
 	if (psBlitGamma)        { psBlitGamma->Release();        psBlitGamma         = nullptr; }
 	if (psSolid)            { psSolid->Release();            psSolid             = nullptr; }
 	if (psHudComp)          { psHudComp->Release();          psHudComp           = nullptr; }

@@ -75,14 +75,16 @@ struct PresentSchedule {
 };
 
 struct GpuBoundNoReplayState {
-	uint32_t noReplaySimStreak = 0u;
-	uint32_t gpuRecoverStreak  = 0u;
-	bool     active            = false;
+	uint32_t noReplaySimStreak   = 0u;
+	uint32_t gpuRecoverStreak    = 0u;
+	uint32_t deadbandProbeStreak = 0u;
+	bool     active              = false;
 
 	void Reset() {
-		noReplaySimStreak = 0u;
-		gpuRecoverStreak  = 0u;
-		active            = false;
+		noReplaySimStreak   = 0u;
+		gpuRecoverStreak    = 0u;
+		deadbandProbeStreak = 0u;
+		active              = false;
 	}
 
 	bool Update(uint32_t effCfgSimHz, uint32_t cap, float curFps, uint32_t replayExecForSim,
@@ -103,9 +105,10 @@ struct GpuBoundNoReplayState {
 			                         (lastGpuMs <= 0.0f && rtFrameMs <= 0.0f);
 			if (replayExecForSim == 0u && curFps > 1.0f && curFps < static_cast<float>(effCfgSimHz) * 0.94f && gpuOrRtBusy) {
 				if (++noReplaySimStreak >= 12u) {
-					active           = true;
-					gpuRecoverStreak = 0u;
-					outJustEntered   = true;
+					active              = true;
+					gpuRecoverStreak    = 0u;
+					deadbandProbeStreak = 0u;
+					outJustEntered      = true;
 				}
 			} else {
 				noReplaySimStreak = 0u;
@@ -116,10 +119,19 @@ struct GpuBoundNoReplayState {
 			const bool gpuFast    = rtHeadroom && (lastGpuMs <= 0.0f || lastGpuMs < simBudgetMs * 0.78f);
 			const bool fpsUp      = (curFps >= static_cast<float>(effCfgSimHz) * 0.98f) &&
 			                        (rtFrameMs <= 0.0f || rtFrameMs < simBudgetMs * 0.88f);
+			// Escape [0.78, 0.88) * simBudgetMs deadband after 180 Sim frames (#155 80 FPS trap) without disturbing
+			// genuinely RT/GPU-bound (>= 0.88) locks (#51426).
+			const bool inDeadband = (rtFrameMs > 0.0f && rtFrameMs < simBudgetMs * 0.88f) &&
+			                        (lastGpuMs <= 0.0f || lastGpuMs < simBudgetMs * 0.88f);
 			if (gpuFast || fpsUp) {
+				deadbandProbeStreak = 0u;
 				if (++gpuRecoverStreak >= 12u) Reset();
-			} else {
+			} else if (inDeadband) {
 				gpuRecoverStreak = 0u;
+				if (++deadbandProbeStreak >= 180u) Reset();
+			} else {
+				gpuRecoverStreak    = 0u;
+				deadbandProbeStreak = 0u;
 			}
 		}
 		return active;
@@ -320,9 +332,15 @@ struct VsyncLockRecoveryState {
 
 		const float periodMs    = 1000.0f / monHzF;
 		const float hzTol       = (std::max)(1.5f, monHzF * 0.025f);
-		const bool  fpsAtHz     = (fabsf(s.renderFps - monHzF) <= hzTol);
+		const bool  fpsAtFullHz = (fabsf(s.renderFps - monHzF) <= hzTol);
+		const bool  fpsAtFracHz = (s.emaPresMs >= periodMs * 0.70f) &&
+		                          (fabsf(s.renderFps - monHzF * 0.75f) <= hzTol ||
+		                           fabsf(s.renderFps - monHzF * 0.50f) <= hzTol);
+		const bool  fpsAtHz     = fpsAtFullHz || fpsAtFracHz;
 		const bool  gpuNotBound = (s.lastGpuMs <= 0.0f || s.lastGpuMs < periodMs * 0.85f);
-		const bool  waitBlocked = (s.emaPresMs + s.emaPaceWaitMs) >= (std::max)(4.5f, periodMs * 0.30f);
+		const bool  waitBlocked = (s.emaPresMs >= (std::max)(1.0f, periodMs * 0.30f)) ||
+		                          (s.emaPaceWaitMs >= (std::max)(1.5f, periodMs * 0.55f) &&
+		                           (s.lastGpuMs <= 0.0f || s.emaPaceWaitMs > s.lastGpuMs * 1.15f));
 
 		if (!fpsAtHz || !gpuNotBound || !waitBlocked) {
 			lockedWindows = 0u;
@@ -406,12 +424,13 @@ enum class FseModeAction : uint8_t {
 };
 
 struct ExclusiveFullscreenPolicyInput {
-	bool wantConfigFse       = false;
-	bool focused             = false;
-	bool userWindowed        = false;
-	bool crossAdapterDisplay = false;
-	bool swapChainHasTearing = false;
-	bool allowTearing        = false;
+	bool wantConfigFse             = false;
+	bool focused                   = false;
+	bool userWindowed              = false;
+	bool crossAdapterDisplay       = false;
+	bool swapChainHasTearing       = false;
+	bool allowTearing              = false;
+	bool crossAdapterTearingBroken = false;
 };
 
 inline FseModeAction EvaluateExclusiveFullscreenPolicy(const ExclusiveFullscreenPolicyInput &in)
@@ -422,16 +441,18 @@ inline FseModeAction EvaluateExclusiveFullscreenPolicy(const ExclusiveFullscreen
 	// hardware Exclusive Fullscreen cannot physically exist; DXGI SetFullscreenState(TRUE) enters
 	// emulated cross-adapter FSE and forbids DXGI_PRESENT_ALLOW_TEARING, dropping CASO/DirectFlip
 	// throughput (#71159/#77337: 1269 -> 990/781 FPS, 1% low 860 -> 126 FPS, Pres 0.34 -> 1.17 ms).
-	if (in.crossAdapterDisplay && in.swapChainHasTearing && in.allowTearing)
+	// If Stage 2 VSync recovery proved Borderless Flip tearing stayed VSync-locked (#165), permit FSE escalation.
+	if (in.crossAdapterDisplay && in.swapChainHasTearing && in.allowTearing && !in.crossAdapterTearingBroken)
 		return FseModeAction::kKeepBorderlessFlipTearing;
 	return FseModeAction::kEnterExclusiveFullscreen;
 }
 
 // DXGI switches the monitor mode only when real FSE will be entered. When the policy keeps Borderless
 // Flip, the emulated-fullscreen path must switch it, or a non-native window covers only a corner.
-inline bool ExclusiveFullscreenOwnsDisplayMode(bool cfgFse, bool crossAdapterDisplay, bool swapChainHasTearing, bool allowTearing)
+inline bool ExclusiveFullscreenOwnsDisplayMode(bool cfgFse, bool crossAdapterDisplay, bool swapChainHasTearing,
+                                               bool allowTearing, bool crossAdapterTearingBroken = false)
 {
-	return cfgFse && !(crossAdapterDisplay && swapChainHasTearing && allowTearing);
+	return cfgFse && !(crossAdapterDisplay && swapChainHasTearing && allowTearing && !crossAdapterTearingBroken);
 }
 
 inline float UpdateHybridPresentPaceDelayMs(float curDelayMs, float presMs)

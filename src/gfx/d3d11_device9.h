@@ -395,8 +395,15 @@ public:
 		return (p == BringupStage::kComplete) ? m_ownFailStage : p;
 	}
 	bool                 IsRetainedReady() const { return m_presenter.IsRetainedReady(); }
-	FrameDrawStats       LastFrameDrawStats() const { return m_lastStats; }
+	FrameDrawStats       LastFrameDrawStats() const {
+		AcquireSRWLockShared(&m_statsLock);
+		const FrameDrawStats snap = m_lastStats;
+		ReleaseSRWLockShared(&m_statsLock);
+		return snap;
+	}
 	void                 DrainStaticTexUploads() { m_presenter.DrainStaticUploadsSync(); }
+	bool                 ReclaimSurfaceCpuWriteAccess(D11Surface9 *surf, bool needNewAlloc, bool wantZero = false);
+	bool                 ReclaimSurfaceCpuWriteAccessLocked(D11Surface9 *surf, bool needNewAlloc, bool wantZero, bool allowFlushMainCmd);
 	void                 GetDebugSimPhaseQpc(int64_t &prevPresEnd, int64_t &begScene, int64_t &endScene, float &waitSlotMs) const {
 		prevPresEnd = m_dbgPrevPresEndQpc; begScene = m_dbgBeginSceneQpc; endScene = m_dbgEndSceneQpc; waitSlotMs = m_dbgLastWaitSlotMs;
 	}
@@ -637,6 +644,7 @@ private:
 	bool CheckOffscreenStretchRect(D11Surface9 *src, D11Surface9 *dst, FrameCmdBuffer *&outCmd);
 	bool TryReadbackFromOffscreenIso(D11Surface9 *surf, uint32_t w, uint32_t h, uint32_t rbPitch, uint8_t *rbDst,
 	                                 bool &outOk, ReadbackTimes *times);
+	mutable SRWLOCK           m_statsLock = SRWLOCK_INIT;
 	FrameDrawStats            m_curStats{};
 	FrameDrawStats            m_lastStats{};
 
@@ -707,6 +715,7 @@ private:
 	void                     *m_detourReset    = nullptr;
 	void                     *m_detourEndScene = nullptr;
 	void                     *m_lastPluginPresent  = nullptr;
+	void                     *m_lastPluginReset    = nullptr;
 	void                     *m_lastPluginEndScene = nullptr;
 	DeviceDispatch            m_resetDispatch{}, m_presentDispatch{}; // [SimThread]
 	uint32_t                  m_endSceneInternalSeq = 0;
@@ -742,6 +751,7 @@ private:
 			rt->m_offCmdWriteFrame = fid;
 		} else {
 			rt->m_mainCmdWriteFrame = fid;
+			rt->m_cmdWriteSeq = m_curCmd ? m_curCmd->FrameSeq() : 0u;
 			if (rt->OwnerTex()) rt->OwnerTex()->m_mainCmdWriteFrame = fid;
 			if (rt == m_mainColor) m_mainColorDirtyThisFrame = true;
 		}
@@ -769,6 +779,7 @@ private:
 	UINT                      m_blitTmpH   = 0;
 	DXGI_FORMAT               m_blitTmpFmt = DXGI_FORMAT_UNKNOWN;
 	FrameReadbacks            m_dbgReads{}; // [SimThread] Synchronous readbacks, including startup before manual recording.
+	uint64_t                  m_lastSyncedCmdSeq = 0; // [SimThread] Highest main slot sequence already executed for a synchronous readback.
 	int64_t                   m_dbgBeginSceneQpc  = 0;
 	int64_t                   m_dbgEndSceneQpc    = 0;
 	int64_t                   m_dbgPrevPresEndQpc = 0;

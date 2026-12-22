@@ -36,7 +36,17 @@ bool WatchdogAfterMinimize()
 	mc::HangWatchdogWindow neverMinimized;
 	const bool normal = neverMinimized.Observe(kBeat + 7999, kBeat, false) == 0 &&
 	                    neverMinimized.Observe(kBeat + 8000, kBeat, false) == 8000;
-	return startup && suppressed && resumed && tooSoon && stalled && once && recovered && normal;
+
+	// Boot (started=false) uses 25s grace; unfocused (fg=false) uses 20s grace.
+	mc::HangWatchdogWindow bootWin;
+	const bool bootGrace = bootWin.Observe(kBeat + 8000, kBeat, false, false, true) == 0 &&
+	                       bootWin.Observe(kBeat + 24999, kBeat, false, false, true) == 0 &&
+	                       bootWin.Observe(kBeat + 25000, kBeat, false, false, true) == 25000;
+	mc::HangWatchdogWindow bgWin;
+	const bool bgGrace = bgWin.Observe(kBeat + 8000, kBeat, false, true, false) == 0 &&
+	                     bgWin.Observe(kBeat + 19999, kBeat, false, true, false) == 0 &&
+	                     bgWin.Observe(kBeat + 20000, kBeat, false, true, false) == 20000;
+	return startup && suppressed && resumed && tooSoon && stalled && once && recovered && normal && bootGrace && bgGrace;
 }
 
 bool Progress()

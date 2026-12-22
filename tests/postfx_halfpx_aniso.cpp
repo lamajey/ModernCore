@@ -342,6 +342,8 @@ void SuiteB_AdaptiveAnisoAndExecutorBehavior()
 	Check(mc::gfx::ComputeAdaptiveAnisoTarget(1u, 8.5f,  true, 3072u) == 1u, "RX 580 hysteresis band [7..10ms] holds tier 1");
 	Check(mc::gfx::ComputeAdaptiveAnisoTarget(1u, 6.5f,  true, 3072u) == 2u, "RX 580 @ 6.5ms must recover 1->2 (16x AF)");
 	Check(mc::gfx::ComputeAdaptiveAnisoTarget(2u, 5.0f,  true, 2048u) == 1u, "GT 1030 2GB @ 5.0ms steps 2->1 (4x AF)");
+	Check(mc::gfx::ComputeAdaptiveAnisoTarget(2u, 5.0f,  true, 1967u) == 1u, "GT 1030 1967MB @ 5.0ms steps 2->1 (4x AF)");
+	Check(mc::gfx::ComputeAdaptiveAnisoTarget(1u, 9.47f, true, 1967u) == 0u, "GT 1030 1967MB @ 9.47ms steps 1->0 (1x)");
 	Check(mc::gfx::ComputeAdaptiveAnisoTarget(1u, 9.47f, true, 2048u) == 0u, "GT 1030 2GB @ 9.47ms steps 1->0 (1x)");
 	Check(mc::gfx::ComputeAdaptiveAnisoTarget(0u, 5.5f,  true, 2048u) == 1u, "GT 1030 2GB @ 5.5ms recovers 0->1");
 	Check(mc::gfx::ComputeAdaptiveAnisoTarget(1u, 2.5f,  true, 2048u) == 2u, "GT 1030 2GB @ 2.5ms recovers 1->2");

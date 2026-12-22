@@ -196,7 +196,9 @@ const char *DetectGameTagLocal()
 		return "Amazing";
 	if (GetModuleHandleA("clientside.dll") || GetModuleHandleA("cohtml.WindowsDesktop.dll") || GetModuleHandleA("radmir-hudloader.asi"))
 		return "Radmir";
-	if (GetModuleHandleA("arizona.asi") || GetModuleHandleA("_chat.asi") || GetModuleHandleA("cef.asi") || GetModuleHandleA("vorbisHooked.dll"))
+	if (GetModuleHandleA("!EvolveLimits.asi") || GetModuleHandleA("__EvolveClient.asi") || GetModuleHandleA("evolve.asi"))
+		return "Evolve";
+	if (GetModuleHandleA("arizona.asi") || GetModuleHandleA("core.asi") || GetModuleHandleA("_chat.asi") || GetModuleHandleA("_CoreGame.asi"))
 		return "Arizona";
 	if (GetModuleHandleA("samp.dll") || GetModuleHandleA("SAMPFUNCS.asi"))
 		return "SAMP";

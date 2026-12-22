@@ -11,6 +11,8 @@ namespace mc::sim {
 //    jumping, shooting/+C, driving) at PedTick Hz while keeping world renders at SimHz (e.g. 20 Hz) and
 //    D3D11Presenter running uncapped True-3D Replay in parallel.
 bool InstallSubtickEngine();
+bool IsSubtickEngineInstalled();
+bool ShouldInstallSubtickEngine();
 void ShutdownSubtickEngine();
 
 // True while SubtickEngine is actively pacing Sim ticks (DecoupledLoop defers pacing to it).

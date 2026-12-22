@@ -264,6 +264,27 @@ inline float MapSmoothAlphaPose(float rawA)
 	if (rawA <= 0.0f) return 0.0f;
 	return (rawA <= 1.0f) ? rawA : 1.0f;
 }
+
+// Smoothly blend aim-lock weight (0..1 over 25 ms) latched once per RenderThread frame timestamp so ped bones,
+// right-hand weapon attach, and bone-delta queries stay 100% locked (handDrift=0.0cm) while eliminating 0/1 C-bug bone snaps.
+inline float EvalRtAimBlend(int64_t nowQpc, bool aimLock)
+{
+	static int64_t s_lastQpc = 0; // [RenderThread]
+	static float   s_weight  = 0.0f;
+	const float target = aimLock ? 1.0f : 0.0f;
+	if (s_lastQpc == nowQpc) return s_weight;
+	const int64_t fq = GetQpcFreq();
+	if (s_lastQpc == 0 || nowQpc < s_lastQpc || (nowQpc - s_lastQpc) > (fq / 5LL)) {
+		s_weight = target;
+	} else {
+		const float dtMs = static_cast<float>(static_cast<double>(nowQpc - s_lastQpc) * 1000.0 / static_cast<double>(fq));
+		const float step = dtMs / 25.0f;
+		if (s_weight < target) s_weight = (std::min)(target, s_weight + step);
+		else if (s_weight > target) s_weight = (std::max)(target, s_weight - step);
+	}
+	s_lastQpc = nowQpc;
+	return s_weight;
+}
 inline bool InterpRigidPose(const RigidPose &a, const RigidPose &b, float t, RigidPose &out, float maxD2 = 16.0f)
 {
 	const bool ok = InterpRigidPoseFieldsInternal(a.pos, a.quat, a.scale, a.flipped, b.pos, b.quat, b.scale, b.flipped, t, out.pos, out.quat, out.scale, out.flipped, maxD2);
@@ -302,13 +323,7 @@ inline const rw::RwFrame *GetLocalVehRootFrame()
 	if (idx >= 2u) return nullptr;
 	const uint8_t *ped = *reinterpret_cast<const uint8_t *const *>(kPlayersArrayPedAddr + static_cast<size_t>(idx) * 0x190u);
 	if (!ped) return nullptr;
-	const uint8_t *veh = nullptr;
-	if ((*reinterpret_cast<const uint32_t *>(ped + 0x46Cu) & 0x100u) != 0u)
-		veh = *reinterpret_cast<const uint8_t *const *>(ped + 0x58Cu);
-	if (!veh || reinterpret_cast<uintptr_t>(veh) < 0x10000u) {
-		const uint8_t *c = *reinterpret_cast<const uint8_t *const *>(ped + 0x584u);
-		if (c && reinterpret_cast<uintptr_t>(c) >= 0x10000u && (c[0x36u] & 7u) == 2u) veh = c;
-	}
+	const uint8_t *veh = static_cast<const uint8_t *>(ResolveLocalOrSurfVehicle(ped, nullptr));
 	if (!veh || reinterpret_cast<uintptr_t>(veh) < 0x10000u) return nullptr;
 	const auto *rwObj = *reinterpret_cast<const rw::RwObject *const *>(veh + 0x18u);
 	if (!rwObj || reinterpret_cast<uintptr_t>(rwObj) < 0x10000u || !rwObj->parent || reinterpret_cast<uintptr_t>(rwObj->parent) < 0x10000u) return nullptr;
@@ -322,7 +337,7 @@ bool SampleHierarchyWorldPoses(const SkeletonReg &reg, RigidPose *outNodes)
 	rw::RwMatrix atomicLtm{};
 	if (reg.localSpace || reg.noMats) {
 		if (!reg.atomicFrame) return false;
-		const rw::RwMatrix *ltm = ((reg.atomicFrame->object.privateFlags & 0x03u) == 0u)
+		const rw::RwMatrix *ltm = rw::IsFrameLtmClean(reg.atomicFrame)
 			? &reg.atomicFrame->ltm : fnGetLtm(const_cast<rw::RwFrame *>(reg.atomicFrame));
 		if (!ltm) return false;
 		atomicLtm = *ltm;
@@ -354,7 +369,7 @@ bool SampleFramePose(const rw::RwFrame *fr, RigidPose &out)
 {
 	if (!fr || reinterpret_cast<uintptr_t>(fr) < 0x10000u) return false;
 	const auto fnGetLtm = reinterpret_cast<RwFrameGetLtmFn>(mc::gta::kRwFrameGetLtm);
-	const rw::RwMatrix *ltm = ((fr->object.privateFlags & 0x03u) == 0u)
+	const rw::RwMatrix *ltm = rw::IsFrameLtmClean(fr)
 		? &fr->ltm : fnGetLtm(const_cast<rw::RwFrame *>(fr));
 	if (!ltm) return false;
 	MatrixToRigidPose(*ltm, out);
@@ -471,8 +486,10 @@ void AdvanceVehSnapLocked(const RigidPose &veh, int64_t nowQpc, int64_t perQpc, 
 
 bool RegisterLocalPedSkeleton(const void *clump, const rw::RpHAnimHierarchy *hier,
                               const rw::RwFrame *atomicFrame, const rw::RwMatrix *invBind,
-                              uint32_t boneCount, bool localSpace, bool noMats, uint64_t frameId)
+                              uint32_t boneCount, bool localSpace, bool noMats, uint64_t frameId,
+                              bool *outPromoted)
 {
+	if (outPromoted) *outPromoted = false;
 	if (!clump || !hier || !invBind || boneCount == 0u || boneCount > kMaxLocalLiveBones)
 		return false;
 	const uint64_t ibHash = HashInvBind(invBind, boneCount);
@@ -490,6 +507,7 @@ bool RegisterLocalPedSkeleton(const void *clump, const rw::RpHAnimHierarchy *hie
 			} __except (EXCEPTION_EXECUTE_HANDLER) { promoteBody = false; }
 		}
 		if (!promoteBody) return false;
+		if (outPromoted) *outPromoted = true;
 	}
 	if (frameId != 0u) g_reg.lastRegFrameId = frameId;
 	g_reg.clump = clump; g_reg.hier = hier; g_reg.atomicFrame = atomicFrame;
@@ -958,13 +976,16 @@ bool ReadLocalPedLivePose(float *outBones3x4, uint32_t &outBoneCount, int64_t no
 		if (!boneCont) { g_rtBoneGen = curGen; g_rtBonePrevCnt = nBones; memset(g_rtBoneHasDq, 0, sizeof(g_rtBoneHasDq)); }
 	}
 	const bool aimLock = mc::input::Camera1000Hz::Instance().IsRtLocalAiming();
+	const float aimW = EvalRtAimBlend(nowQpc, aimLock);
 	const float tArt = (std::min)(alpha, 1.0f);
+	const float effArt = tArt + (1.0f - tArt) * aimW;
+	const float rootShift = (alpha > 1.0f) ? (alpha - 1.0f) : ((alpha - 1.0f) * aimW);
 	float rootEx[3]{};
-	if (hasPrev) EvalRootShift(g_rtSnap.prevNode[0], g_rtSnap.currNode[0], aimLock ? (alpha - 1.0f) : ((alpha > 1.0f) ? (alpha - 1.0f) : 0.0f), rootEx, g_rtSnap.pedMaxD2);
+	if (hasPrev) EvalRootShift(g_rtSnap.prevNode[0], g_rtSnap.currNode[0], rootShift, rootEx, g_rtSnap.pedMaxD2);
 	float maxBDeg = 0.0f; uint8_t worstB = 0u; bool anyBRev = false, anyBFlip = false;
 	for (uint32_t b = 0; b < nBones; ++b) {
 		RigidPose interp{};
-		if (!aimLock && hasPrev && fabsf(tArt - 1.0f) > 1e-4f) InterpRigidPose(g_rtSnap.prevNode[b], g_rtSnap.currNode[b], tArt, interp, g_rtSnap.pedMaxD2);
+		if (hasPrev && fabsf(effArt - 1.0f) > 1e-4f) InterpRigidPose(g_rtSnap.prevNode[b], g_rtSnap.currNode[b], effArt, interp, g_rtSnap.pedMaxD2);
 		else interp = g_rtSnap.currNode[b];
 		interp.pos[0] += rootEx[0]; interp.pos[1] += rootEx[1]; interp.pos[2] += rootEx[2];
 		if (b == 0u) TrackPoseRt(g_rtTrkPed, interp.pos, nullptr, nowQpc, 0u, alpha, ageMs, 0.0f, g_stPedMaxJumpMm, &g_stPedPosRev, nullptr, nullptr);
@@ -1029,15 +1050,18 @@ bool ReadLocalAttachLiveDeltas(uint32_t frameSeq, LiveAttachBatch &outBatch, int
 	const float alpha = (!mc::input::Camera1000Hz::Instance().LastRtSnapped() && g_rtSnap.hasPrev && perQpc > 0)
 		? MapSmoothAlphaPose(static_cast<float>(static_cast<double>(nowQpc - pubQpc) / static_cast<double>(perQpc))) : 1.0f;
 	const bool aimLock = mc::input::Camera1000Hz::Instance().IsRtLocalAiming();
+	const float aimW = EvalRtAimBlend(nowQpc, aimLock);
 	const float tArt = (std::min)(alpha, 1.0f);
+	const float effArt = tArt + (1.0f - tArt) * aimW;
+	const float rootShift = (alpha > 1.0f) ? (alpha - 1.0f) : ((alpha - 1.0f) * aimW);
 	float rootEx[3]{};
-	if (g_rtSnap.hasPrev) EvalRootShift(g_rtSnap.prevNode[0], g_rtSnap.currNode[0], aimLock ? (alpha - 1.0f) : ((alpha > 1.0f) ? (alpha - 1.0f) : 0.0f), rootEx, g_rtSnap.pedMaxD2);
+	if (g_rtSnap.hasPrev) EvalRootShift(g_rtSnap.prevNode[0], g_rtSnap.currNode[0], rootShift, rootEx, g_rtSnap.pedMaxD2);
 	const float ageMs = static_cast<float>(static_cast<double>(nowQpc - pubQpc) * 1000.0 / static_cast<double>(GetQpcFreq()));
 	for (uint32_t g = 0; g < anc.attachBoneCount; ++g) {
 		const uint32_t bi = anc.attachBoneIdx[g];
 		if (bi >= g_rtSnap.boneCount) { outBatch.deltas[g] = { {}, {}, { 0, 0, 0, 1 } }; continue; }
 		RigidPose live{};
-		if (!aimLock && g_rtSnap.hasPrev && fabsf(tArt - 1.0f) > 1e-4f) InterpRigidPose(g_rtSnap.prevNode[bi], g_rtSnap.currNode[bi], tArt, live, g_rtSnap.pedMaxD2);
+		if (g_rtSnap.hasPrev && fabsf(effArt - 1.0f) > 1e-4f) InterpRigidPose(g_rtSnap.prevNode[bi], g_rtSnap.currNode[bi], effArt, live, g_rtSnap.pedMaxD2);
 		else live = g_rtSnap.currNode[bi];
 		live.pos[0] += rootEx[0]; live.pos[1] += rootEx[1]; live.pos[2] += rootEx[2];
 		if (g_rtSnap.rHandIdx >= 0 && bi == static_cast<uint32_t>(g_rtSnap.rHandIdx)) {
@@ -1132,12 +1156,15 @@ bool ReadLocalPedLiveBoneDeltaOnly(uint32_t frameSeq, uint32_t boneIdx, float ou
 	const float alpha = (!mc::input::Camera1000Hz::Instance().LastRtSnapped() && g_rtSnap.hasPrev && perQpc > 0)
 		? MapSmoothAlphaPose(static_cast<float>(static_cast<double>(nowQpc - pubQpc) / static_cast<double>(perQpc))) : 1.0f;
 	const bool aimLock = mc::input::Camera1000Hz::Instance().IsRtLocalAiming();
+	const float aimW = EvalRtAimBlend(nowQpc, aimLock);
 	const float tArt = (std::min)(alpha, 1.0f);
+	const float effArt = tArt + (1.0f - tArt) * aimW;
+	const float rootShift = (alpha > 1.0f) ? (alpha - 1.0f) : ((alpha - 1.0f) * aimW);
 	float rootEx[3]{};
-	if (g_rtSnap.hasPrev) EvalRootShift(g_rtSnap.prevNode[0], g_rtSnap.currNode[0], aimLock ? (alpha - 1.0f) : ((alpha > 1.0f) ? (alpha - 1.0f) : 0.0f), rootEx, g_rtSnap.pedMaxD2);
+	if (g_rtSnap.hasPrev) EvalRootShift(g_rtSnap.prevNode[0], g_rtSnap.currNode[0], rootShift, rootEx, g_rtSnap.pedMaxD2);
 	const uint32_t bi = (boneIdx < g_rtSnap.boneCount && boneIdx < anc.pedBoneCount) ? boneIdx : 0u;
 	RigidPose live{};
-	if (!aimLock && g_rtSnap.hasPrev && fabsf(tArt - 1.0f) > 1e-4f) InterpRigidPose(g_rtSnap.prevNode[bi], g_rtSnap.currNode[bi], tArt, live, g_rtSnap.pedMaxD2);
+	if (g_rtSnap.hasPrev && fabsf(effArt - 1.0f) > 1e-4f) InterpRigidPose(g_rtSnap.prevNode[bi], g_rtSnap.currNode[bi], effArt, live, g_rtSnap.pedMaxD2);
 	else live = g_rtSnap.currNode[bi];
 	const float dx = (live.pos[0] + rootEx[0]) - anc.capPedBonePos[bi][0];
 	const float dy = (live.pos[1] + rootEx[1]) - anc.capPedBonePos[bi][1];

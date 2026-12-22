@@ -16,7 +16,8 @@
 
 namespace mc::gfx {
 
-bool RetainedGpuRenderer::Init(ID3D11Device *dev, ID3D11DeviceContext *ctx, bool isVirtualGpu, bool isLowEndIgpu)
+bool RetainedGpuRenderer::Init(ID3D11Device *dev, ID3D11DeviceContext *ctx, bool isVirtualGpu,
+                               bool isLowEndIgpu, bool compactTexPool)
 {
 	m_dev = dev; m_ctx = ctx;
 	if (!m_dev || !m_ctx || !m_shaders.Init(m_dev)) return false;
@@ -27,8 +28,8 @@ bool RetainedGpuRenderer::Init(ID3D11Device *dev, ID3D11DeviceContext *ctx, bool
 	m_ringCount         = m_useDefaultSrvRing ? 4u : kRingCount;
 	m_isLowEndIgpu      = isLowEndIgpu;
 	if (isVirtualGpu || isLowEndIgpu) m_anisoTier = 0u;
-	// Use compact Texture2DArray buckets and skip BGRA8 GenerateMips bloat on Intel/low-VRAM iGPUs too (fixes 0x887A0020 TDR on Rodina/Arizona).
-	m_texPool.Init(m_dev, m_ctx, isVirtualGpu || isLowEndIgpu);
+	// Use compact Texture2DArray buckets on Intel/low-VRAM iGPUs (including 128 MB Iris Xe/UHD) to prevent 0x887A0020 TDR & 60ms AllocBucket spikes.
+	m_texPool.Init(m_dev, m_ctx, isVirtualGpu || isLowEndIgpu || compactTexPool);
 
 	// Default-pool Mega-VB (32 MB) + Mega-IB (16 MB): zero persistent CPU VA.
 	// BindFlags + ALLOW_RAW_VIEWS enable ByteAddressBuffer vertex/index pulling for GPU Super-Bucket Mega-Draw.
@@ -396,6 +397,7 @@ void RetainedGpuRenderer::BeginFrame(uint32_t frameSeq, bool isReplay, float sub
 	if (isReplay && m_curHasLiveView && !m_recordingReplayCl) ApplyLiveLocalMotionOverrides();
 	if (!isReplay) {
 		++m_cullFrameCnt;
+		++m_hiZFrameCounter;
 		m_ringIdx = (m_ringIdx + 1u) % m_ringCount;
 		ResetMotionDeltas();
 		if (!m_deferredEvicts.empty()) { for (uint64_t k : m_deferredEvicts) m_texPool.Evict(k); m_deferredEvicts.clear(); }

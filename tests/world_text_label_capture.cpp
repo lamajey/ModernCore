@@ -11,6 +11,7 @@ public:
 	uint64_t frame = 1;
 	uint32_t hpSubmitted = 0;
 	uint64_t CurrentFrameId() const { return frame; }
+	uint32_t CurrentFrameSeq() const { return static_cast<uint32_t>(frame); }
 	bool GetLast3DEyePos(float *) const { return true; }
 	WorldTextAnchor *GetSubmittedWorldTextSlice(uint32_t, uint32_t &) { return nullptr; }
 	uint32_t SubmitWorldTextBatch(const WorldTextAnchor *anchors, uint32_t count,
@@ -45,6 +46,12 @@ public:
 namespace mc::retained {
 MotionTracker::MotionTracker() = default;
 MotionTracker &MotionTracker::Instance() { static MotionTracker mt; return mt; }
+bool HasLocalLivePose() { return false; }
+bool MatchLocalVehOccupantPoint(const float[3]) { return false; }
+bool MatchLocalVehPoint(const float[3]) { return false; }
+bool MatchLocalPedSimPoint(const float[3], bool, const float[3], uint8_t &) { return false; }
+bool EvalLocalVehLiveDeltaForPoint(uint32_t, const float[3], int64_t, float[3]) { return false; }
+bool EvalLocalPedLiveDeltaForPoint(uint32_t, uint32_t, const float[3], int64_t, float[3]) { return false; }
 }
 
 namespace mc {

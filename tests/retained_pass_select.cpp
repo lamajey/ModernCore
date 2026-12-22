@@ -112,6 +112,21 @@ int main()
 		}
 	}
 
+	// #169: Dual-Pass Transparency (core.asi / SkyGFX) & WantsRetainedAlphaTest (4521211 foliage fix).
+	Check(WantsRetainedAlphaTest(true, true), "translucent + alphaFuncActive enables alpha test");
+	Check(!WantsRetainedAlphaTest(true, false), "translucent without alphaFuncActive skips alpha test");
+	Check(!WantsRetainedAlphaTest(false, true), "opaque draw never enables alpha test");
+	Check(NeedsDualPassAlpha(Make(false, true, true, true, true, false, 255u), true, 0u),
+	      "dual-pass mod splits vertex-alpha prelit cutout draw");
+	Check(NeedsDualPassAlpha(Make(true, false, false, true, true, false, 255u), true, 20u),
+	      "dual-pass mod splits low-ALPHAREF texture-alpha cutout draw");
+	Check(!NeedsDualPassAlpha(Make(true, false, false, true, false, false, 255u), true, 140u),
+	      "high-ALPHAREF (140) foliage cutout does not split");
+	Check(!NeedsDualPassAlpha(Make(false, true, true, true, true, false, 255u), false, 0u),
+	      "without dual-pass mod, cutout stays single pass");
+	Check(!NeedsDualPassAlpha(Make(false, true, true, true, true, true, 255u), true, 0u),
+	      "car pipe never splits dual-pass");
+
 	if (g_failures) {
 		printf("[retained_pass_select] %d failure(s)\n", g_failures);
 		return 1;

@@ -84,6 +84,8 @@ Camera1000Hz &Camera1000Hz::Instance() { static Camera1000Hz s; return s; }
 namespace retained {
 bool HasLocalLivePose() { return false; }
 bool HasLocalLivePoseForFrame(uint32_t) { return false; }
+bool ReadLocalVehicleLiveDeltaOnly(uint32_t, LiveRigidDelta &, int64_t) { return false; }
+bool ReadLocalPedLiveBoneDeltaOnly(uint32_t, uint32_t, float[3], int64_t) { return false; }
 bool EvalLocalVehLiveDeltaForPoint(uint32_t, const float *, int64_t, float *) { return false; }
 bool EvalLocalPedLiveDeltaForPoint(uint32_t, uint32_t, const float *, int64_t, float *) { return false; }
 } // namespace retained
@@ -96,8 +98,10 @@ void ShaderCacheFlush() {}
 
 // Minimal no-op stubs for auxiliary renderers not exercised by RHW radar tests.
 void TexArrayPool::Shutdown() {}
+ID3D11ShaderResourceView *TexArrayPool::BuildMippedCopy(ID3D11ShaderResourceView *, uint32_t, uint32_t) { return nullptr; }
+void D11Texture9::DropWorldMips(bool) {}
 void TexArrayPool::SetMipGenPipeline(ID3D11VertexShader *, ID3D11PixelShader *, ID3D11SamplerState *, ID3D11BlendState *, ID3D11DepthStencilState *, ID3D11RasterizerState *) {}
-bool RetainedGpuRenderer::Init(ID3D11Device *, ID3D11DeviceContext *, bool, bool) { return false; }
+bool RetainedGpuRenderer::Init(ID3D11Device *, ID3D11DeviceContext *, bool, bool, bool) { return false; }
 void RetainedGpuRenderer::Shutdown() {}
 void RetainedGpuRenderer::SetNextBatchRawEnv(const RetainedFrameEnv &, bool) {}
 void RetainedGpuRenderer::BeginReplayClRecord() {}
@@ -125,9 +129,11 @@ void RetainedGpuRenderer::ExecuteIm3DBatch(const RetainedFrameEnv &, const World
 bool WorldTextGpuRenderer::Init(ID3D11Device *, bool) { return false; }
 void WorldTextGpuRenderer::Shutdown() {}
 void WorldTextGpuRenderer::Draw(ID3D11DeviceContext *, const D3DMATRIX &, const D3DMATRIX &, uint32_t, uint32_t,
-	                            const WorldTextAnchor *, uint32_t, float, uint64_t, bool, bool *, bool *, const char *) {}
+	                            const WorldTextAnchor *, uint32_t, float, uint64_t, bool, bool *, bool *, const char *,
+	                            const WorldTextLiveMotion *) {}
 void WorldTextGpuRenderer::UpdateReplayClCb(ID3D11DeviceContext *, const D3DMATRIX &, const D3DMATRIX &,
-                                            uint32_t, uint32_t, float, uint32_t *) {}
+                                            uint32_t, uint32_t, float, uint32_t *, const WorldTextLiveMotion *) {}
+uint32_t WorldTextGpuRenderer::PedBoneSlots(uint8_t[4]) const { return 0u; }
 
 bool HbaoPass::Init(ID3D11Device *) { return false; }
 void HbaoPass::Shutdown() {}

@@ -12,6 +12,7 @@
 #include "motion_tracker.h"
 #include "ped_attach_lock.h"
 #include "ped_skin_batch.h"
+#include "ped_skin_pack.h"
 #include "world2d_anchors.h"
 #include "../core/config.h"
 #include "../core/debug_diag.h"
@@ -122,7 +123,7 @@ void SampleRwLightsNoSeh(RwLightSnap &out)
 		}
 		if (pDir->object.object.parent) {
 			auto *lFr = static_cast<rw::RwFrame *>(pDir->object.object.parent);
-			const rw::RwMatrix *lLtm = ((lFr->object.privateFlags & 0x03u) == 0u) ? &lFr->ltm : fnGetLtm(lFr);
+			const rw::RwMatrix *lLtm = rw::IsFrameLtmClean(lFr) ? &lFr->ltm : fnGetLtm(lFr);
 			if (lLtm) {
 				out.dir[0] = lLtm->at.x;
 				out.dir[1] = lLtm->at.y;
@@ -140,7 +141,7 @@ void SampleRwLightsNoSeh(RwLightSnap &out)
 		    !(l->object.object.flags & rw::kRpLightAtomicsFlag) || !l->object.object.parent)
 			continue;
 		auto *fr = static_cast<rw::RwFrame *>(l->object.object.parent);
-		const rw::RwMatrix *lm = ((fr->object.privateFlags & 0x03u) == 0u) ? &fr->ltm : fnGetLtm(fr);
+		const rw::RwMatrix *lm = rw::IsFrameLtmClean(fr) ? &fr->ltm : fnGetLtm(fr);
 		const float w = (std::max)((std::max)(l->color.r, l->color.g), l->color.b);
 		if (!lm || !(w > 0.0f)) continue;
 		sumDir[0] += w * lm->at.x; sumDir[1] += w * lm->at.y; sumDir[2] += w * lm->at.z; wSum += w;
@@ -469,8 +470,20 @@ bool TryCaptureBuildingAtomic(rw::RpAtomic *atomic, uint32_t geomFlags, bool isD
 			DebugSessionRecordVertexAlphaDraw(BlendsVertexAlpha(passIn) ? 1u : 2u);
 		}
 		const bool isTranslucent = IsTranslucentDraw(passIn);
-		// Respect D3DRS_ALPHATESTENABLE so smooth vertex-alpha gradients don't hit hard discard on stale ALPHAREF (#169).
-		const bool rwAlphaTest   = isTranslucent && rs.alphaTest;
+		// Restore alphaFuncActive for vanilla foliage cutouts (reverts 4521211 regression) while supporting
+		// GPU-native PS2/SkyGFX/core.asi Dual-Pass Transparency when 0x005DA6A0/0x005DA6A5 is hooked (#169).
+		const bool rwAlphaTest   = WantsRetainedAlphaTest(isTranslucent, rs.alphaFuncActive);
+		static bool     s_dualPassMod = false;
+		static uint64_t s_dualPassChk = UINT64_MAX;
+		const uint64_t  curFidDual    = g_dev->CurrentFrameId();
+		if (s_dualPassChk == UINT64_MAX || (curFidDual != s_dualPassChk && (curFidDual & 255ull) == 0ull)) {
+			s_dualPassChk = curFidDual;
+			uint8_t b0 = 0u, b5 = 0u;
+			const bool h0 = SafeReadBytes(reinterpret_cast<const void *>(0x005DA6A0u), &b0, 1) && (b0 == 0xE9u || b0 == 0xE8u);
+			const bool h5 = SafeReadBytes(reinterpret_cast<const void *>(0x005DA6A5u), &b5, 1) && (b5 == 0xE9u || b5 == 0xE8u);
+			s_dualPassMod = h0 || h5;
+		}
+		const bool doDualPass = NeedsDualPassAlpha(passIn, s_dualPassMod, rs.alphaRef);
 
 		if (pTex) flags |= 1u;
 		if (hasPrelit) {
@@ -478,10 +491,10 @@ bool TryCaptureBuildingAtomic(rw::RpAtomic *atomic, uint32_t geomFlags, bool isD
 			if (usesDn) flags |= 2u;
 		}
 		if (isLit) { flags |= 4u; if (usePackedLight) flags |= 262144u; }
-		if (rwAlphaTest) flags |= 8u;
+		if (rwAlphaTest || doDualPass) flags |= 8u;
 		if (rs.fogEnable) flags |= 16u;
 		item.flags       = flags;
-		item.alphaRef    = rs.alphaRefF;
+		item.alphaRef    = doDualPass ? kDualPassAlphaThreshold : rs.alphaRefF;
 		item.sortOrder   = g_sortSeq++;
 		item.persistSlot = HashPersistSlot(atomic, m);
 		item.cullMode    = cullCode;
@@ -500,11 +513,20 @@ bool TryCaptureBuildingAtomic(rw::RpAtomic *atomic, uint32_t geomFlags, bool isD
 			item.pass  = mc::gfx::RetainedPass::Transparent; item.flags |= 64u;
 		} else if (passKind == DrawPassKind::Cutout) {
 			item.pass  = mc::gfx::RetainedPass::AlphaCutout; item.flags |= 64u;
+			if (doDualPass) {
+				// Pass 2: soft alpha < 128/255 rendered in Transparent pass (ZWrite=0, bit 19 AlphaTestLess).
+				mc::gfx::RetainedDrawSubmit soft = item;
+				soft.pass      = mc::gfx::RetainedPass::Transparent;
+				soft.flags     = (item.flags & ~8u) | 64u | 524288u;
+				soft.alphaRef  = kDualPassAlphaThreshold;
+				soft.sortOrder = g_sortSeq++;
+				draws.PushUninitialized() = soft;
+			}
 		} else {
 			item.pass  = mc::gfx::RetainedPass::SolidOpaque; item.flags &= ~8u;
 		}
 
-		if ((item.flags & 4u) != 0u) atomicHasLit = true;
+		if ((flags & 4u) != 0u) atomicHasLit = true;
 	}
 	rollback.armed = false;
 	if (usesDn && draws.size() > startCount) g_pendingDn.Capture(dn);
@@ -552,7 +574,7 @@ bool TryCaptureSeh(rw::RpAtomic *atomic, uint32_t flags, bool isDn, bool isBuild
 		return TryCaptureBuildingAtomic(atomic, flags, isDn, isBuildingPipe, isCarPipe, isMatFxPipe);
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		if (++g_sehFaults >= 3)
-			SentinelStepDown("LeafCapture SEH fault threshold -> L2 passthrough");
+			SentinelStepDownTo(DegradeLevel::kL2Passthrough, "LeafCapture SEH fault threshold -> L2 passthrough");
 		return false;
 	}
 }
@@ -735,12 +757,16 @@ void *__cdecl hkRpClumpRender(void *clump)
 	++g_inClumpRender; void *ret = g_origClumpRender(clump); --g_inClumpRender; return ret;
 }
 
-bool TryCaptureSkinnedSeh(rw::RpAtomic *atomic)
+bool TryCaptureSkinnedSeh(void *self, rw::RpAtomic *atomic)
 {
 	if (!g_dev || !g_skinBatch || !ShouldCaptureSkinnedPed(g_cfg.retainedDynamic, SentinelLevel()) || !atomic ||
-	    !g_dev->IsRenderingToMainTarget())
+	    !g_dev->IsRenderingToMainTarget() || g_dev->HasCustomShadersBound())
 		return false;
 	__try {
+		if (self) {
+			const auto *privData = *reinterpret_cast<const uintptr_t *const *>(static_cast<const uint8_t *>(self) + 0x14);
+			if (!AreSkinPipelineCallbacksStock(privData)) return false;
+		}
 		if (!atomic->geometry) return false;
 		static int32_t s_atmOff = 0, s_geomOff = 0;
 		if (s_atmOff <= 0 || s_geomOff <= 0) {
@@ -754,7 +780,7 @@ bool TryCaptureSkinnedSeh(rw::RpAtomic *atomic)
 		if (!g_skinBatch->HasPending()) FlushIm3DBatch();
 		return g_skinBatch->CaptureSkinnedAtomic(g_dev, atomic, skin, hier);
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
-		if (++g_sehFaults >= 3) SentinelStepDown("SkinnedCapture SEH fault threshold -> L2 passthrough");
+		if (++g_sehFaults >= 3) SentinelStepDownTo(DegradeLevel::kL2Passthrough, "SkinnedCapture SEH fault threshold -> L2 passthrough");
 		return false;
 	}
 }
@@ -796,7 +822,7 @@ void ValidatePrelightInstanceSeh(const void *node, const rw::RpGeometry &geom)
 			meshSerial   = geom.mesh->serialNum;
 		}
 	} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-		if (++g_sehFaults == 3) SentinelStepDown("Invalid native prelight entries -> L2 passthrough");
+		if (++g_sehFaults == 3) SentinelStepDownTo(DegradeLevel::kL2Passthrough, "Invalid native prelight entries -> L2 passthrough");
 		return;
 	}
 	if (reason == PrelightSkip::ForeignCallbacks || reason == PrelightSkip::ForeignEntry) {
@@ -916,7 +942,7 @@ int32_t __cdecl hkSkinD3D9AtomicAllInOneNode(void *self, const rw::RxPipelineNod
 {
 	auto *atomic = (params && params->dataParam) ? static_cast<rw::RpAtomic *>(params->dataParam) : nullptr;
 	if (atomic) {
-		const bool captured = TryCaptureSkinnedSeh(atomic);
+		const bool captured = TryCaptureSkinnedSeh(self, atomic);
 		if (g_manualTrace.load(std::memory_order_relaxed) && g_dev) {
 			auto &stats = g_dev->SkinCaptureStats();
 			if (captured) ++stats.accepted;

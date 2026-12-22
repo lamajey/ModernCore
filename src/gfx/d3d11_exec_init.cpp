@@ -36,14 +36,14 @@ ID3D11Buffer *CreateDynCB(ID3D11Device *dev, UINT bytes)
 }
 
 bool DetectVirtualWddmGpu(ID3D11Device *dev, D3D11Executor::HybridCheckFn hybridCheckFn, void *hybridCheckUser,
-                          uint32_t &outVid, uint32_t &outVramMb, LUID &outLuid, bool &outHasOut, bool &outHybrid)
+                          uint32_t &outVid, uint32_t &outDid, uint32_t &outVramMb, LUID &outLuid, bool &outHasOut, bool &outHybrid)
 {
-	IDXGIDevice *dd = nullptr; IDXGIAdapter *ad = nullptr; bool virt = false; outVid = 0u; outVramMb = 0u; outLuid = LUID{ 0u, 0 }; outHasOut = false; outHybrid = false;
+	IDXGIDevice *dd = nullptr; IDXGIAdapter *ad = nullptr; bool virt = false; outVid = 0u; outDid = 0u; outVramMb = 0u; outLuid = LUID{ 0u, 0 }; outHasOut = false; outHybrid = false;
 	if (dev && SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dd))) && dd) {
 		if (SUCCEEDED(dd->GetAdapter(&ad)) && ad) {
 			DXGI_ADAPTER_DESC d{};
 			if (SUCCEEDED(ad->GetDesc(&d))) {
-				outVid = static_cast<uint32_t>(d.VendorId); outVramMb = static_cast<uint32_t>(d.DedicatedVideoMemory >> 20u); outLuid = d.AdapterLuid;
+				outVid = static_cast<uint32_t>(d.VendorId); outDid = static_cast<uint32_t>(d.DeviceId); outVramMb = static_cast<uint32_t>(d.DedicatedVideoMemory >> 20u); outLuid = d.AdapterLuid;
 				virt = (d.VendorId == 0x1414u || d.VendorId == 0x1AB8u || d.VendorId == 0x5404C42u ||
 				        d.VendorId == 0x15ADu || d.VendorId == 0x80EEu || wcsstr(d.Description, L"Parallels") ||
 				        wcsstr(d.Description, L"VMware") || wcsstr(d.Description, L"VirtualBox") || wcsstr(d.Description, L"Basic Render"));
@@ -51,8 +51,8 @@ bool DetectVirtualWddmGpu(ID3D11Device *dev, D3D11Executor::HybridCheckFn hybrid
 				LUID dispLuid{};
 				outHybrid = hybridCheckFn ? hybridCheckFn(hybridCheckUser, d.AdapterLuid, virt, outVramMb, outHasOut, &dispLuid)
 				                          : (!virt && !outHasOut && (outVramMb >= 512u));
-				LogInfo("Adapter: %ls (vid=0x%04X vram=%uMB FL=0x%X hybrid=%d)", d.Description, static_cast<unsigned>(outVid),
-				        static_cast<unsigned>(outVramMb), static_cast<unsigned>(dev->GetFeatureLevel()), outHybrid ? 1 : 0);
+				LogInfo("Adapter: %ls (vid=0x%04X did=0x%04X vram=%uMB FL=0x%X hybrid=%d)", d.Description, static_cast<unsigned>(outVid),
+				        static_cast<unsigned>(outDid), static_cast<unsigned>(outVramMb), static_cast<unsigned>(dev->GetFeatureLevel()), outHybrid ? 1 : 0);
 				if (outHybrid)
 					LogInfo("AdapterTopology: cross-adapter display detected (renderLUID=%08lX:%08lX dispLUID=%08lX:%08lX hasOut=%d)",
 					        static_cast<unsigned long>(d.AdapterLuid.HighPart), static_cast<unsigned long>(d.AdapterLuid.LowPart),
@@ -63,6 +63,13 @@ bool DetectVirtualWddmGpu(ID3D11Device *dev, D3D11Executor::HybridCheckFn hybrid
 		dd->Release();
 	}
 	return virt;
+}
+
+bool IsModernIntelGen12Plus(uint32_t did)
+{
+	const uint32_t hi = did & 0xFF00u;
+	return hi == 0x9A00u || hi == 0x4600u || hi == 0xA700u || hi == 0x7D00u ||
+	       hi == 0x6400u || hi == 0x5600u || hi == 0xE200u;
 }
 
 } // namespace
@@ -82,8 +89,8 @@ bool D3D11Executor::Init(ID3D11Device *dev, ID3D11DeviceContext *ctx, HybridChec
 	D3D11_BUFFER_DESC fzd{ sizeof(kFogZero), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
 	D3D11_SUBRESOURCE_DATA fzs{ kFogZero, 0, 0 };
 	m_dev->CreateBuffer(&fzd, &fzs, &m_cbPsFogOff);
-	uint32_t adVid = 0u, adVramMb = 0u; bool adHybrid = false;
-	m_isVirtualGpu  = DetectVirtualWddmGpu(m_dev, hybridCheckFn, hybridCheckUser, adVid, adVramMb, m_adapterLuid, m_adapterHasOutputs, adHybrid);
+	uint32_t adVid = 0u, adDid = 0u, adVramMb = 0u; bool adHybrid = false;
+	m_isVirtualGpu  = DetectVirtualWddmGpu(m_dev, hybridCheckFn, hybridCheckUser, adVid, adDid, adVramMb, m_adapterLuid, m_adapterHasOutputs, adHybrid);
 	m_isHybridGpu.store(adHybrid, std::memory_order_relaxed);
 	m_adapterVid    = adVid; m_adapterVramMb = adVramMb; m_isAppleMetal = (adVid == 0x106Bu);
 	m_isDiscreteGpu = !m_isVirtualGpu && (adVramMb >= 1024u) && (m_dev->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0);
@@ -211,11 +218,17 @@ bool D3D11Executor::Init(ID3D11Device *dev, ID3D11DeviceContext *ctx, HybridChec
 	// On virtual WDDM GPUs (Parallels/VMware) and Apple Metal (DXMT), use safe 2-slot D3D11_USAGE_DEFAULT SRV rings;
 	// on Wine's legacy OpenGL wined3d.dll or legacy Intel HD FL 11.0 <=64MB (0x887A0020 TDR on 227MB Mega-VB/CS UAV),
 	// skip RetainedGpu while leaving discrete FL 11.0 hardware GPUs untouched.
-	m_isLowEndIgpu = !m_isDiscreteGpu && (adVid == 0x8086u || adVramMb < 512u);
+	const bool modernIntelGfx = (adVid == 0x8086u) && (m_dev->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1) &&
+	                            IsModernIntelGen12Plus(adDid);
+	m_isLowEndIgpu = !m_isDiscreteGpu && !modernIntelGfx && (adVid == 0x8086u || adVramMb < 512u);
 	if (m_isLowEndIgpu) m_anisoTier = 0u;
+	// Intel 128 MB FL 11.1 iGPUs (Iris Xe / UHD) and low-VRAM AMD APUs hit 0x887A0020 TDR / 60-75ms AllocBucket
+	// stalls under 32-bit VA pressure when TexArrayPool allocates 256-512 slice buckets: force compact buckets on
+	// every non-discrete <=256 MB iGPU without disabling RetainedGpu or touching discrete FL 11.0 hardware GPUs.
+	const bool compactTexPool = m_isLowEndIgpu || (!m_isDiscreteGpu && adVramMb <= 256u);
 	const bool skipRetainedLegacyIntel = (adVid == 0x8086u && m_dev->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_1 && adVramMb <= 64u);
 	m_retainedReady = !IsD3d11UsingWineD3d() && !skipRetainedLegacyIntel &&
-	                  m_retained.Init(m_dev, m_ctx, m_isVirtualGpu || m_isAppleMetal, m_isLowEndIgpu);
+	                  m_retained.Init(m_dev, m_ctx, m_isVirtualGpu || m_isAppleMetal, m_isLowEndIgpu, compactTexPool);
 	if (m_retainedReady) m_retained.SetMipGenPipeline(m_shaders.vsBlit, m_shaders.psBlit, m_blitPointSmp, m_blitBlend, m_blitDs, m_blitRast); m_worldText.Init(m_dev, m_isVirtualGpu || m_isAppleMetal);
 	m_hbao.Init(m_dev);
 	m_world2d.Init(m_dev);

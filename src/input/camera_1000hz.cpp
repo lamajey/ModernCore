@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "camera_1000hz.h"
+#include "cam_target_smooth_patch.h"
 #include "camera_mode.h"
 #include "raw_input_thread.h"
 #include "../core/local_live_pose_iface.h"
@@ -284,6 +285,7 @@ bool Camera1000Hz::Install()
 	const float zero = 0.0f;
 	PatchBytes(gta::kCamClampRot,   nullptr, &zero, 4);
 	PatchBytes(gta::kCamClampTrans, nullptr, &zero, 4);
+	InstallCamTargetSmoothFix();
 
 	m_yPatchedToX = false;
 	const uint8_t *scan = reinterpret_cast<const uint8_t *>(0x00522240u);
@@ -314,6 +316,7 @@ bool Camera1000Hz::Install()
 
 void Camera1000Hz::Shutdown()
 {
+	RestoreCamTargetSmoothFix();
 	m_installed = false;
 	m_cacheGen.fetch_add(1u, std::memory_order_release);
 }
@@ -547,6 +550,13 @@ void Camera1000Hz::PublishSimView(const D3DMATRIX &simView, const D3DMATRIX &sim
 
 	const bool sameTarget = m_hasPrev && (probe.targetEnt != nullptr) && (probe.targetEnt == m_prevTargetEnt);
 	const bool sameMode   = sameTarget && (next.mode == m_prevMode);
+	// Detect local ped seated in OR surfing on a moving vehicle (e.g. Bobcat bed #166) even when camera mode is 4/53.
+	next.vehicleAttached = IsVehicleTarget(next.mode);
+	if (!next.vehicleAttached && IsGta10US()) {
+		void *lp = nullptr;
+		if (SafeReadBytes(reinterpret_cast<const void *>(0x00B6F5F0u), &lp, sizeof(lp)) && lp)
+			next.vehicleAttached = (mc::retained::ResolveLocalOrSurfVehicle(lp, nullptr) != nullptr);
+	}
 	// Smooth 3rd-person aim enter/exit (MODE_FOLLOWPED 4 <-> MODE_AIMWEAPON 53) on the same ped is continuous
 	// in GTA:SA (camera glides to shoulder & FOV zooms 70 <-> 55): never snap/freeze for a full Sim tick!
 	const bool smoothAimBlend = sameTarget && !next.isFirstPerson && !m_prevSnap.isFirstPerson &&
@@ -569,7 +579,7 @@ void Camera1000Hz::PublishSimView(const D3DMATRIX &simView, const D3DMATRIX &sim
 		// Snap only on genuine teleports (speed-aware), unexplained >150deg cuts, flipRight, or real mode/target switches.
 		const bool hardJustSwitched = probe.justSwitched && !smoothAimBlend && (!sameMode || (dYawAbs > 1.35f && abs(m_tickConsumedDx) < 4) || dLoc2 > 6.25f);
 		const float expYaw = (!m_prevSnap.mouseIgnored && abs(m_tickConsumedDx) >= 8) ? (static_cast<float>(m_tickConsumedDx) * m_prevSnap.scaleYaw * ((m_prevSnap.fovScale > 0.05f) ? m_prevSnap.fovScale : next.fovScale) * m_prevSnap.liveMouseGain) : 0.0f;
-		if (ShouldSnapCameraPosition(dx * dx + dy * dy + dz * dz, simDtMs, next.mode, probe.targetRoot, snappedVehicle))
+		if (ShouldSnapCameraPosition(dx * dx + dy * dy + dz * dz, simDtMs, next.mode, probe.targetRoot, snappedVehicle, next.vehicleAttached))
 			snapMask |= 0x01u;
 		if (fabsf(WrapPi((next.currYaw - m_prevSnap.currYaw) - expYaw)) > 2.62f || (dYawAbs > 1.30f && abs(m_tickConsumedDx) < 8)) snapMask |= 0x02u;
 		if (dPitAbs > 1.8f) snapMask |= 0x04u; if (next.flipRight != m_prevSnap.flipRight) snapMask |= 0x08u;
@@ -588,7 +598,7 @@ void Camera1000Hz::PublishSimView(const D3DMATRIX &simView, const D3DMATRIX &sim
 	float uPrev = 0.0f;
 	if (!next.snapped && !m_prevSnap.snapped && m_prevSnap.publishQpc > 0 && m_prevSnap.simPeriodQpc > 0) {
 		const float prevA = MapSmoothAlpha(static_cast<float>(static_cast<double>(originQpc - m_prevSnap.publishQpc) / static_cast<double>(m_prevSnap.simPeriodQpc)));
-		uPrev = (std::clamp)(1.0f - prevA, -0.35f, 0.98f);
+		uPrev = (std::clamp)(1.0f - prevA, 0.0f, 0.98f);
 	}
 	m_worldHandoff.Update(uPrev, dt, onTargetHi, freqLi.QuadPart);
 	const int16_t targetMode = (next.hasTarget && m_prevSnap.hasTarget) ? m_prevSnap.mode : 0;
@@ -597,7 +607,8 @@ void Camera1000Hz::PublishSimView(const D3DMATRIX &simView, const D3DMATRIX &sim
 	if (!next.snapped && m_hasPrev && prevPubQpc > 0) {
 		const int64_t maxSpan = (std::min)(maxValidDt, usePeriod * 2LL);
 		const int64_t prevSpan = (m_prevSpanQpc > 0) ? m_prevSpanQpc : m_prevSnap.simPeriodQpc;
-		spanQpc = WorldTravelSpanQpc(targetMode, dt, prevTickQpc, m_prevWorldTickQpc, targetU, prevSpan, nomPeriod / 2, maxSpan);
+		spanQpc = WorldTravelSpanQpc(targetMode, dt, prevTickQpc, m_prevWorldTickQpc, targetU, prevSpan, nomPeriod / 2, maxSpan,
+		                             next.vehicleAttached || m_prevSnap.vehicleAttached);
 		if (usePeriod != nomPeriod || spanQpc > onTargetHi) {
 			const int64_t minP = static_cast<int64_t>(static_cast<double>(spanQpc) / 1.25);
 			if (minP > next.simPeriodQpc) next.simPeriodQpc = minP;
@@ -616,7 +627,7 @@ void Camera1000Hz::PublishSimView(const D3DMATRIX &simView, const D3DMATRIX &sim
 	if (next.hasTarget) {
 		if (!next.snapped && m_prevSnap.hasTarget) {
 			InterpolateCameraTarget(m_prevSnap.mode, m_prevSnap.prevTargetPos, m_prevSnap.currTargetPos, targetU, next.prevTargetPos);
-			const float uPrevLoc = (std::clamp)(uPrev, -0.25f, 0.98f);
+			const float uPrevLoc = (std::clamp)(uPrev, 0.0f, 0.98f);
 			for (int i = 0; i < 3; ++i)
 				next.localOffPrev[i]  = m_prevSnap.localOffCurr[i]  + uPrevLoc * (m_prevSnap.localOffPrev[i]  - m_prevSnap.localOffCurr[i]);
 		} else {
@@ -771,7 +782,7 @@ void Camera1000Hz::PublishSimView(const D3DMATRIX &simView, const D3DMATRIX &sim
 			if (!clickHasLive) {
 				const bool useClkSub = m_subCamUsed && m_subLast.valid && m_subLast.publishQpc > 0 && m_subLast.periodQpc > 0 && clickQpc >= m_subLast.publishQpc;
 				const int64_t refPub = useClkSub ? m_subLast.publishQpc : m_prevSnap.publishQpc, refPer = useClkSub ? m_subLast.periodQpc : m_prevSnap.simPeriodQpc;
-				const float uClk = (!useClkSub && m_prevSnap.snapped) ? 0.0f : (1.0f - MapSmoothAlpha(static_cast<float>(static_cast<double>(clickQpc - refPub) / static_cast<double>(refPer))));
+				const float uClk = (!useClkSub && m_prevSnap.snapped) ? 0.0f : (std::clamp)(1.0f - MapSmoothAlpha(static_cast<float>(static_cast<double>(clickQpc - refPub) / static_cast<double>(refPer))), 0.0f, 1.0f);
 				const int32_t cDx = clickRawX - (useClkSub ? m_subLast.baseRawX : m_prevSnap.baseRawX), cDy = clickRawY - (useClkSub ? m_subLast.baseRawY : m_prevSnap.baseRawY);
 				const float cGainY = useClkSub ? (m_subLast.fovScale * m_subLast.liveMouseGain) : (prevFovScale * prevMouseGain), cGainP = useClkSub ? (m_subLast.fovScale * m_subLast.liveMouseGainPitch) : (prevFovScale * prevMouseGainPitch);
 				const float cScY = useClkSub ? m_subLast.scaleYaw : prevScaleYaw, cScP = useClkSub ? m_subLast.scalePitch : prevScalePitch;
@@ -848,7 +859,7 @@ bool Camera1000Hz::BuildLiveView(D3DMATRIX &outView, float &outSubTickAlpha, flo
 	}
 
 	const float alpha = MapSmoothAlpha(static_cast<float>(static_cast<double>(nowQpc - s.publishQpc) / static_cast<double>(s.simPeriodQpc)));
-	const float u = s.snapped ? 0.0f : (1.0f - alpha);
+	const float u = s.snapped ? 0.0f : (std::clamp)(1.0f - alpha, 0.0f, 1.0f);
 
 	// 500Hz Cbug subtick overlay: strictly monotonic within frameId (never flip back to stale 100Hz s!).
 	SubCamState sub{};
@@ -906,12 +917,13 @@ bool Camera1000Hz::BuildLiveView(D3DMATRIX &outView, float &outSubTickAlpha, flo
 
 	float pos[3], dbgTgt[3]{}, dbgLoc[3]{}, dbgOrbitDP = 0.0f;
 	if (s.hasTarget && !s.isFirstPerson) {
-		const float uLoc = (std::clamp)(uCam, -0.25f, 1.0f);
+		const float uLoc = (std::clamp)(uCam, 0.0f, 1.0f);
 		const float *cTgt = useSub ? sub.currTargetPos : s.currTargetPos, *pTgt = useSub ? sub.prevTargetPos : s.prevTargetPos;
 		const float *cLoc = useSub ? sub.localOffCurr  : s.localOffCurr,  *pLoc = useSub ? sub.localOffPrev  : s.localOffPrev;
 		float tgt[3];
 		// The vehicle may already have discarded the previous pose across a long simulation gap.
-		const bool cut = useSub && IsVehicleTarget(sub.mode) && mc::retained::RtVehicleHistoryReset(nowQpc, sub.publishQpc);
+		const bool vehTarget = IsVehicleTarget(sub.mode) || sub.vehicleAttached;
+		const bool cut = useSub && vehTarget && mc::retained::RtVehicleHistoryReset(nowQpc, sub.publishQpc);
 		InterpolateCameraTarget(useSub ? sub.mode : s.mode, pTgt, cTgt, cut ? 0.0f : uCam, tgt);
 		float loc[3] = { cLoc[0] + (pLoc[0] - cLoc[0]) * uLoc, cLoc[1] + (pLoc[1] - cLoc[1]) * uLoc, cLoc[2] + (pLoc[2] - cLoc[2]) * uLoc };
 		// Apply live vertical pitch orbit (sub.localOff already reflects sub.currPitch).
@@ -932,8 +944,8 @@ bool Camera1000Hz::BuildLiveView(D3DMATRIX &outView, float &outSubTickAlpha, flo
 
 	BuildViewMatrix(pos, right, up, at, outView);
 	if (!IsFiniteMat4(outView) || !isfinite(yaw) || !isfinite(pitch) || !isfinite(roll)) return false;
-	if (useSub && IsVehicleTarget(sub.mode)) m_rtVehiclePubQpc = sub.publishQpc;
-	outSubTickAlpha = s.snapped ? 1.0f : alpha; outRadarDYaw = WrapPi(yaw - s.currYaw);
+	if (useSub && (IsVehicleTarget(sub.mode) || sub.vehicleAttached)) m_rtVehiclePubQpc = sub.publishQpc;
+	outSubTickAlpha = s.snapped ? 1.0f : (std::min)(alpha, 1.0f); outRadarDYaw = WrapPi(yaw - s.currYaw);
 	if (s.hasTarget && !s.isFirstPerson && !s.snapped && IsAimingYawLockMode(useSub ? sub.mode : s.mode)) {
 		const float aimDYaw = (useSub && mc::retained::HasLocalLivePose()) ? WrapPi(yaw - cCurrYaw) : outRadarDYaw;
 		m_rtLocalAim[0] = dbgTgt[0]; m_rtLocalAim[1] = dbgTgt[1];

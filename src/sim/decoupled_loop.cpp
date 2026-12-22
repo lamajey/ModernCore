@@ -119,6 +119,9 @@ void UnlockSampSleepLimiters(void *sampMod)
 	if (g_sampSleepUnlocked || !sampMod)
 		return;
 	g_sampSleepUnlocked = true;
+	// Never patch azmp.dll .text on Amazing Online (anti-cheat integrity checks, #213).
+	if (SentinelEnv().hasAmazing)
+		return;
 	int hits[5] = {};
 	UnlockSampSleepLimitersSeh(sampMod, hits);
 	const int total = hits[0] + hits[1] + hits[2] + hits[3] + hits[4];
@@ -499,7 +502,8 @@ void SyncExternalFpsCounters()
 	const bool decoupledActive = g_cfg.decoupledTick && SentinelLevel() >= DegradeLevel::kL4UniversalUltra;
 	if (ts.renderFps > 0.5f) {
 		if (decoupledActive) {
-			*reinterpret_cast<float *>(gta::kTimerGameFps) = ts.renderFps;
+			if (!SentinelEnv().hasAmazing)
+				*reinterpret_cast<float *>(gta::kTimerGameFps) = ts.renderFps;
 			const float frameMs = 1000.0f / ts.renderFps;
 			uint32_t bits = 0u;
 			memcpy(&bits, &frameMs, 4);
@@ -511,6 +515,17 @@ void SyncExternalFpsCounters()
 			*g_sfFpsPtr = ts.renderFps;
 	} else {
 		g_azFrameMsBits = 0u;
+	}
+}
+
+void ReadMenuAndPadDisabledFast(uint8_t &outMenuActive, uint8_t &outPadDisabled)
+{
+	outMenuActive  = 0u;
+	outPadDisabled = 0u;
+	__try {
+		outMenuActive  = *reinterpret_cast<const volatile uint8_t *>(gta::kFrontEndMenuActive);
+		outPadDisabled = *reinterpret_cast<const volatile uint8_t *>(0x00B73458u + 0x10Eu);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
 }
 
@@ -577,13 +592,15 @@ bool DecoupledLoop::Install()
 	}
 
 	// Unlock vanilla RsGlobal.maxFPS cap + menu frame limiter so GTA's Idle() sleep never fights our QPC pacer.
-	uint32_t maxFps = 1000u;
+	// On Amazing Online, keep RsGlobal.maxFPS at 200 (matching azmp.dll) to avoid AC anomalies (#213).
+	uint32_t maxFps = SentinelEnv().hasAmazing ? 200u : 1000u;
 	PatchBytes(gta::kRsGlobalMaxFps, nullptr, &maxFps, 4);
 	uint8_t flOff = 0u;
 	PatchBytes(gta::kPrefsFrameLimiter, nullptr, &flOff, 1);
 
 	InstallSampFpsLimitHook();
-	InstallSubtickEngine();
+	if (ShouldInstallSubtickEngine())
+		InstallSubtickEngine();
 	m_installed = true;
 	LogInfo("DecoupledLoop: installed (%u Hz Sim / Uncapped 1000+ Hz Render, hiResTimer=%d)",
 	        hz, m_waitTimer ? 1 : 0);
@@ -628,10 +645,12 @@ void DecoupledLoop::PaceBeforeTimerUpdate()
 {
 	// Keep vanilla frame limiter permanently unlocked on SimThread so neither sa-mp.cfg nor GTA Pause Menu
 	// can ever throttle simulation below SimHz (even when user runs /fpslimit 30).
-	*reinterpret_cast<volatile uint32_t *>(gta::kRsGlobalMaxFps) = 1000u;
+	*reinterpret_cast<volatile uint32_t *>(gta::kRsGlobalMaxFps) = SentinelEnv().hasAmazing ? 200u : 1000u;
 	*reinterpret_cast<volatile uint8_t *>(gta::kPrefsFrameLimiter) = 0u;
 	// Never count lightweight Cbug / 100Hz-floor RunSimOnlyIdle() subticks toward real world SIM Hz telemetry.
 	if (IsInSimOnlyTick()) return;
+	if (!IsSubtickEngineInstalled() && ShouldInstallSubtickEngine())
+		InstallSubtickEngine();
 
 	const uint32_t capFps = GetMaxFps();
 	const uint32_t effCfgSimHz = (g_cfg.cameraInterp || (capFps > 0u && g_cfg.simHz > capFps)) ? g_cfg.simHz : 0u;
@@ -668,8 +687,7 @@ void DecoupledLoop::PaceBeforeTimerUpdate()
 			s_prevCurPt = curPt; s_hasCurPt = true;
 		}
 		uint8_t menuActive = 0u, padDisabled = 0u;
-		SafeReadBytes(reinterpret_cast<const void *>(gta::kFrontEndMenuActive), &menuActive, 1);
-		SafeReadBytes(reinterpret_cast<const void *>(0x00B73458u + 0x10Eu), &padDisabled, 1);
+		ReadMenuAndPadDisabledFast(menuActive, padDisabled);
 		CURSORINFO ci{}; ci.cbSize = sizeof(ci);
 		const bool osCursor = (GetCursorInfo(&ci) != FALSE && (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != nullptr);
 		const bool cursorOn = osCursor || (nowUi < s_curBoostUntil);
@@ -708,6 +726,7 @@ void DecoupledLoop::PaceBeforeTimerUpdate()
 		}
 	}
 	if (hz == 0u || subActive) {
+		m_lastPaceQpc = 0;
 		m_lastPaceMs  = (subActive && subSleepQpc > 0 && m_qpcFreq > 0)
 			? static_cast<float>(static_cast<double>(subSleepQpc) * 1000.0 / static_cast<double>(m_qpcFreq))
 			: 0.0f;
@@ -734,6 +753,7 @@ void DecoupledLoop::PaceBeforeTimerUpdate()
 	if (m_nextTickQpc == 0) {
 		m_nextTickQpc = now + m_targetPeriodQpc;
 		m_lastTickQpc = now;
+		m_lastPaceQpc = 0;
 		m_lastPaceMs  = 0.0f;
 		return;
 	}
@@ -776,6 +796,7 @@ void DecoupledLoop::PaceBeforeTimerUpdate()
 
 	const int64_t tickNow = QpcNow();
 	g_simInPaceSleep.store(false, std::memory_order_relaxed);
+	m_lastPaceQpc = (tickNow > now) ? (tickNow - now) : 0;
 	m_lastPaceMs  = (m_qpcFreq > 0 && tickNow > now)
 		? static_cast<float>(static_cast<double>(tickNow - now) * 1000.0 / static_cast<double>(m_qpcFreq))
 		: 0.0f;

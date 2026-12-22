@@ -247,9 +247,17 @@ bool FillCarMaterialRetained(mc::gfx::ProxyD3D11Device9 *dev, const CarAtomicEnv
 	uint32_t specCol8   = 0u;
 	uint16_t specPowF16 = 0u;
 
+	// Respect crashes.asi / crashes.cfg runtime byte patches at 0x005D9A8F (envmap) & 0x005D9ABE (specular) (#186).
+	bool cfgEnvEnabled = true, cfgSpecEnabled = true;
+	if (IsGta10US()) {
+		__try {
+			cfgEnvEnabled  = (*reinterpret_cast<const uint8_t *>(0x005D9A8Fu) != 0u);
+			cfgSpecEnabled = (*reinterpret_cast<const uint8_t *>(0x005D9ABEu) != 0u);
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
+	}
 	const bool isEnv1 = (passMask & 0x1u) != 0u;
 	const bool isEnv2 = !isEnv1 && ((passMask & 0x2u) != 0u) && ((geomFlags & rw::kRpGeomTextured2) != 0u);
-	if ((isEnv1 || isEnv2) && !ctx.noReflections) {
+	if ((isEnv1 || isEnv2) && !ctx.noReflections && cfgEnvEnabled) {
 		static int32_t s_envOff = -1;
 		const int32_t envOff = ReadCachedOffset(gta::kCarEnvMapPluginOff, s_envOff);
 		if (envOff > 0) {
@@ -291,7 +299,7 @@ bool FillCarMaterialRetained(mc::gfx::ProxyD3D11Device9 *dev, const CarAtomicEnv
 		}
 	}
 
-	if (useLighting && (passMask & 0x4u) != 0u && (ctx.fxQuality >= 2 || !ctx.noReflections)) {
+	if (useLighting && (passMask & 0x4u) != 0u && cfgSpecEnabled && (ctx.fxQuality >= 2 || !ctx.noReflections)) {
 		static int32_t s_specOff = -1;
 		const int32_t specOff = ReadCachedOffset(gta::kCarSpecMapPluginOff, s_specOff);
 		if (specOff > 0) {
@@ -720,7 +728,7 @@ bool HasGlobalGraphicOverhaulMod(uint64_t frameId)
 	s_lastCheckFrm = frameId;
 	static constexpr const char *kOverhaulMods[] = {
 		"skygfx.asi", "skygfx_extended.asi", "SkyGfxExtended.asi",
-		"ps2reflections.asi", "enbseries.asi", "d3d9_enb.dll",
+		"ImVehFt.asi", "ps2reflections.asi", "enbseries.asi", "d3d9_enb.dll",
 		"sa_directx.asi", "RenderHook.asi",
 	};
 	for (const char *mod : kOverhaulMods) {

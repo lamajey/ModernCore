@@ -25,10 +25,12 @@ inline bool IsVehicleTarget(int16_t mode)
 }
 
 inline bool ShouldSnapCameraPosition(float distanceSq, float simDtMs, int16_t mode,
-                                     const void *targetRoot, const void *snappedVehicle)
+                                     const void *targetRoot, const void *snappedVehicle,
+                                     bool vehicleAttached = false)
 {
 	// Capture and Present sample different intervals. Never rewind a target whose root already snapped.
-	if (snappedVehicle && targetRoot == snappedVehicle && IsVehicleTarget(mode)) return true;
+	if (snappedVehicle && (targetRoot == snappedVehicle || vehicleAttached) && (IsVehicleTarget(mode) || vehicleAttached))
+		return true;
 	const float maxD = (std::clamp)(0.25f * simDtMs, 12.0f, 60.0f);
 	return distanceSq > maxD * maxD;
 }
@@ -44,12 +46,14 @@ struct WorldHandoff {
 		u = (stalled || raw <= 0.0f) ? 0.0f : (raw > 0.98f ? 0.98f : raw);
 	}
 
-	float TargetU(int16_t mode, float raw) const { return IsVehicleTarget(mode) ? u : raw; }
+	float TargetU(int16_t, float) const { return u; }
 };
 
-inline float CameraTargetCarry(int16_t mode, float u)
+inline float CameraTargetCarry(int16_t, float u)
 {
-	return u < 0.0f && IsVehicleTarget(mode) ? 0.0f : u;
+	// Clamp negative extrapolation carry to 0 for ALL modes (on-foot, aim, and vehicle) so late ticks
+	// never overshoot and snap back (#163, #199112); live 1000 Hz mouse remains uncapped.
+	return (u < 0.0f) ? 0.0f : u;
 }
 
 inline int64_t TargetTravelSpanQpc(int16_t mode, int64_t step, float u, int64_t previousSpan)
@@ -59,10 +63,11 @@ inline int64_t TargetTravelSpanQpc(int16_t mode, int64_t step, float u, int64_t 
 }
 
 inline int64_t WorldTravelSpanQpc(int16_t mode, int64_t dt, int64_t prevTick, int64_t tick, float carry,
-                                  int64_t previousSpan, int64_t minSpan, int64_t maxSpan)
+                                  int64_t previousSpan, int64_t minSpan, int64_t maxSpan,
+                                  bool vehicleAttached = false)
 {
 	// A slow scene delays publication after physics. Its elapsed time belongs to the next vehicle step.
-	if (IsVehicleTarget(mode) && prevTick > 0 && tick > prevTick)
+	if ((IsVehicleTarget(mode) || vehicleAttached) && prevTick > 0 && tick > prevTick)
 		dt = tick - prevTick;
 	const int64_t step = (std::clamp)(dt, minSpan, maxSpan);
 	return (std::clamp)(TargetTravelSpanQpc(mode, step, carry, previousSpan), minSpan, maxSpan);
@@ -309,6 +314,7 @@ private:
 		int8_t    pitchClampDir     = 0;
 		bool      subTickAllowed    = false;
 		bool      mouseIgnored      = false;
+		bool      vehicleAttached   = false;
 		bool      snapped           = true;
 		uint64_t  frameId           = 0;
 		int64_t   publishQpc        = 0;
@@ -341,6 +347,7 @@ private:
 		int16_t  mode           = 0;
 		int8_t   pitchClampDir  = 0;
 		bool     mouseIgnored   = false;
+		bool     vehicleAttached = false;
 		bool     valid          = false;
 		bool     snapped        = false;
 		TransEvalParams tr{};

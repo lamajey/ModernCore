@@ -374,4 +374,13 @@ inline const RpMesh *FirstMesh(const RpMeshHeader *hdr)
 		reinterpret_cast<const uint8_t *>(hdr + 1) + hdr->firstMeshOffset);
 }
 
+// Matches RenderWare 3.6 RwFrameGetLTM (0x007F0990): RwFrameUpdateObjects marks bit 0 on root->privateFlags
+// without touching descendants, so checking only fr->privateFlags misses child frames whose root moved.
+inline bool IsFrameLtmClean(const RwFrame *fr) noexcept
+{
+	if (!fr) return false;
+	const RwFrame *root = (fr->root && reinterpret_cast<uintptr_t>(fr->root) >= 0x10000u) ? fr->root : fr;
+	return (((fr->object.privateFlags & 0x05u) | (root->object.privateFlags & 0x01u)) == 0u);
+}
+
 } // namespace mc::rw

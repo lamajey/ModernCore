@@ -32,8 +32,8 @@ static int CheckHandoff()
 		      "slightly late update shortened the next vehicle step");
 		check(TargetTravelSpanQpc(mode, 10000, 0.25f, 12000) == 13000, "early sample lost pending motion");
 	}
-	check(TargetTravelSpanQpc(4, 14000, -0.25f, 12000) == 11000, "pedestrian extrapolation changed");
-	check(TargetTravelSpanQpc(53, 14000, -0.25f, 12000) == 11000, "aim extrapolation changed");
+	check(TargetTravelSpanQpc(4, 14000, -0.25f, 12000) == 14000, "on-foot late tick must clamp negative carry (#163)");
+	check(TargetTravelSpanQpc(53, 14000, -0.25f, 12000) == 14000, "aim late tick must clamp negative carry (#163)");
 	// Arizona #180513. The scene took 31.865 ms after a normal 873 mm step.
 	// The 2803 mm step arrived 5.607 ms later, on the next physics tick.
 	for (int16_t mode : modes) {
@@ -50,8 +50,8 @@ static int CheckHandoff()
 		      "discarded carry stretched the recovery step");
 	}
 	for (int16_t mode : {int16_t(0), int16_t(4), int16_t(53)})
-		check(WorldSpan(mode, 15000, 10000, 20000, -0.25f, 10000, 20000) == 12500,
-		      "untargeted camera or aim clock changed");
+		check(WorldSpan(mode, 15000, 10000, 20000, -0.25f, 10000, 20000) == 15000,
+		      "on-foot/aim late tick must not subtract phantom extrapolation (#163)");
 	WorldHandoff h{};
 	h.Update(0.35f, 69300, 5400, 1000000);
 	check(h.u == 0.0f && h.TargetU(18, 0.35f) == 0.0f, "stall discards incoming carry");
@@ -63,7 +63,7 @@ static int CheckHandoff()
 		InterpolateCameraTarget(mode, start, end, h.TargetU(mode, 0.14f), target);
 		check(target[0] == end[0] + (start[0] - end[0]) * h.u, "camera uses the same recovery carry as the vehicle");
 	}
-	check(h.TargetU(4, 0.14f) == 0.14f && h.TargetU(53, -0.2f) == -0.2f, "aim handoff unchanged");
+	check(h.TargetU(4, 0.14f) == 0.14f && h.TargetU(53, -0.2f) == 0.14f, "universal handoff uses clamped WorldHandoff::u");
 	h.Update(0.06f, 22900, 5400, 1000000);
 	check(h.u == 0.06f && h.TargetU(18, 0.06f) == 0.06f, "resume on fresh motion");
 	h.Update(0.2f, 40000, 10800, 1000000);
@@ -98,6 +98,6 @@ int main()
 	}
 
 	InterpolateCameraTarget(4, prev, curr, late, target);
-	assert(target[0] > curr[0] && target[1] < curr[1]);
+	for (int axis = 0; axis < 3; ++axis) assert(target[axis] == curr[axis]);
 	return CheckHandoff();
 }

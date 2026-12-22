@@ -10,7 +10,8 @@ namespace mc::retained {
 // Returns true iff this atomic is the registered primary local ped skeleton (<= kMaxLocalLiveBones, matching invBind).
 bool RegisterLocalPedSkeleton(const void *clump, const rw::RpHAnimHierarchy *hier,
                               const rw::RwFrame *atomicFrame, const rw::RwMatrix *invBind,
-                              uint32_t boneCount, bool localSpace, bool noMats, uint64_t frameId = 0u);
+                              uint32_t boneCount, bool localSpace, bool noMats, uint64_t frameId = 0u,
+                              bool *outPromoted = nullptr);
 
 // Called by MotionTracker on SimThread during origIdle() to reset, sample ped bones & record local attachment / vehicle motionIds.
 void BeginLocalLiveMotionFrame(const rw::RwFrame *localVehRoot);

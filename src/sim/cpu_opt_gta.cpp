@@ -904,4 +904,161 @@ bool InstallBeatInfoAndFxOpt()
 	return g_beatFxInstalled;
 }
 
+namespace {
+
+using VirtualProtectFn = BOOL(WINAPI *)(LPVOID, SIZE_T, DWORD, PDWORD);
+
+VirtualProtectFn g_origVpAzmp = nullptr;
+VirtualProtectFn g_origVpSamp = nullptr;
+VirtualProtectFn g_origVpAgg  = nullptr;
+VirtualProtectFn g_origVpFv   = nullptr;
+HMODULE          g_vpHookedAzmp = nullptr;
+HMODULE          g_vpHookedSamp = nullptr;
+HMODULE          g_vpHookedAgg  = nullptr;
+HMODULE          g_vpHookedFv   = nullptr;
+SRWLOCK          g_vpCacheLock = SRWLOCK_INIT;
+RwxPageCache     g_vpRwxCache{};
+
+BOOL WINAPI HkCachedVirtualProtect(VirtualProtectFn origFn, LPVOID lpAddress, SIZE_T dwSize,
+                                   DWORD flNewProtect, PDWORD lpflOldProtect)
+{
+	if (!origFn) origFn = &VirtualProtect;
+	const uintptr_t addr = reinterpret_cast<uintptr_t>(lpAddress);
+	uintptr_t page = 0u;
+	if (flNewProtect == PAGE_EXECUTE_READWRITE && lpflOldProtect &&
+	    RwxPageCache::IsSinglePage(addr, dwSize, page)) {
+		AcquireSRWLockShared(&g_vpCacheLock);
+		const bool hit = g_vpRwxCache.Contains(page);
+		ReleaseSRWLockShared(&g_vpCacheLock);
+		if (hit) {
+			*lpflOldProtect = PAGE_EXECUTE_READWRITE;
+			return TRUE;
+		}
+	}
+	const BOOL ok = origFn(lpAddress, dwSize, flNewProtect, lpflOldProtect);
+	if (ok && addr && dwSize > 0u) {
+		AcquireSRWLockExclusive(&g_vpCacheLock);
+		if (flNewProtect == PAGE_EXECUTE_READWRITE && RwxPageCache::IsSinglePage(addr, dwSize, page))
+			g_vpRwxCache.Insert(page);
+		else
+			g_vpRwxCache.EvictRange(addr, dwSize);
+		ReleaseSRWLockExclusive(&g_vpCacheLock);
+	}
+	return ok;
+}
+
+BOOL WINAPI HkAzmpVirtualProtect(LPVOID a, SIZE_T s, DWORD np, PDWORD op)
+{
+	return HkCachedVirtualProtect(g_origVpAzmp, a, s, np, op);
+}
+
+BOOL WINAPI HkSampVirtualProtect(LPVOID a, SIZE_T s, DWORD np, PDWORD op)
+{
+	return HkCachedVirtualProtect(g_origVpSamp, a, s, np, op);
+}
+
+BOOL WINAPI HkAggVirtualProtect(LPVOID a, SIZE_T s, DWORD np, PDWORD op)
+{
+	return HkCachedVirtualProtect(g_origVpAgg, a, s, np, op);
+}
+
+BOOL WINAPI HkFvVirtualProtect(LPVOID a, SIZE_T s, DWORD np, PDWORD op)
+{
+	return HkCachedVirtualProtect(g_origVpFv, a, s, np, op);
+}
+
+bool HookIatVirtualProtect(HMODULE hMod, VirtualProtectFn hkFn, VirtualProtectFn *outOrig)
+{
+	if (!hMod || !hkFn || !outOrig) return false;
+	auto *base = reinterpret_cast<uint8_t *>(hMod);
+	if (!IsReadableRange(base, sizeof(IMAGE_DOS_HEADER))) return false;
+	bool hooked = false;
+	__try {
+		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return false;
+		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS32 *>(base + dos->e_lfanew);
+		if (!IsReadableRange(nt, sizeof(IMAGE_NT_HEADERS32)) || nt->Signature != IMAGE_NT_SIGNATURE) return false;
+		const auto &impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		if (impDir.VirtualAddress == 0u || impDir.Size == 0u) return false;
+		const auto *imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + impDir.VirtualAddress);
+		for (; IsReadableRange(imp, sizeof(IMAGE_IMPORT_DESCRIPTOR)) && imp->Name != 0u; ++imp) {
+			if (!imp->OriginalFirstThunk || !imp->FirstThunk) continue;
+			const char *dllName = reinterpret_cast<const char *>(base + imp->Name);
+			if (!IsReadableRange(dllName, 8u)) continue;
+			if (_strnicmp(dllName, "kernel32", 8) != 0 && _strnicmp(dllName, "api-ms-win-core-memory", 22) != 0)
+				continue;
+			const auto *origThunk = reinterpret_cast<const IMAGE_THUNK_DATA32 *>(base + imp->OriginalFirstThunk);
+			auto       *iatThunk  = reinterpret_cast<IMAGE_THUNK_DATA32 *>(base + imp->FirstThunk);
+			for (; IsReadableRange(origThunk, sizeof(IMAGE_THUNK_DATA32)) &&
+			       IsReadableRange(iatThunk, sizeof(IMAGE_THUNK_DATA32)) &&
+			       origThunk->u1.AddressOfData != 0u; ++origThunk, ++iatThunk) {
+				if (IMAGE_SNAP_BY_ORDINAL32(origThunk->u1.Ordinal)) continue;
+				const auto *byName = reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(base + origThunk->u1.AddressOfData);
+				if (!IsReadableRange(byName, 18u)) continue;
+				if (strcmp(reinterpret_cast<const char *>(byName->Name), "VirtualProtect") != 0) continue;
+				if (iatThunk->u1.Function == static_cast<DWORD>(reinterpret_cast<uintptr_t>(hkFn))) {
+					hooked = true;
+					break;
+				}
+				DWORD oldProt = 0;
+				if (!VirtualProtect(&iatThunk->u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProt)) continue;
+				InterlockedExchangePointer(reinterpret_cast<void *volatile *>(outOrig),
+				                           reinterpret_cast<void *>(static_cast<uintptr_t>(iatThunk->u1.Function)));
+				InterlockedExchange(reinterpret_cast<volatile LONG *>(&iatThunk->u1.Function),
+				                    static_cast<LONG>(reinterpret_cast<uintptr_t>(hkFn)));
+				VirtualProtect(&iatThunk->u1.Function, sizeof(DWORD), oldProt, &oldProt);
+				hooked = true;
+				break;
+			}
+			if (hooked) break;
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
+	return hooked;
+}
+
+} // namespace
+
+bool InstallVirtualProtectRwxCache()
+{
+	bool any = false;
+	if (HMODULE hAz = GetModuleHandleA("azmp.dll"); hAz && hAz != g_vpHookedAzmp) {
+		if (HookIatVirtualProtect(hAz, &HkAzmpVirtualProtect, &g_origVpAzmp)) {
+			g_vpHookedAzmp = hAz;
+			any = true;
+			LogInfo("VirtualProtectRwxCache: active on azmp.dll IAT (0 .text bytes touched)");
+		}
+	}
+	if (HMODULE hSp = GetModuleHandleA("samp.dll"); hSp && hSp != g_vpHookedSamp) {
+		if (HookIatVirtualProtect(hSp, &HkSampVirtualProtect, &g_origVpSamp)) {
+			g_vpHookedSamp = hSp;
+			any = true;
+			LogInfo("VirtualProtectRwxCache: active on samp.dll IAT (0 .text bytes touched)");
+		}
+	}
+	if (HMODULE hAgg = GetModuleHandleA("aggmain.asi"); hAgg && hAgg != g_vpHookedAgg) {
+		if (HookIatVirtualProtect(hAgg, &HkAggVirtualProtect, &g_origVpAgg)) {
+			g_vpHookedAgg = hAgg;
+			any = true;
+		}
+	}
+	if (HMODULE hFv = GetModuleHandleA("FramerateVigilante.SA.dll"); hFv && hFv != g_vpHookedFv) {
+		if (HookIatVirtualProtect(hFv, &HkFvVirtualProtect, &g_origVpFv)) {
+			g_vpHookedFv = hFv;
+			any = true;
+		}
+	}
+	const bool active = any || g_vpHookedAzmp != nullptr || g_vpHookedSamp != nullptr;
+	if (active) SetPatchProtRestoreCallback(&InvalidateVirtualProtectRwxCache);
+	return active;
+}
+
+void InvalidateVirtualProtectRwxCache(uintptr_t addr, size_t size)
+{
+	if (!addr || size == 0u) return;
+	AcquireSRWLockExclusive(&g_vpCacheLock);
+	g_vpRwxCache.EvictRange(addr, size);
+	ReleaseSRWLockExclusive(&g_vpCacheLock);
+}
+
 } // namespace mc::sim

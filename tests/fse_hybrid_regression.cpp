@@ -122,6 +122,14 @@ void TestExclusiveFullscreenPolicy()
 		Check(act == FseModeAction::kKeepBorderlessFlipTearing,
 		      "#71159/#77337 cross-adapter display with tearing MUST keep Borderless Flip + ALLOW_TEARING (got %u)",
 		      static_cast<unsigned>(act));
+
+		// #165: When Stage 2 VSync recovery proved cross-adapter Borderless Flip tearing stayed VSync-locked,
+		// permit escalating to FSE while keeping default Win11 CASO (crossAdapterTearingBroken=false) untouched.
+		in.crossAdapterTearingBroken = true;
+		Check(EvaluateExclusiveFullscreenPolicy(in) == FseModeAction::kEnterExclusiveFullscreen,
+		      "#165 cross-adapter display with proven broken tearing must escalate to FSE");
+		Check(mc::gfx::ExclusiveFullscreenOwnsDisplayMode(true, true, true, true, true),
+		      "#165 display mode ownership must follow crossAdapterTearingBroken escalation");
 	}
 
 	// Case 2: Direct-wired desktop GPU or laptop MUX/external dGPU display with /mc fse 1 -> MUST enter True FSE!

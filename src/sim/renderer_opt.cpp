@@ -10,6 +10,7 @@
 #include "../core/log.h"
 #include "../core/math_consts.h"
 #include "../core/patch.h"
+#include "../core/visibility_lists.h"
 #include "../core/sentinel.h"
 
 #include <immintrin.h>
@@ -128,6 +129,7 @@ alignas(16) float g_frustumNY[4]{};
 
 bool             g_installed             = false;
 bool             g_alphaSortInstalled    = false;
+uint32_t         g_alphaInserts          = 0; // [SimThread] successful HkInsertSorted calls
 bool             g_retainedReady         = true;
 bool             g_wideFrustumActive     = false;
 bool             g_wideRenderPhase       = false;
@@ -432,6 +434,18 @@ int __cdecl HkSetupBigBuildingVisibility(uint8_t *ent, float *outDist)
 	return vis;
 }
 
+// Changes whenever an entity lands in one of the lists CRenderer::PreRender walks. Counters can be relocated.
+uint32_t ListedEntities()
+{
+	uint32_t n = g_alphaInserts;
+	for (int k = 0; k < 2; ++k) { // LODs, visible entities
+		gta::VisibilityOperands ops{};
+		if (gta::ReadVisibilityOperands(reinterpret_cast<const uint8_t *>(gta::kPreRenderListLoads[k]), ops))
+			n += *reinterpret_cast<const uint32_t *>(ops.counter);
+	}
+	return n;
+}
+
 __forceinline int FastFloorToInt(float x) noexcept
 {
 	const int i = _mm_cvtt_ss2si(_mm_set_ss(x));
@@ -499,6 +513,28 @@ void __cdecl HkScanSectorList(int sx, int sy)
 	const auto *streamStates = reinterpret_cast<const uint8_t *>(g_streamLoadStateBase);
 	auto *const *miTable = reinterpret_cast<uint8_t *const *>(LiveModelInfoPtrs(g_modelInfoPtrsScan));
 	auto **invisArr = reinterpret_cast<uint8_t **>(g_invisEntPtrs);
+	auto keepOffscreen = [&](uint8_t *ent) {
+		uint32_t f2 = *reinterpret_cast<uint32_t *>(ent + 0x1C) | 0x20000u;
+		*reinterpret_cast<uint32_t *>(ent + 0x1C) = f2;
+		if ((f2 & 0x200000u) == 0u)
+			return;
+		const uint8_t *mat = *reinterpret_cast<const uint8_t *const *>(ent + 0x14);
+		const auto *pos = reinterpret_cast<const float *>(mat ? (mat + 0x30) : (ent + 0x04));
+		float thresh = 30.0f;
+		if (((*(ent + 0x36) & 7u) == 2u) && ((*(ent + 0x42D) & 1u) != 0u))
+			thresh = 200.0f;
+		const float rx = cam[0] - pos[0];
+		if (rx > -thresh && rx < thresh) {
+			const float ry = cam[1] - pos[1];
+			if (ry > -thresh && ry < thresh) {
+				int32_t cnt = *reinterpret_cast<int32_t *>(kNoOfInvisEnts);
+				if (cnt < g_maxInvisEnts) {
+					invisArr[cnt] = ent;
+					*reinterpret_cast<int32_t *>(kNoOfInvisEnts) = cnt + 1;
+				}
+			}
+		}
+	};
 
 	for (int li = 0; li < 5; ++li) {
 		PtrNode *const *listPtr = scanLists[li];
@@ -548,32 +584,19 @@ void __cdecl HkScanSectorList(int sx, int sy)
 				// Fall through to case 2 (exact vanilla behavior at 0x554A1F).
 			}
 			[[fallthrough]];
-			case 2: {
-				uint32_t f2 = *reinterpret_cast<uint32_t *>(ent + 0x1C) | 0x20000u;
-				*reinterpret_cast<uint32_t *>(ent + 0x1C) = f2;
-				if ((f2 & 0x200000u) == 0u)
-					break;
-				const uint8_t *mat = *reinterpret_cast<const uint8_t *const *>(ent + 0x14);
-				const auto *pos = reinterpret_cast<const float *>(mat ? (mat + 0x30) : (ent + 0x04));
-				float thresh = 30.0f;
-				if (((*(ent + 0x36) & 7u) == 2u) && ((*(ent + 0x42D) & 1u) != 0u))
-					thresh = 200.0f;
-				const float rx = cam[0] - pos[0];
-				if (rx > -thresh && rx < thresh) {
-					const float ry = cam[1] - pos[1];
-					if (ry > -thresh && ry < thresh) {
-						int32_t cnt = *reinterpret_cast<int32_t *>(kNoOfInvisEnts);
-						if (cnt < g_maxInvisEnts) {
-							invisArr[cnt] = ent;
-							*reinterpret_cast<int32_t *>(kNoOfInvisEnts) = cnt + 1;
-						}
-					}
-				}
+			case 2:
+				keepOffscreen(ent);
+				break;
+			case 1: {
+				// Without our alpha hook an alpha insert is invisible to ListedEntities: keep the plain path.
+				const bool track = (g_wideFrustumActive || g_wideRenderPhase) && g_alphaSortInstalled && (flags & 0x200000u) != 0u;
+				if (AddOrKeepOffscreen(track,
+				        [&] { reinterpret_cast<AddEntityToRenderFn>(kFnAddEntityToRender)(ent, dist); }, ListedEntities,
+				        [&] { return InStreamingView(g_wideFrustumActive, g_wideRenderPhase,
+				                                     [ent] { return g_fnGetIsOnScreenScan(ent, nullptr); }); }))
+					keepOffscreen(ent);
 				break;
 			}
-			case 1:
-				reinterpret_cast<AddEntityToRenderFn>(kFnAddEntityToRender)(ent, dist);
-				break;
 			case 3: {
 				if (*reinterpret_cast<const uint8_t *>(gta::kStreamingDisabled) != 0u)
 					break;
@@ -786,6 +809,7 @@ AlphaLink *__fastcall HkInsertSorted(AlphaLinkList *list, void *, const AlphaLin
 	AlphaLink *prev = cur->prev;
 	freeNode->next = prev->next; prev->next->prev = freeNode;
 	freeNode->prev = prev; prev->next = freeNode;
+	++g_alphaInserts;
 	if (idx && ((++idx->inserts & 15) == 0)) {
 		if (idx->nFing >= 64) {
 			int w = 0;

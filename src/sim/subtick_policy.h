@@ -140,12 +140,14 @@ inline void AdvanceSubtickAfterFullIdle(bool modePedTick, uint32_t targetSimHz, 
 	    (targetSimHz > renderSubmitHz || lastFullIdleDurQpc >= (renderInterval * 3LL) / 2LL)) {
 		const int64_t cpuCapWin = (qpcFreq * ((targetSimHz > 100u) ? 12LL : 22LL)) / 1000LL;
 		const int64_t oneSubWin = minSafeTicks + ((emaSubDurQpc > 0) ? emaSubDurQpc : (simInterval / 4LL)) + renderHeadroom * 2LL;
+		// Keep a 2.0 ms floor on the overdue-frame subtick window so PedTick=1000 does not shrink wantWin below PedTick=500 (#206).
+		const int64_t winSimInt = (std::max)(simInterval, qpcFreq / 500LL);
 		const int64_t wantWin = (targetSimHz <= renderSubmitHz)
 			? (std::min)(renderInterval, oneSubWin)
 			: ((lastFullIdleDurQpc < renderInterval * 2LL)
-				? (std::min)(renderInterval / 2LL, (std::max)(simInterval + minSafeTicks + renderHeadroom, emaSubDurQpc + renderHeadroom))
+				? (std::min)(renderInterval / 2LL, (std::max)(winSimInt + minSafeTicks + renderHeadroom, emaSubDurQpc + renderHeadroom))
 				: ((renderInterval >= cpuCapWin) ? renderInterval
-					: (std::min)(cpuCapWin, (std::max)(renderInterval, simInterval * 3LL + minSafeTicks + renderHeadroom))));
+					: (std::min)(cpuCapWin, (std::max)(renderInterval, winSimInt * 3LL + minSafeTicks + renderHeadroom))));
 		// An overdue frame only needs a window if DecideSubtickStep can actually fit a tick.
 		// The independent minimum interval from the last timer update still applies.
 		const int64_t reserve = SubtickReserve(gridInterval, renderInterval, emaSubDurQpc, renderHeadroom);
@@ -172,6 +174,7 @@ struct CpuBoundPedLatch {
 	uint8_t slowStreak   = 0u;
 	uint8_t fastStreak   = 0u;
 	int64_t holdUntilQpc = 0;
+	int64_t hzSlowSinceQpc = 0;
 
 	void Reset()
 	{
@@ -179,6 +182,7 @@ struct CpuBoundPedLatch {
 		slowStreak   = 0u;
 		fastStreak   = 0u;
 		holdUntilQpc = 0;
+		hzSlowSinceQpc = 0;
 	}
 
 	bool Update(int64_t nowQpc, int64_t qpcFreq, int64_t lastFullIdleDurQpc,
@@ -205,7 +209,13 @@ struct CpuBoundPedLatch {
 			if (fastStreak < 255u) ++fastStreak;
 		}
 
-		const bool slowSignal = (slowStreak >= 3u) || hzSlow || budgetClamped;
+		// One freeze (Alt+Enter, a cold shader) drags measHz down for a whole 500 ms window. Enter on measHz
+		// only when the next window is slow too, or every freeze turns PedTick on for 3 s.
+		if (!hzSlow) hzSlowSinceQpc = 0;
+		else if (hzSlowSinceQpc == 0) hzSlowSinceQpc = nowQpc;
+		const bool hzStaysSlow = hzSlow && (active || nowQpc - hzSlowSinceQpc >= (qpcFreq * 650LL) / 1000LL);
+
+		const bool slowSignal = (slowStreak >= 3u) || hzStaysSlow || budgetClamped;
 		if (slowSignal || (active && durSlow)) {
 			active       = true;
 			fastStreak   = 0u;
@@ -217,5 +227,62 @@ struct CpuBoundPedLatch {
 		return active;
 	}
 };
+
+struct SubtickModeInput {
+	uint32_t simHz         = 0u;
+	uint32_t capFps        = 0u;
+	uint32_t effPedHz      = 0u;
+	bool     decoupledTick = false;
+	bool     cameraInterp  = false;
+	bool     hasParam      = false;
+	bool     canSubDown    = false;
+	bool     canSubPed     = false;
+	bool     cpuBoundPed   = false;
+};
+
+struct SubtickModePlan {
+	uint32_t effBaseHz      = 0u;
+	bool     forcedLowTick  = false;
+	bool     worldSlow      = false;
+	bool     modeDown       = false;
+	bool     modePedTick    = false;
+	uint32_t activeMode     = 0u;
+	uint32_t targetSimHz    = 0u;
+	uint32_t renderSubmitHz = 0u;
+	bool     clampDuck      = false;
+};
+
+inline uint32_t ResolveSubtickBaseHz(uint32_t simHz, uint32_t capFps)
+{
+	// SimHz == 0 && capFps == 0 is uncapped 1:1 True FPS: never invent a 100 Hz cap (#225).
+	return (simHz > 0u) ? simHz : capFps;
+}
+
+inline SubtickModePlan ResolveSubtickMode(const SubtickModeInput &in)
+{
+	SubtickModePlan p{};
+	p.effBaseHz            = ResolveSubtickBaseHz(in.simHz, in.capFps);
+	const bool wantDown    = in.decoupledTick && in.hasParam && (in.simHz > 0u) && (in.capFps > 0u) && (in.simHz > in.capFps);
+	p.forcedLowTick        = (in.effPedHz > 0u) && (in.simHz > 0u) && (in.simHz < in.effPedHz);
+	const bool capBelowPed = (in.simHz == 0u) && (p.effBaseHz > 0u) && (in.effPedHz > p.effBaseHz);
+	// In 1:1 mode (simHz == 0), GPU replay is inactive (IsSubTickInterpActive() == false), so only engage
+	// PedTick subticking when the user explicitly capped FPS below PedTick — never throttle uncapped 1:1 (#225).
+	const bool allowCpuBound = (in.simHz > 0u) && in.cpuBoundPed;
+	p.worldSlow              = p.forcedLowTick || capBelowPed || allowCpuBound;
+	p.modeDown               = wantDown && in.canSubDown;
+	p.modePedTick            = !p.modeDown && in.cameraInterp && in.hasParam && (in.effPedHz > 0u) && p.worldSlow && in.canSubPed;
+	if (!p.modeDown && !p.modePedTick)
+		return p;
+	p.activeMode  = p.modeDown ? 1u : 2u;
+	p.targetSimHz = p.modeDown ? in.simHz : in.effPedHz;
+	const uint32_t pedRenderHz = p.forcedLowTick
+		? ((in.capFps > 0u) ? (std::min)(in.capFps, in.simHz) : in.simHz)
+		: ((in.capFps > 0u) ? (std::min)(in.capFps, (std::max)(p.effBaseHz, 60u)) : (std::max)(p.effBaseHz, 60u));
+	p.renderSubmitHz = p.modeDown ? in.capFps : pedRenderHz;
+	// Only clamp GTA:SA's 2-frame crouch countdown above 100 Hz; at <= 100 Hz (e.g. SimHz=100, MaxFps=99),
+	// 32 ms crouch dwell & standup throttling break rapid +C timing (#222).
+	p.clampDuck = p.targetSimHz > 100u;
+	return p;
+}
 
 } // namespace mc::sim

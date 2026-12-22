@@ -132,13 +132,7 @@ void ResolveLocalPlayerAimRootsSeh(rw::RwFrame *&outPedRoot, rw::RwFrame *&outWe
 			auto *wf = static_cast<rw::RwFrame *>(weapObj->parent);
 			outWeapRoot = (wf->root && reinterpret_cast<uintptr_t>(wf->root) >= 0x10000u) ? wf->root : wf;
 		}
-		const uint8_t *veh = nullptr;
-		if ((*reinterpret_cast<const uint32_t *>(pPlayer + 0x46Cu) & 0x100u) != 0u)
-			veh = *reinterpret_cast<const uint8_t *const *>(pPlayer + 0x58Cu);
-		if (!veh || reinterpret_cast<uintptr_t>(veh) < 0x10000u) {
-			const uint8_t *c = *reinterpret_cast<const uint8_t *const *>(pPlayer + 0x584u);
-			if (c && reinterpret_cast<uintptr_t>(c) >= 0x10000u && (c[0x36u] & 7u) == 2u) veh = c;
-		}
+		const uint8_t *veh = static_cast<const uint8_t *>(ResolveLocalOrSurfVehicle(pPlayer, nullptr));
 		if (veh && reinterpret_cast<uintptr_t>(veh) >= 0x10000u)
 			outVehRoot = ResolveEntityRootFrameSeh(veh);
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -362,11 +356,12 @@ uint32_t MotionTracker::TrackFrame(rw::RwFrame *targetFr, uint64_t frameId, floa
 	const Entry *rootE = (frRoot == targetFr && key == rawKey) ? e : FindExisting(reinterpret_cast<uintptr_t>(frRoot));
 	const bool isLocalWeapon = (m_localWeaponRoot && frRoot == m_localWeaponRoot) || PedAttachLock::IsInLocalWeaponRender();
 	const bool isLocalVeh    = (m_localVehRoot    && frRoot == m_localVehRoot);
+	const bool isLocalPed    = (m_localPlayerRoot && frRoot == m_localPlayerRoot && !isLocalWeapon);
 	const bool isVehOcc      = (!isLocalVeh && IsLocalVehOccupantRoot(frRoot));
 	const bool isAnyVeh      = isLocalVeh || PedAttachLock::IsInVehicleRender() ||
 	                           (rootE && (rootE->vehicleRootFrame == frameId || rootE->vehicleRootFrame + 1u == frameId));
-	const bool isLocalAim    = m_localAiming && ((m_localPlayerRoot && frRoot == m_localPlayerRoot) || isLocalWeapon);
-	const bool forceLocalSlot = isLocalAim || isLocalWeapon || isLocalVeh || isVehOcc || (!isAnyVeh && e->attachedBoneIdx >= 0);
+	const bool isLocalAim    = m_localAiming && (isLocalPed || isLocalWeapon);
+	const bool forceLocalSlot = isLocalAim || isLocalPed || isLocalWeapon || isLocalVeh || isVehOcc || (!isAnyVeh && e->attachedBoneIdx >= 0);
 
 	float m12[12]{};
 	if (precomputedLtm) {
@@ -624,8 +619,8 @@ uint32_t MotionTracker::TrackFrame(rw::RwFrame *targetFr, uint64_t frameId, floa
 	}
 
 	const bool isVehOccAttach = isRemoteAttach && IsLocalVehOccupantPed(reinterpret_cast<const void *>(e->attachedPedKey));
-	const bool weldToLocalVeh = isLocalVeh || isVehOcc || isVehOccAttach;
-	if (mid == 0u && (isLocalWeapon || isLocalAttach || weldToLocalVeh) && m_deltas.size() < gfx::RetainedGpuRenderer::kMaxMotionEntities) {
+	const bool weldToLocalVeh = isLocalVeh || isVehOcc || isVehOccAttach || (isLocalPed && m_localVehRoot != nullptr);
+	if (mid == 0u && (isLocalPed || isLocalWeapon || isLocalAttach || weldToLocalVeh) && m_deltas.size() < gfx::RetainedGpuRenderer::kMaxMotionEntities) {
 		mid = static_cast<uint32_t>(m_deltas.size());
 		gfx::GpuMotionDelta gd{};
 		gd.pivot[0] = pivPos[0]; gd.pivot[1] = pivPos[1]; gd.pivot[2] = pivPos[2];
@@ -638,6 +633,7 @@ uint32_t MotionTracker::TrackFrame(rw::RwFrame *targetFr, uint64_t frameId, floa
 	if (mid != 0u) {
 		if (isLocalAttach)      { RecordLocalAttachMotionId(mid, static_cast<uint32_t>(boundBone)); if (dispPad < 2.5f) dispPad = 2.5f; }
 		else if (isLocalWeapon) { RecordLocalWeaponMotionId(mid); if (dispPad < 2.5f) dispPad = 2.5f; }
+		else if (isLocalPed && !weldToLocalVeh) { RecordLocalAttachMotionId(mid, 0u); if (dispPad < 2.5f) dispPad = 2.5f; }
 		else if (isRemoteAttach){ if (dispPad < 1.5f) dispPad = 1.5f; }
 		if (weldToLocalVeh)     { RecordLocalVehicleMotionId(mid); if (dispPad < 4.0f) dispPad = 4.0f; }
 		if (isAnyVeh && targetFr == frRoot) {

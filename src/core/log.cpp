@@ -47,6 +47,7 @@ const char *EventName(LifecycleEvent ev)
 	case LifecycleEvent::Degrade:      return "Degrade";
 	case LifecycleEvent::VaTrim:       return "VaTrim";
 	case LifecycleEvent::F8Readback:   return "F8Readback";
+	case LifecycleEvent::CpuReadback:  return "CpuReadback";
 	case LifecycleEvent::Shutdown:     return "Shutdown";
 	default:                           return "?";
 	}
@@ -333,7 +334,6 @@ struct HangWatchdogCtx {
 	HMODULE selfMod   = nullptr;
 };
 
-std::atomic<uint64_t> g_simBeatMs{ 0 };
 SRWLOCK               g_wdLock    = SRWLOCK_INIT;
 HANDLE                g_wdThread  = nullptr;
 HANDLE                g_wdStopEv  = nullptr;
@@ -361,12 +361,13 @@ DWORD WINAPI HangWatchdogProc(LPVOID param)
 		if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED)
 			break;
 
-		const uint64_t beat = g_simBeatMs.load(std::memory_order_acquire);
+		const uint64_t beat = g_stallProgress.SimBeatMs();
 		const uint64_t now = GetTickCount64();
-		const uint64_t stallMs = window.Observe(now, beat, ctx->hwnd && IsIconic(ctx->hwnd));
-		if (!stallMs) continue;
+		const bool minimized = ctx->hwnd && IsIconic(ctx->hwnd) != FALSE;
 		const bool foreground = ctx->hwnd && GetForegroundWindow() == ctx->hwnd;
 		const auto progress = g_stallProgress.Sample(static_cast<uint32_t>(now));
+		const uint64_t stallMs = window.Observe(now, beat, minimized, progress.started, foreground);
+		if (!stallMs) continue;
 
 		CONTEXT simCtx{};
 		CONTEXT renCtx{};
@@ -614,7 +615,7 @@ void HangWatchdogStart(void *hwnd, void *renderThread)
 	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
 	                   reinterpret_cast<LPCWSTR>(&HangWatchdogProc), &ctx->selfMod);
 	g_stallProgress.Reset();
-	g_simBeatMs.store(GetTickCount64(), std::memory_order_release);
+	g_stallProgress.TouchSimBeat(GetTickCount64());
 	HANDLE th = CreateThread(nullptr, 0, HangWatchdogProc, ctx, 0, nullptr);
 	if (th) {
 		SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL);
@@ -634,7 +635,7 @@ void HangWatchdogStart(void *hwnd, void *renderThread)
 void HangWatchdogBeat()
 {
 	g_stallProgress.SimBeat();
-	g_simBeatMs.store(GetTickCount64(), std::memory_order_release);
+	g_stallProgress.TouchSimBeat(GetTickCount64());
 }
 
 void HangWatchdogStop()
@@ -654,7 +655,7 @@ void HangWatchdogStop()
 		WaitForSingleObject(th, 2500);
 		CloseHandle(th);
 	}
-	g_simBeatMs.store(0, std::memory_order_release);
+	g_stallProgress.TouchSimBeat(0);
 }
 
 } // namespace mc

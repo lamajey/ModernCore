@@ -17,6 +17,28 @@
 
 using Microsoft::WRL::ComPtr;
 
+namespace {
+struct DepthFixture {
+	friend bool ReadLinearDepth(DepthFixture, mc::gfx::HbaoPass &, ID3D11Device *, ID3D11DeviceContext *,
+	                            UINT, UINT, std::vector<Rgba8> &);
+};
+
+template<auto Pass, auto Targets, auto Linear>
+struct DepthAccess {
+	friend bool ReadLinearDepth(DepthFixture, mc::gfx::HbaoPass &pass, ID3D11Device *device,
+	                            ID3D11DeviceContext *ctx, UINT width, UINT height, std::vector<Rgba8> &depth)
+	{
+		ComPtr<ID3D11Resource> resource;
+		((pass.*Pass).*Targets)[Linear].srv->GetResource(&resource);
+		ComPtr<ID3D11Texture2D> texture;
+		return SUCCEEDED(resource.As(&texture)) && ReadbackTex2D(device, ctx, texture.Get(), width, height, depth, DXGI_FORMAT_R32_FLOAT);
+	}
+};
+
+template struct DepthAccess<&mc::gfx::HbaoPass::m_nv13, &mc::gfx::nv13::Pass::m_targets,
+                            mc::gfx::nv13::Pass::Linear>;
+}
+
 static double MeasureReplay(ID3D11Device *device, ID3D11DeviceContext *ctx, ID3D11CommandList *replay)
 {
 	ComPtr<ID3D11Query> disjoint, start, finish;
@@ -87,9 +109,11 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 	D3D11_TEXTURE2D_DESC desc{width, height, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_IMMUTABLE,
 	                         D3D11_BIND_SHADER_RESOURCE, 0, 0};
 	const D3D11_SUBRESOURCE_DATA data{scene.data(), width * static_cast<UINT>(sizeof(float)), 0};
-	ComPtr<ID3D11Texture2D> depth;
-	ComPtr<ID3D11ShaderResourceView> depthSrv;
+	ComPtr<ID3D11Texture2D> depth, singleSampleDepth;
+	ComPtr<ID3D11ShaderResourceView> depthSrv, singleSampleSrv;
 	if (samples > 1) {
+		if (FAILED(device->CreateTexture2D(&desc, &data, &singleSampleDepth)) ||
+		    FAILED(device->CreateShaderResourceView(singleSampleDepth.Get(), nullptr, &singleSampleSrv))) return false;
 		desc.SampleDesc = {samples, 0};
 		desc.Usage = D3D11_USAGE_DEFAULT;
 		desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
@@ -152,6 +176,23 @@ static bool SmokeNv13(UINT width, UINT height, UINT samples = 1, bool hardware =
 		std::vector<Rgba8> immediate;
 		if (!ReadbackTex2D(device.Get(), ctx.Get(), resolved ? resolved.Get() : color.Get(), width, height, immediate))
 			return false;
+		if (singleSampleSrv) {
+			std::vector<Rgba8> singleDepth, multisampleDepth;
+			if (!ReadLinearDepth(DepthFixture{}, pass, device.Get(), ctx.Get(), width, height, multisampleDepth))
+				return false;
+			ctx->ClearRenderTargetView(rtv.Get(), white);
+			pass.Apply(ctx.Get(), rtv.Get(), nullptr, singleSampleSrv.Get(), vp, width, height, projection, 1.0f, mode + 1);
+			ctx->OMSetRenderTargets(0, nullptr, nullptr);
+			ctx->ResolveSubresource(resolved.Get(), 0, color.Get(), 0, desc.Format);
+			std::vector<Rgba8> single;
+			if (!ReadLinearDepth(DepthFixture{}, pass, device.Get(), ctx.Get(), width, height, singleDepth) ||
+			    !ReadbackTex2D(device.Get(), ctx.Get(), resolved.Get(), width, height, single) ||
+			    std::memcmp(multisampleDepth.data(), singleDepth.data(), singleDepth.size() * sizeof(Rgba8)) != 0 ||
+			    std::memcmp(immediate.data(), single.data(), single.size() * sizeof(Rgba8)) != 0) {
+				std::fprintf(stderr, "NV13 resolved depth differs from the equivalent single-sample scene\n");
+				return false;
+			}
+		}
 		D3DMATRIX invalid = projection;
 		invalid._33 = std::numeric_limits<float>::quiet_NaN();
 		bool invalidUsed = false, invalidAborted = false;

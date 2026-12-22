@@ -89,11 +89,11 @@ void Check(bool cond, const char *fmt, ...)
 struct Rgba8 { uint8_t r, g, b, a; };
 
 bool ReadbackTex2D(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *src,
-                   uint32_t w, uint32_t h, std::vector<Rgba8> &out)
+                   uint32_t w, uint32_t h, std::vector<Rgba8> &out, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM)
 {
 	D3D11_TEXTURE2D_DESC sd{};
 	sd.Width = w; sd.Height = h; sd.MipLevels = 1; sd.ArraySize = 1;
-	sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	sd.Format = format;
 	sd.SampleDesc.Count = 1;
 	sd.Usage = D3D11_USAGE_STAGING;
 	sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;

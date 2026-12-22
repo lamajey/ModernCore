@@ -16,7 +16,7 @@ float NearestDepth(int2 pixel) {
     return nearest;
 }
 
-cbuffer AoParams : register(b0) { float4 depthParams; };
+#include "LinearizeDepth.hlsli"
 float main(float4 pos : SV_Position) : SV_Target {
-    return depthParams.z / (NearestDepth(int2(pos.xy)) * depthParams.w + depthParams.x);
+    return LinearDepthFromReverseZ(NearestDepth(int2(pos.xy)));
 }

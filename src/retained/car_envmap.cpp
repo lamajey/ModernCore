@@ -1,7 +1,6 @@
 // Copyright (c) 2026 Softik Inquisitor (https://t.me/softik_inquisitor). SPDX-License-Identifier: CC-BY-NC-SA-4.0 (see LICENSE).
 #include "car_envmap.h"
 #include "rw_quat_math.h"
-#include "../core/config.h"
 #include "../core/gta_addrs.h"
 #include "../core/log.h"
 #include "../core/patch.h"
@@ -597,8 +596,6 @@ uint32_t g_carZeroProbeCnt = 0u;
 
 bool ShouldRouteCurCarToPassthrough(uint64_t frameId, uintptr_t expectedCarCbTarget, const rw::RpAtomic *atomic)
 {
-	// Keep the stock vehicle lighting that the 0x13 comparison uses.
-	if (g_cfg.ambientOcclusion != 0u) return true;
 	const ExtCarHookKind kind = DetectExternalCarPipeHook(frameId, expectedCarCbTarget);
 	if (kind == ExtCarHookKind::None) return false;
 	if (kind == ExtCarHookKind::DirectCarPipe) return true;

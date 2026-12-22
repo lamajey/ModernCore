@@ -21,8 +21,8 @@ int main()
 {
 	for (const auto mode : {0u, 1u, 2u}) {
 		mc::g_cfg.ambientOcclusion = mode;
-		if (mc::retained::ShouldRouteCurCarToPassthrough(0u, 0u) != (mode != 0u)) {
-			std::fprintf(stderr, "Unexpected vehicle lighting route for AO mode %u\n", mode);
+		if (mc::retained::ShouldRouteCurCarToPassthrough(0u, 0u)) {
+			std::fprintf(stderr, "AO mode %u bypassed ModernCore vehicle capture without an external hook\n", mode);
 			return 1;
 		}
 	}

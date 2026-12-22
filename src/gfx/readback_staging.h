@@ -37,14 +37,14 @@ public:
 
 	void Clear()
 	{
-		if (m_texture) m_texture->Release();
-		m_texture = nullptr;
+		ReleaseTexture(m_texture);
+		ReleaseTexture(m_resolveTarget);
 	}
 
 	bool Ensure(ID3D11Device *dev, DXGI_FORMAT format, const ReadbackFootprint &mip)
 	{
 		if (m_texture && m_format == format && m_capacity.Fits(mip)) return true;
-		Clear();
+		ReleaseTexture(m_texture);
 		const D3D11_TEXTURE2D_DESC sd{ mip.width, mip.height, 1, 1, format, { 1, 0 }, D3D11_USAGE_STAGING,
 		                                0, D3D11_CPU_ACCESS_READ, 0 };
 		if (FAILED(dev->CreateTexture2D(&sd, nullptr, &m_texture)) || !m_texture) return false;
@@ -53,8 +53,29 @@ public:
 		return true;
 	}
 
+	ID3D11Texture2D *AcquireResolveTarget(ID3D11Device *dev, DXGI_FORMAT format, UINT width, UINT height)
+	{
+		if (m_resolveTarget) {
+			D3D11_TEXTURE2D_DESC desc{};
+			m_resolveTarget->GetDesc(&desc);
+			// ResolveSubresource requires exact dimensions even when the staging texture can be larger.
+			if (desc.Format == format && desc.Width == width && desc.Height == height) return m_resolveTarget;
+			ReleaseTexture(m_resolveTarget);
+		}
+		const D3D11_TEXTURE2D_DESC desc{width, height, 1, 1, format, {1, 0}, D3D11_USAGE_DEFAULT, 0, 0, 0};
+		if (FAILED(dev->CreateTexture2D(&desc, nullptr, &m_resolveTarget))) return nullptr;
+		return m_resolveTarget;
+	}
+
 private:
+	static void ReleaseTexture(ID3D11Texture2D *&texture)
+	{
+		if (texture) texture->Release();
+		texture = nullptr;
+	}
+
 	ID3D11Texture2D *m_texture = nullptr; // [RenderThread]
+	ID3D11Texture2D *m_resolveTarget = nullptr; // [RenderThread]
 	ReadbackFootprint m_capacity{}; // [RenderThread]
 	DXGI_FORMAT m_format = DXGI_FORMAT_UNKNOWN; // [RenderThread]
 };

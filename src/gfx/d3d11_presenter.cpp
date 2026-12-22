@@ -602,16 +602,13 @@ bool D3D11Presenter::ExecuteReadbackNow(ID3D11Device *dev, ID3D11DeviceContext *
 	LARGE_INTEGER stamp{};
 	if (times && QueryPerformanceCounter(&stamp)) times->beforeCopy = stamp.QuadPart;
 	if (td.SampleDesc.Count > 1u) {
-		D3D11_TEXTURE2D_DESC rtd{ td.Width, td.Height, 1, 1, td.Format, { 1, 0 }, D3D11_USAGE_DEFAULT, 0, 0, 0 };
-		ID3D11Texture2D *tmp1x = nullptr;
-		if (SUCCEEDED(dev->CreateTexture2D(&rtd, nullptr, &tmp1x)) && tmp1x) {
-			dctx->ResolveSubresource(tmp1x, 0, tex, subres, td.Format);
-			dctx->CopySubresourceRegion(staging, 0, 0, 0, 0, tmp1x, 0, nullptr);
-			tmp1x->Release();
-		} else return false;
-	} else {
-		dctx->CopySubresourceRegion(staging, 0, 0, 0, 0, tex, subres, nullptr);
+		auto *resolved = m_rbStaging.AcquireResolveTarget(dev, td.Format, td.Width, td.Height);
+		if (!resolved) return false;
+		dctx->ResolveSubresource(resolved, 0, tex, subres, td.Format);
+		tex = resolved;
+		subres = 0u;
 	}
+	dctx->CopySubresourceRegion(staging, 0, 0, 0, 0, tex, subres, nullptr);
 	LARGE_INTEGER rbT0{};
 	QueryPerformanceCounter(&rbT0);
 	const bool inReadbackBurst = (m_lastReadbackDoneQpc > 0) &&

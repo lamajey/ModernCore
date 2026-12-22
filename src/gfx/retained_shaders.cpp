@@ -202,8 +202,9 @@ VsOut VsRetainedRigid(RigidVsIn inp)
 			float3 l1Dir = normalize(lDir + float3(0, 0, 1e-6f));
 			float ndotl1 = max(dot(nW, l1Dir), 0.0f);
 			lit += dProp * (0.25f * ndotl1);
-			if (d.flags & 32u) extraPrelit = 0.75f * vCol.rgb;
-			else               lit += aCol * (0.75f * aProp);
+			// GTA uses COLOR1 as the ambient source only for tinted, prelit car materials.
+			if ((d.flags & 32u) && d.matColor != 0xFFFFFFFFu) extraPrelit = 0.75f * vCol.rgb;
+			else lit += aCol * (0.75f * aProp);
 			float specInt = (float)((d.envPack.z >> 8u) & 0xFFu) * (1.0f / 255.0f);
 			float specPow = f16tof32(d.envPack.z >> 16u);
 			if (ndotl1 > 0.0f && specPow > 0.0f && specInt > 0.0f) {

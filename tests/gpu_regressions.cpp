@@ -160,6 +160,8 @@ bool InitRetainedTestShaders(ID3D11Device *dev, mc::gfx::RetainedShaders &rsh)
 	if (FAILED(dev->CreateVertexShader(vsMergedOpDxbc.data(), vsMergedOpDxbc.size(), nullptr, &rsh.vsMergedOpaque))) return false;
 	if (FAILED(dev->CreateVertexShader(vsSkinDxbc.data(), vsSkinDxbc.size(), nullptr, &rsh.vsSkinned))) return false;
 	if (FAILED(dev->CreatePixelShader(psDxbc.data(), psDxbc.size(), nullptr, &rsh.psSingle))) return false;
+	if (!mc::gfx::CompileHlsl(all.data(), all.size(), "PsRetainedSingleCar", "ps_5_0", psDxbc)) return false;
+	if (FAILED(dev->CreatePixelShader(psDxbc.data(), psDxbc.size(), nullptr, &rsh.psSingleCar))) return false;
 	if (FAILED(dev->CreatePixelShader(psMsDxbc.data(), psMsDxbc.size(), nullptr, &rsh.psSingleMsaa))) return false;
 	if (FAILED(dev->CreatePixelShader(psMergedOpDxbc.data(), psMergedOpDxbc.size(), nullptr, &rsh.psArrayMergedOpaque))) return false;
 	const D3D11_INPUT_ELEMENT_DESC il[] = {
@@ -316,11 +318,12 @@ void TestSuiteBC_RetainedPrelightFogAndMsaa(ID3D11Device *dev, ID3D11DeviceConte
 	// Fullscreen-covering quad in world space (x,y in [-500,500] at z=0, translated by draw worldRow2.w = depthZ)
 	const uint32_t dayCol   = PackRgba8(220, 200, 180, 255);
 	const uint32_t nightCol = PackRgba8(40, 50, 90, 255);
+	constexpr uint32_t kNormalZ = 511u << 20u;
 	const RigidVert verts[4] = {
-		{ -500.0f,  500.0f, 0.0f, 0u, dayCol, nightCol, 0.0f, 0.0f },
-		{  500.0f,  500.0f, 0.0f, 0u, dayCol, nightCol, 1.0f, 0.0f },
-		{ -500.0f, -500.0f, 0.0f, 0u, dayCol, nightCol, 0.0f, 1.0f },
-		{  500.0f, -500.0f, 0.0f, 0u, dayCol, nightCol, 1.0f, 1.0f },
+		{ -500.0f,  500.0f, 0.0f, kNormalZ, dayCol, nightCol, 0.0f, 0.0f },
+		{  500.0f,  500.0f, 0.0f, kNormalZ, dayCol, nightCol, 1.0f, 0.0f },
+		{ -500.0f, -500.0f, 0.0f, kNormalZ, dayCol, nightCol, 0.0f, 1.0f },
+		{  500.0f, -500.0f, 0.0f, kNormalZ, dayCol, nightCol, 1.0f, 1.0f },
 	};
 	const uint16_t idxs[6] = { 0, 1, 2, 2, 1, 3 };
 	const uint32_t drawIds[1] = { 0u };
@@ -372,11 +375,14 @@ void TestSuiteBC_RetainedPrelightFogAndMsaa(ID3D11Device *dev, ID3D11DeviceConte
 
 	auto renderOne = [&](float dnBalance, float zDepth, uint32_t drawFlags, ID3D11PixelShader *ps,
 	                     ID3D11RenderTargetView *targetRtv, const float clearCol[4], uint32_t matColor = 0xFFFFFFFFu,
-	                     float fogEnd = 150.0f, float invFogRange = 0.01f, bool tableFog = false, float zSlope = 0.0f) {
+	                     float fogEnd = 150.0f, float invFogRange = 0.01f, bool tableFog = false, float zSlope = 0.0f,
+	                     float ambient = 0.0f) {
 		TestRetFrameCB fcb{};
 		fcb.mViewProj = proj;
 		fcb.mView = IdentityMat();
 		fcb.camPosDn[3] = dnBalance;
+		fcb.sunDirFlags[2] = -1.0f;
+		fcb.ambientColor[0] = fcb.ambientColor[1] = fcb.ambientColor[2] = ambient;
 		fcb.fogColor[0] = 0.4f; fcb.fogColor[1] = 0.6f; fcb.fogColor[2] = 0.9f; fcb.fogColor[3] = tableFog ? 1.0f : 0.0f;
 		fcb.fogParams[0] = fogEnd;
 		fcb.fogParams[1] = invFogRange;
@@ -414,6 +420,18 @@ void TestSuiteBC_RetainedPrelightFogAndMsaa(ID3D11Device *dev, ID3D11DeviceConte
 
 	const float kBlack[4] = { 0, 0, 0, 1 };
 	std::vector<Rgba8> px;
+
+	// White car paint uses the prelight as emissive. The extra light scales ambient, not emissive.
+	renderOne(1.0f, 30.0f, 2u | 4u | 32u | 256u, rsh.psSingleCar, rtv, kBlack,
+	          0xFFFFFFFFu, 150.0f, 0.01f, false, 0.0f, 0.1f);
+	Check(ReadbackTex2D(dev, ctx, rtTex, W, H, px), "Readback white car prelight");
+	const auto white = px[32 * W + 32];
+	Check(NearCol(white, 148, 158, 198, 1), "White car emissive prelight expected (148,158,198), got (%u,%u,%u)", white.r, white.g, white.b);
+	renderOne(1.0f, 30.0f, 2u | 4u | 32u | 256u, rsh.psSingleCar, rtv, kBlack,
+	          PackRgba8(128, 64, 32, 255), 150.0f, 0.01f, false, 0.0f, 0.1f);
+	Check(ReadbackTex2D(dev, ctx, rtTex, W, H, px), "Readback tinted car prelight");
+	const auto tinted = px[32 * W + 32];
+	Check(NearCol(tinted, 95, 72, 90, 1), "Tinted car ambient prelight expected (95,72,90), got (%u,%u,%u)", tinted.r, tinted.g, tinted.b);
 
 	// B1: Day prelight (flags: bit1=hasDN | bit5=hasPrelit = 34u)
 	renderOne(0.0f, 30.0f, 2u | 32u, rsh.psSingle, rtv, kBlack);

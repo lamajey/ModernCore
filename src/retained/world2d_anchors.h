@@ -74,6 +74,11 @@ private:
 		uint16_t curGen = 1u;
 		void Reset();
 		void Insert2D(uint16_t idx1, float sx, float sy);
+	};
+
+	struct WorldGrid {
+		uint16_t head[kGridSize]{};
+		uint16_t next[mc::gfx::kMaxWorld2DAnchors + 1u]{};
 		void Insert3D(uint16_t idx1, float wx, float wy, float wz);
 	};
 
@@ -88,7 +93,7 @@ private:
 	VehGridSlot m_vehGrid[kVehGridSize]{};
 	SpatialGrid m_calcScreenGrid{};
 	SpatialGrid m_outScreenGrid{};
-	SpatialGrid m_prevWorldGrid[2]{};
+	WorldGrid   m_prevWorldGrid[2]{};
 	uint8_t     m_prevGridIdx = 0u;
 
 	std::vector<RawCalcAnchor>          m_calcAnchors;

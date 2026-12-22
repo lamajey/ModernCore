@@ -668,11 +668,12 @@ D3D11Executor::MainTargetInfo D3D11Executor::AnalyzeMainTarget(const FrameCmdBuf
 				cfShaderEligibleSoFar = false; noteMainWriteForCf();
 				if (!decidedFirst) decidedFirst = true;
 			}
-			bool dstOpaqueAlpha = false;
+			bool dstOpaqueAlpha = false, dstBgra8 = false;
 			if (mainColorRes && c.srcTex == mainColorRes && c.dstTex) {
 				D3D11_TEXTURE2D_DESC dd{};
 				c.dstTex->GetDesc(&dd);
-				dstOpaqueAlpha = (dd.Format == DXGI_FORMAT_B8G8R8X8_UNORM || dd.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+				dstOpaqueAlpha = dd.Format == DXGI_FORMAT_B8G8R8X8_UNORM;
+				dstBgra8 = dd.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
 			}
 			const bool srcFull = !c.hasSrcRect || (c.srcRect.left == 0 && c.srcRect.top == 0 &&
 			                                       c.srcRect.right == static_cast<LONG>(c.srcW) &&
@@ -687,7 +688,7 @@ D3D11Executor::MainTargetInfo D3D11Executor::AnalyzeMainTarget(const FrameCmdBuf
 			                       (c.dstW >= c.srcW) && (c.dstH >= c.srcH) &&
 			                       srcFull && dstAtOrigin &&
 			                       (c.hasDstRect || (c.dstW == c.srcW && c.dstH == c.srcH)) &&
-			                       (!c.forceBlit || dstOpaqueAlpha);
+			                       (!c.forceBlit || dstOpaqueAlpha || dstBgra8);
 			const bool cfElig = (exactFull && c.dstTex != nullptr && c.dstTex != mainColorRes);
 			if (scanStretchCnt < 16u) {
 				ScanStretch st{};

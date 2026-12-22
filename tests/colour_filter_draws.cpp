@@ -44,6 +44,91 @@ template struct Access<D3D11Executor::ColourFilterFold, &D3D11Executor::ExecuteF
                        &D3D11Executor::m_inReplayExec, &D3D11Executor::m_curRepExtraDraws,
                        &D3D11Executor::m_curFrameSeq>;
 
+struct AnalysisFixture {
+	friend bool FoldsColourFilter(AnalysisFixture, D3D11Executor &, const mc::gfx::FrameCmdBuffer &,
+								  ID3D11RenderTargetView *, ID3D11Resource *);
+};
+
+template<auto Analyze>
+struct AnalysisAccess {
+	friend bool FoldsColourFilter(AnalysisFixture, D3D11Executor &exec, const mc::gfx::FrameCmdBuffer &cmd,
+								  ID3D11RenderTargetView *main, ID3D11Resource *color)
+	{
+		return (exec.*Analyze)(cmd, main, color, false).cfFold.valid;
+	}
+};
+template struct AnalysisAccess<&D3D11Executor::AnalyzeMainTarget>;
+
+bool TestSnapshotAlpha(D3D11Executor &exec, ID3D11Device *dev)
+{
+	using namespace mc::gfx;
+	D3D11_TEXTURE2D_DESC desc{ kW, kH, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+							 D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+	ComPtr<ID3D11Texture2D> main, alpha, opaque;
+	ComPtr<ID3D11RenderTargetView> mainView;
+	if (FAILED(dev->CreateTexture2D(&desc, nullptr, &main)) ||
+		FAILED(dev->CreateRenderTargetView(main.Get(), nullptr, &mainView)) ||
+		FAILED(dev->CreateTexture2D(&desc, nullptr, &alpha))) return false;
+	desc.Format = DXGI_FORMAT_B8G8R8X8_UNORM;
+	if (FAILED(dev->CreateTexture2D(&desc, nullptr, &opaque))) return false;
+
+	struct Vertex { float x, y, z, rhw; uint32_t color; float u, v; };
+	const Vertex quad[]{{0, 0, 0, 1, 0x80FFFFFFu, 0, 0}, {kW, 0, 0, 1, 0x80FFFFFFu, 1, 0},
+						{kW, kH, 0, 1, 0x80FFFFFFu, 1, 1}, {0, kH, 0, 1, 0x80FFFFFFu, 0, 1}};
+	const uint16_t indices[]{0, 1, 2, 0, 2, 3};
+	const D3D11_BUFFER_DESC vbDesc{sizeof(quad), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+	const D3D11_BUFFER_DESC ibDesc{sizeof(indices), D3D11_USAGE_DEFAULT, D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
+	ComPtr<ID3D11Buffer> vb, ib;
+	if (FAILED(dev->CreateBuffer(&vbDesc, nullptr, &vb)) ||
+		FAILED(dev->CreateBuffer(&ibDesc, nullptr, &ib))) return false;
+
+	const auto folds = [&](ID3D11Texture2D *snapshot, DWORD alphaOp) {
+		FrameCmdBuffer cmd;
+		cmd.Reset(1u);
+		cmd.Emit(CmdOp::ResetState, CmdSetU32{0, 0});
+		cmd.Emit(CmdOp::SetTargets, CmdSetTargets{mainView.Get(), nullptr, nullptr, nullptr, kW, kH});
+		cmd.Emit(CmdOp::SetViewport, CmdSetViewport{{0, 0, kW, kH, 0.0f, 1.0f}});
+		cmd.Emit(CmdOp::SetFvf, CmdSetU32{0, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1});
+		const auto state = [&](DWORD key, DWORD value) { cmd.Emit(CmdOp::SetRS, CmdSetU32{key, value}); };
+		state(D3DRS_ZENABLE, FALSE);
+		state(D3DRS_ZWRITEENABLE, FALSE);
+		state(D3DRS_ALPHABLENDENABLE, TRUE);
+		state(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+		state(D3DRS_DESTBLEND, D3DBLEND_ONE);
+		cmd.Emit(CmdOp::SetTSS, CmdSetStageU32{0, D3DTSS_COLOROP, D3DTOP_MODULATE});
+		cmd.Emit(CmdOp::SetTSS, CmdSetStageU32{0, D3DTSS_COLORARG1, D3DTA_TEXTURE});
+		cmd.Emit(CmdOp::SetTSS, CmdSetStageU32{0, D3DTSS_COLORARG2, D3DTA_DIFFUSE});
+		cmd.Emit(CmdOp::SetTSS, CmdSetStageU32{0, D3DTSS_ALPHAOP, alphaOp});
+		cmd.Emit(CmdOp::SetTSS, CmdSetStageU32{0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE});
+		cmd.Emit(CmdOp::SetTSS, CmdSetStageU32{0, D3DTSS_ALPHAARG2, D3DTA_TEXTURE});
+
+		CmdStretchRect stretch{};
+		stretch.srcTex = main.Get();
+		stretch.dstTex = snapshot;
+		stretch.srcW = stretch.dstW = kW;
+		stretch.srcH = stretch.dstH = kH;
+		cmd.Emit(CmdOp::StretchRect, stretch);
+		cmd.Emit(CmdOp::SetTexture, CmdSetTexture{0, nullptr, snapshot, 0});
+		cmd.Emit(CmdOp::UploadBuffer, CmdUploadBuffer{vb.Get(), 0, cmd.AllocArena(quad, sizeof(quad)), sizeof(quad), 0, 0});
+		cmd.Emit(CmdOp::UploadBuffer, CmdUploadBuffer{ib.Get(), 0, cmd.AllocArena(indices, sizeof(indices)), sizeof(indices), 0, 0});
+		cmd.Emit(CmdOp::SetStream, CmdSetStream{0, vb.Get(), 0, sizeof(Vertex)});
+		cmd.Emit(CmdOp::SetIndices, CmdSetIndices{ib.Get(), DXGI_FORMAT_R16_UINT});
+		cmd.Emit(CmdOp::DrawIndexed, CmdDrawIndexed{D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2,
+												   FrameCmdBuffer::kInvalidArenaOff, 0});
+		return FoldsColourFilter(AnalysisFixture{}, exec, cmd, mainView.Get(), main.Get());
+	};
+
+	const bool alphaModulated = folds(alpha.Get(), D3DTOP_MODULATE);
+	const bool opaqueModulated = folds(opaque.Get(), D3DTOP_MODULATE);
+	const bool alphaIgnored = folds(alpha.Get(), D3DTOP_SELECTARG1);
+	if (alphaModulated || !opaqueModulated || !alphaIgnored) {
+		printf("FAIL ColourFilter alpha: BGRA modulate=%d BGRX modulate=%d BGRA diffuse=%d\n",
+			   alphaModulated, opaqueModulated, alphaIgnored);
+		return false;
+	}
+	return true;
+}
+
 bool TestFilter(D3D11Executor &exec, ID3D11Device *dev, ID3D11DeviceContext *ctx, DXGI_FORMAT fmt, UINT samples)
 {
 	D3D11_TEXTURE2D_DESC desc{ kW, kH, 1, 1, fmt, { samples, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
@@ -119,6 +204,7 @@ int main(int argc, char **)
 	unsigned tested = 0;
 	bool ok = exec->Init(dev.Get(), ctx.Get());
 	if (ok) {
+		ok = TestSnapshotAlpha(*exec, dev.Get());
 		for (const auto fmt : { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM })
 			for (const UINT samples : { 1u, 2u, 4u, 8u }) {
 				UINT levels = 0;

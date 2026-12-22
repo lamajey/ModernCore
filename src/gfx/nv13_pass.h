@@ -54,6 +54,7 @@ inline Constants MakeConstants(const D3DMATRIX &proj, float scale, UINT w, UINT 
 	c[3][3] = 0.05f;
 	c[4] = {0.5f * height * radius * p22, -1.0f / (radius * radius), atlasWidth - 1.0f, atlasHeight - 1.0f};
 	c[5] = {atlasWidth * 0.25f, atlasHeight * 0.25f, 4.0f / atlasWidth, 4.0f / atlasHeight};
+	c[6][0] = nearZ + depthFalloff * 3.0f;
 	c[6][1] = 1.0f / (depthFalloff * depthFalloff);
 	// The driver rounds the quotient before scaling the depth packed into FP16.
 	c[7][1] = (0.8f / nearZ) * 1.2011224f;

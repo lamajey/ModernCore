@@ -14,8 +14,10 @@ float4 main(VsToPs inp) : SV_TARGET {
 	float4 vCol0 = inp.tex0;
 	r0.xy = (float4(0.000000000e+00, 1.000000000e+00, -2.469135820e-02, -9.876543280e-02)).xy;
 	r0.zw = (c[1].wwww * r0.xyxy + vCol0.xyxy).zw;
-	r1 = g_tex1.SampleLevel(g_smp1, (r0.zwzw).xy, 0);
 	r2 = g_tex1.SampleLevel(g_smp1, (vCol0).xy, 0);
+	// Beyond three falloff lengths, even maximal AO changes a BGRA8 channel by less than half a step.
+	[branch] if (r2.x >= c[6].x) discard;
+	r1 = g_tex1.SampleLevel(g_smp1, (r0.zwzw).xy, 0);
 	r0.z = ((-r1.xxxx) + r2.xxxx).z;
 	r0.z = (r0.zzzz * (-r0.zzzz) + float4(0.000000000e+00, 1.000000000e+00, -2.469135820e-02, -9.876543280e-02).zzzz).z;
 	r0.z = exp2((r0.zzzz).x);
